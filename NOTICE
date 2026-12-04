@@ -12,7 +12,7 @@ Component                     Used for                                        Li
 ----------------------------  ----------------------------------------------  ----------------------------
 ARMSX2 (PCSX2 fork)           PlayStation 2 (with BIOS)                       GPL-3.0
 Play!                         PlayStation 2 (without BIOS)                    BSD-2-Clause
-MeloNX / Ryujinx              Nintendo Switch system services and graphics    MIT
+MeloNX / Ryujinx              Nintendo Switch system services and graphics    GPL-3.0 (MeloNX), MIT (Ryujinx)
 Unicorn                       Nintendo Switch CPU interpreter (fallback)      GPL-2.0
 Cemu (MuffinEMU)              Wii U                                           MPL-2.0
 Dolphin                       GameCube and Wii                                GPL-2.0-or-later
