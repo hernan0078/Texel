@@ -96,6 +96,7 @@ struct ContactDeveloperSection: View {
     @Environment(\.openURL) private var openURL
     @State private var composing: DeveloperContact.Kind?
     @State private var fallback: DeveloperContact.Kind?
+    @State private var sharing: ReportShare?
 
     var body: some View {
         Section {
@@ -111,24 +112,41 @@ struct ContactDeveloperSection: View {
         } footer: {
             Text("Opens an email to the developer with your app version and build, iOS version, device model, language and how many games each console has. Problem reports add the Switch error log if there is one. Nothing is sent until you send it.")
         }
-        .sheet(item: $composing) { kind in
+        .sheet(item: $composing) { kind in Group {
             MailComposer(subject: kind.subject, body: DiagnosticReport.body(kind, details: details()),
                          attachments: kind == .problem ? DiagnosticReport.switchErrorLog.map {
                              [.init(data: $0, mimeType: "text/plain", fileName: "texel-switch-errors.txt")]
                          } ?? [] : [])
                 .ignoresSafeArea()
-        }
+        }.texelEnvironment() }
         .alert("No email account on this device", isPresented: Binding(get: { fallback != nil }, set: { if !$0 { fallback = nil } })) {
             Button("Copy details") {
                 UIPasteboard.general.string = DeveloperContact.email + "\n\n" + details()
             }
             Button("Open in another email app") {
-                if let kind = fallback, let url = mailtoURL(kind) { openURL(url) }
+                guard let kind = fallback else { return }
+                // No app takes the link on a phone without an email app: offer the share sheet instead of nothing.
+                guard let url = mailtoURL(kind) else { return share(kind) }
+                openURL(url) { accepted in if !accepted { share(kind) } }
+            }
+            Button("Share…") {
+                if let kind = fallback { share(kind) }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(String(format: "Write to %@. Texel can copy the address and the device details for you.".localized, DeveloperContact.email))
         }
+        .sheet(item: $sharing) { presented in Group { ReportShareSheet(share: presented).ignoresSafeArea() }.texelEnvironment() }
+    }
+
+    /// The same message the email would carry, for any app in the share sheet (Messages, Notes, another mail app).
+    private func share(_ kind: DeveloperContact.Kind) {
+        let files = kind == .problem ? DiagnosticReport.switchErrorLog.map {
+            [MailComposer.Attachment(data: $0, mimeType: "text/plain", fileName: "texel-switch-errors.txt")]
+        } ?? [] : []
+        let message = ReportShare(subject: kind.subject, body: DiagnosticReport.body(kind, details: details()), attachments: files)
+        // The alert is still closing when its button runs; a sheet asked for in the same pass is dropped.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { sharing = message }
     }
 
     private func details() -> String {
@@ -152,6 +170,37 @@ struct ContactDeveloperSection: View {
 
 extension DeveloperContact.Kind: Identifiable {
     var id: Int { self == .feedback ? 0 : 1 }
+}
+
+/// A report for the system share sheet: the text an email would carry, with the developer's address on top, and its
+/// attachments as files. For players with no email account on the phone.
+struct ReportShare: Identifiable {
+    let id = UUID()
+    let text: String
+    let files: [URL]
+
+    init(subject: String, body: String, attachments: [MailComposer.Attachment] = [], folder: URL? = nil) {
+        text = DeveloperContact.email + "\n" + subject + "\n\n" + body
+        let folder = folder ?? FileManager.default.temporaryDirectory.appendingPathComponent("report-share", isDirectory: true)
+        try? FileManager.default.removeItem(at: folder)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        files = attachments.compactMap { file in
+            let url = folder.appendingPathComponent(file.fileName)
+            return (try? file.data.write(to: url)) != nil ? url : nil
+        }
+    }
+
+    var items: [Any] { [text] + files }
+}
+
+struct ReportShareSheet: UIViewControllerRepresentable {
+    let share: ReportShare
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: share.items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
 /// The system mail sheet, addressed to the developer. The player sends it (or not) from there.

@@ -7,16 +7,23 @@ struct PaywallView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .largeTitle) private var titleSize: CGFloat = 48
-    @State private var selectedPlan = Plan.lifetime
+    @State private var selectedPlan = Plan.yearly
     @State private var compareFree = false
     @State private var reloading = false
     @State private var restoring = false
 
     private enum Plan: String, CaseIterable {
-        case lifetime = "Lifetime"
+        case yearly = "Yearly"
         case monthly = "Monthly"
+        case lifetime = "Lifetime"
+    }
 
-        var payment: String { self == .lifetime ? "One-time purchase" : "Renews monthly" }
+    private func payment(for plan: Plan) -> String {
+        switch plan {
+        case .yearly: store.trialLength.map { String(format: "%@, then yearly".localized, $0) } ?? "Renews yearly".localized
+        case .monthly: "Renews monthly".localized
+        case .lifetime: "One-time purchase".localized
+        }
     }
 
     private var features: [ProFeature] {
@@ -25,7 +32,11 @@ struct PaywallView: View {
     }
 
     private func product(for plan: Plan) -> Product? {
-        plan == .lifetime ? store.lifetime : store.monthly
+        switch plan {
+        case .yearly: store.yearly
+        case .monthly: store.monthly
+        case .lifetime: store.lifetime
+        }
     }
 
     private var availablePlan: Plan {
@@ -58,7 +69,7 @@ struct PaywallView: View {
                     benefits
                     if store.isPro { purchaseLinks }
                 }
-                .frame(maxWidth: 520, alignment: .leading)
+                .frame(maxWidth: columnWidth, alignment: .leading)
                 .padding(.horizontal, 24)
                 .padding(.top, 28)
                 .padding(.bottom, 24)
@@ -69,7 +80,7 @@ struct PaywallView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if !store.isPro && !typeSize.isAccessibilitySize {
                     purchaseBar
-                        .frame(maxWidth: 520)
+                        .frame(maxWidth: columnWidth)
                         .padding(.horizontal, 24)
                         .padding(.top, 12)
                         .padding(.bottom, 4)
@@ -95,7 +106,12 @@ struct PaywallView: View {
         .foregroundStyle(Theme.wafer)
         .preferredColorScheme(.dark)
         .onAppear { store.message = nil }
+        // On a Mac the paywall fills the Texel window, with a wider column.
+        .fillsWindowOnMac()
     }
+
+    /// The content column: phone width, wider when the paywall fills a Mac window.
+    private var columnWidth: CGFloat { MacSupport.isMac ? 720 : 520 }
 
     private var hero: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -129,6 +145,21 @@ struct PaywallView: View {
                     .foregroundStyle(Theme.wafer.opacity(0.85))
                     .fixedSize(horizontal: false, vertical: true)
             }
+            macNote
+        }
+    }
+
+    /// The Mac version is coming with the same purchase: one more reason to buy, and an answer players keep asking for.
+    private var macNote: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "macbook.and.iphone")
+                .font(.body.weight(.medium))
+                .foregroundStyle(Theme.v)
+                .accessibilityHidden(true)
+            Text("Texel for Mac is on its way, and Pro includes it: one purchase for iPhone, iPad and Mac, with your saves in sync.")
+                .font(.subheadline)
+                .foregroundStyle(Theme.wafer.opacity(0.85))
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -164,8 +195,8 @@ struct PaywallView: View {
     /// The purchase button, the renewal note when Monthly is chosen, and the links Apple asks for next to it.
     private var purchaseBar: some View {
         VStack(spacing: 6) {
-            if availablePlan == .monthly {
-                Text("Monthly renews automatically. Cancel in your Apple Account subscription settings at least 24 hours before the period ends.")
+            if let renewal {
+                Text(renewal)
                     .font(.caption).foregroundStyle(Theme.wafer.opacity(0.7))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
@@ -176,7 +207,7 @@ struct PaywallView: View {
                 } label: { purchaseLabel }
                 .buttonStyle(.plain)
                 .disabled(busy)
-                .accessibilityHint("Buy Texel Pro \(availablePlan.rawValue.localized) for \(product.displayPrice)\(availablePlan == .monthly ? " per month".localized : "").")
+                .accessibilityHint(purchaseHint(product))
             } else if Self.layoutPreview {
                 purchaseLabel
             }
@@ -187,13 +218,49 @@ struct PaywallView: View {
     private var purchaseLabel: some View {
         HStack(spacing: 8) {
             if store.purchasing != nil { ProgressView().tint(Theme.graphite) }
-            Text(availablePlan == .monthly ? "Subscribe monthly" : "Unlock Lifetime")
+            Text(purchaseTitle)
                 .font(.headline)
             Image(systemName: "arrow.right").font(.body.weight(.semibold))
         }
         .foregroundStyle(Theme.graphite)
         .frame(maxWidth: .infinity, minHeight: 52)
         .background(Theme.v, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+    }
+
+    private var purchaseTitle: String {
+        switch availablePlan {
+        case .yearly: store.trialLength != nil ? "Start free trial".localized : "Subscribe yearly".localized
+        case .monthly: "Subscribe monthly".localized
+        case .lifetime: "Unlock Lifetime".localized
+        }
+    }
+
+    /// What a subscription costs after the free days and how to cancel it, next to the button (App Review 3.1.2).
+    private var renewal: String? {
+        switch availablePlan {
+        case .yearly:
+            let price = store.yearly?.displayPrice ?? ""
+            if let trial = store.trialLength {
+                return String(format: "%@, then %@ a year. Renews automatically until you cancel. Cancel in your Apple Account subscription settings at least 24 hours before the trial or the year ends.".localized, trial, price)
+            }
+            return String(format: "%@ a year. Renews automatically. Cancel in your Apple Account subscription settings at least 24 hours before the year ends.".localized, price)
+        case .monthly:
+            return "Monthly renews automatically. Cancel in your Apple Account subscription settings at least 24 hours before the period ends.".localized
+        case .lifetime:
+            return nil
+        }
+    }
+
+    private func purchaseHint(_ product: Product) -> String {
+        switch availablePlan {
+        case .yearly:
+            if let trial = store.trialLength {
+                return String(format: "Starts Texel Pro Yearly: %@, then %@ a year.".localized, trial, product.displayPrice)
+            }
+            return String(format: "Buy Texel Pro Yearly for %@ a year.".localized, product.displayPrice)
+        case .monthly: return String(format: "Buy Texel Pro Monthly for %@ a month.".localized, product.displayPrice)
+        case .lifetime: return String(format: "Buy Texel Pro Lifetime for %@.".localized, product.displayPrice)
+        }
     }
 
     /// Test hook: `-paywallLayout` draws the purchase button without products (simulator runs have no StoreKit).
@@ -205,7 +272,7 @@ struct PaywallView: View {
 
     private var priceNotes: some View {
         Group {
-            if store.didLoad && (store.monthly == nil || store.lifetime == nil) {
+            if store.didLoad && Plan.allCases.contains(where: { product(for: $0) == nil }) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Some prices are unavailable from the App Store.").font(.footnote)
                     Button("Reload prices") {
@@ -231,7 +298,9 @@ struct PaywallView: View {
         return Button { selectedPlan = plan } label: {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
+                    // Three plans share the width: names stay on one line ("Monthly", not "Month-ly").
                     Text(plan.rawValue.localized).font(.subheadline.weight(.semibold))
+                        .lineLimit(1).minimumScaleFactor(0.7)
                     Spacer(minLength: 2)
                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                         .foregroundStyle(selected ? Theme.v : .white.opacity(0.35))
@@ -245,7 +314,8 @@ struct PaywallView: View {
                 } else {
                     Text("Unavailable").font(.subheadline)
                 }
-                Text(plan.payment.localized).font(.footnote).foregroundStyle(Theme.wafer.opacity(0.75))
+                Text(payment(for: plan)).font(.footnote).foregroundStyle(Theme.wafer.opacity(0.75))
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .padding(14)

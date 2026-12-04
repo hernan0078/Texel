@@ -111,12 +111,14 @@ struct SwitchPlayerView: View {
     @State private var session = SwitchSession()
     @State private var surface = SwitchSurface()
     @State private var showMenu = false
+    @AppStorage(FrameRate.showKey) private var showFrameRate = false
     @State private var exitConfirmation = ExitConfirmation()
     @State private var showControlSettings = false
     @State private var showPreferences = false
     @State private var showMusicProviders = false
     @State private var showPauseSound = false
     @State private var menuIndex = 0
+    @State private var menuHold: DispatchWorkItem?
     @State private var pickingKeys = false
     @State private var keyError: String?
     @State private var keysReady = FileManager.default.fileExists(atPath: SwitchCore.keysURL.path)
@@ -201,11 +203,17 @@ struct SwitchPlayerView: View {
                             session.start(game: library.fileURL(for: game), layer: layer, imageLayer: surface.imageLayer,
                                           renderScale: preferences.profile().switchRenderScale,
                                           language: GameLanguage.environment(for: .nintendoSwitch,
-                                                                             language: preferences.language(for: .nintendoSwitch))?.value)
+                                                                             language: preferences.language(for: .nintendoSwitch))?.value,
+                                          controller: preferences.switchController)
                         }.aspectRatio(16.0 / 9, contentMode: .fit)
                         // Centred on the game's screen, not on the whole view, where it sat over the controls.
                         .overlay {
                             if !session.rendering { GameLoadingView(game: game) }
+                        }
+                        .overlay(alignment: .topLeading) {
+                            if showFrameRate, session.rendering, session.measuredFPS > 0 {
+                                FrameRateBadge(fps: session.measuredFPS).padding(8)
+                            }
                         }
                     }
                 }
@@ -235,6 +243,7 @@ struct SwitchPlayerView: View {
             session.input.system = game.system
             session.input.mapping = mappings.active(for: game, isPro: pro.isPro)
         }
+        .recordsFrameRate(game: game.id, running: !showMenu && phase == .active && session.rendering) { session.measuredFPS }
         .onDisappear { session.stop() }
         .keepsScreenAwakeWhilePlaying()
         .onChange(of: session.finished) { if session.finished { dismiss() } }
@@ -245,14 +254,42 @@ struct SwitchPlayerView: View {
         // brightness and music. It used to be a bare dialog with only "Return to library".
         .overlay { if showMenu { pauseMenu } }
         .overlay { ExitConfirmationCard(confirmation: exitConfirmation, gameTitle: game.title) { session.stop(); dismiss() } }
-        .onChange(of: showMenu) { if !showMenu { exitConfirmation.dismiss() } }
+        .onChange(of: showMenu) {
+            if !showMenu { exitConfirmation.dismiss() }
+            // While playing, controller buttons belong to the game: no menu navigation and no interface sounds
+            // (players heard a click on every button press). The pause menu takes them back.
+            pad.suppressNavigation = !showMenu
+        }
         .modifier(InGameControls(game: game, presented: $showControlSettings, supportsImports: false))
         // The game asks for text (a name, a message): Texel's text box stands in for the Switch keyboard.
         .modifier(SwitchTextBox(session: session))
         .sheet(isPresented: $showPreferences, onDismiss: {
             session.input.mapping = mappings.active(for: game, isPro: pro.isPro)
-        }) { GamePreferencesView(game: game) }
+        }) { Group { GamePreferencesView(game: game) }.texelEnvironment() }
         .onAppear {
+            pad.suppressNavigation = !showMenu
+            // The controller's Menu button is the game's + (SwitchCore reads it directly). Here, as on the other
+            // consoles, holding it opens Texel's pause menu and pressing it in the menu closes it. Before, every press
+            // also beeped and opened the app's quick panel under the game.
+            pad.onRawMenu = { pressed in
+                if showMenu {
+                    if pressed, !showPreferences, !showControlSettings, !showMusicProviders, !showPauseSound {
+                        showMenu = false
+                    }
+                    return
+                }
+                if pressed {
+                    let hold = DispatchWorkItem {
+                        menuHold = nil
+                        showMenu = true
+                    }
+                    menuHold = hold
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: hold)
+                } else {
+                    menuHold?.cancel()
+                    menuHold = nil
+                }
+            }
             pad.push("switch-player") { command in
                 guard showMenu, !showPreferences, !showControlSettings, !showMusicProviders, !showPauseSound else { return }
                 if exitConfirmation.isShown {
@@ -270,7 +307,13 @@ struct SwitchPlayerView: View {
                 }
             }
         }
-        .onDisappear { pad.pop("switch-player") }
+        .onDisappear {
+            pad.pop("switch-player")
+            menuHold?.cancel()
+            menuHold = nil
+            pad.onRawMenu = nil
+            pad.suppressNavigation = false
+        }
         #if DEBUG
         // Test hook: `-switchKeyboardTest` asks for text through the engine's keyboard callback after 10 s.
         .task {

@@ -11,19 +11,19 @@ enum WhatsNew {
         var id: String { title }
     }
 
-    static let version = "1.0.4"
+    static let version = "1.0.5"
 
     static let items: [Item] = [
+        Item(symbol: "macbook.and.iphone", title: "Texel for Mac is coming",
+             detail: "Texel Pro will include the Mac version: one purchase for iPhone, iPad and Mac, with your saves in sync."),
+        Item(symbol: "gift.fill", title: "Try Texel Pro free",
+             detail: "The new yearly plan starts with 7 days free. Monthly and Lifetime are still there."),
         Item(symbol: "bolt.fill", title: "Faster Switch games",
-             detail: "The Switch engine is faster and steadier, and games that ask you to type now open Texel's text box."),
-        Item(symbol: "arrow.down.circle.fill", title: "3DS updates and DLC",
-             detail: "Add a game's update or DLC (.cia) the same way you add a game, and Texel installs it for that game."),
-        Item(symbol: "checkmark.seal.fill", title: "Tested games",
-             detail: "A game's page shows how it ran in our tests on each iPhone, and How does it run? lets you tell us how it runs on yours."),
-        Item(symbol: "externaldrive.fill", title: "Move your 3DS saves",
-             detail: "Export a 3DS game's save to Files, or import one from Checkpoint, JKSM or another emulator, in Save files."),
-        Item(symbol: "book", title: "DS games held sideways",
-             detail: "For Brain Age and other DS games you hold like a book, turn on Hold sideways in the game's settings."),
+             detail: "Zorro and other 3D games run faster, and TMNT: Shredder's Revenge no longer closes after its logos."),
+        Item(symbol: "person.crop.circle", title: "Your name in Switch games",
+             detail: "Choose the name Switch games greet you with in Settings, and see a game's installed updates and DLC on its page."),
+        Item(symbol: "square.grid.2x2.fill", title: "Covers for iOS games",
+             detail: "iOS games in grid view get cover art like console games, and switching between grid and list is smoother."),
     ]
 
     private static let key = "whatsNew.lastShownVersion"

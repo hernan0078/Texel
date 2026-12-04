@@ -1,0 +1,37 @@
+diff --git a/src/Ryujinx.HLE/HOS/Kernel/Threading/KThread.cs b/src/Ryujinx.HLE/HOS/Kernel/Threading/KThread.cs
+index 2a2991b..228c661 100644
+--- a/src/Ryujinx.HLE/HOS/Kernel/Threading/KThread.cs
++++ b/src/Ryujinx.HLE/HOS/Kernel/Threading/KThread.cs
+@@ -38,6 +38,23 @@ namespace Ryujinx.HLE.HOS.Kernel.Threading
+ 
+         public const int MaxWaitSyncObjects = 64;
+ 
++        // A waiting guest thread spins and yields before it blocks: with ManualResetEventSlim's default count (10)
++        // that was 8 to 11% of the app's CPU time in 3D Switch games on an iPhone 18 Pro (3 Dec 2026).
++        // TEXEL_SWITCH_SCHED_SPIN=<n> sets another count for measurements. The default stays 10: in single Zorro
++        // runs a count of 2 held 49 fps in a scene where 10 and 0 reached 60, so a lower count needs an
++        // interleaved comparison on the phone before it becomes the default.
++        private static readonly int s_schedulerSpinCount = ResolveSchedulerSpinCount();
++
++        private static int ResolveSchedulerSpinCount()
++        {
++            string value = Environment.GetEnvironmentVariable("TEXEL_SWITCH_SCHED_SPIN");
++            if (!string.IsNullOrEmpty(value) && int.TryParse(value, out int parsed) && parsed >= 0 && parsed <= 2047)
++            {
++                return parsed;
++            }
++            return 10;
++        }
++
+         private ManualResetEventSlim _schedulerWaitEvent;
+ 
+         public ManualResetEventSlim SchedulerWaitEvent => _schedulerWaitEvent;
+@@ -1272,7 +1289,7 @@ namespace Ryujinx.HLE.HOS.Kernel.Threading
+         {
+             if (_schedulerWaitEvent == null)
+             {
+-                ManualResetEventSlim schedulerWaitEvent = new(false);
++                ManualResetEventSlim schedulerWaitEvent = new(false, s_schedulerSpinCount);
+ 
+                 if (Interlocked.Exchange(ref _schedulerWaitEvent, schedulerWaitEvent) == null)
+                 {

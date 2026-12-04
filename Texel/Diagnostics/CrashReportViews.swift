@@ -44,6 +44,11 @@ extension CrashReport {
         return files
     }
 
+    /// For the share sheet: what the email would carry.
+    var shareMessage: ReportShare {
+        ReportShare(subject: subject, body: mailBody, attachments: mailAttachments)
+    }
+
     /// For another email app: the summary only, short enough for a mailto link.
     var mailtoURL: URL? {
         var parts = URLComponents()
@@ -60,6 +65,7 @@ private struct CrashReportMail: ViewModifier {
     @Binding var report: CrashReport?
     @State private var composing: CrashReport?
     @State private var fallback: CrashReport?
+    @State private var sharing: ReportShare?
     @Environment(\.openURL) private var openURL
 
     func body(content: Content) -> some View {
@@ -69,21 +75,35 @@ private struct CrashReportMail: ViewModifier {
                 report = nil
                 if MFMailComposeViewController.canSendMail() { composing = value } else { fallback = value }
             }
-            .sheet(item: $composing) { report in
+            .sheet(item: $composing) { report in Group {
                 MailComposer(subject: report.subject, body: report.mailBody, attachments: report.mailAttachments)
                     .ignoresSafeArea()
-            }
+            }.texelEnvironment() }
             .alert("No email account on this device", isPresented: Binding(get: { fallback != nil }, set: { if !$0 { fallback = nil } })) {
                 Button("Copy report") {
                     if let fallback { UIPasteboard.general.string = DeveloperContact.email + "\n\n" + fallback.subject + "\n\n" + fallback.text }
                 }
                 Button("Open in another email app") {
-                    if let url = fallback?.mailtoURL { openURL(url) }
+                    guard let report = fallback else { return }
+                    // No app takes the link on a phone without an email app: offer the share sheet instead of nothing.
+                    guard let url = report.mailtoURL else { return share(report) }
+                    openURL(url) { accepted in if !accepted { share(report) } }
+                }
+                Button("Share…") {
+                    if let report = fallback { share(report) }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text(String(format: "Write to %@. Texel can copy the whole report for you to paste into the email.".localized, DeveloperContact.email))
             }
+            .sheet(item: $sharing) { presented in Group { ReportShareSheet(share: presented).ignoresSafeArea() }.texelEnvironment() }
+    }
+
+    /// The whole report for any app in the share sheet, with the same attachments the email would have.
+    private func share(_ report: CrashReport) {
+        let message = report.shareMessage
+        // The alert is still closing when its button runs; a sheet asked for in the same pass is dropped.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { sharing = message }
     }
 }
 
@@ -124,7 +144,7 @@ struct CrashReportOfferCard: View {
         .crashReportMail($sending)
         #if DEBUG
         // Test hooks: `-showCrashReports` opens Settings' list of reports, `-showCrashReport` the newest one.
-        .sheet(isPresented: $debugScreen) {
+        .sheet(isPresented: $debugScreen) { Group {
             NavigationStack {
                 if ProcessInfo.processInfo.arguments.contains("-showCrashReport"), let newest = CrashReporter.shared.reports.first {
                     CrashReportDetailView(reportID: newest.id)
@@ -132,7 +152,7 @@ struct CrashReportOfferCard: View {
                     CrashReportsView()
                 }
             }
-        }
+        }.texelEnvironment() }
         .task {
             let arguments = ProcessInfo.processInfo.arguments
             guard arguments.contains("-showCrashReports") || arguments.contains("-showCrashReport") else { return }

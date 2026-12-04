@@ -1,0 +1,135 @@
+From: Texel
+Subject: [PATCH] Texel Switch: controller type per game; games that refuse the Pro Controller are played handheld
+
+Texel offered one Pro Controller. Pokemon: Let's Go, Pikachu! and Eevee! accept only a single Joy-Con or handheld
+play, so the engine's remapping left no controller connected and the game could not go on (player report, 3 Dec
+2026). TEXEL_SWITCH_CONTROLLER now takes "pro", "handheld" or "pair" (the game's "Switch controller" setting in
+Texel). Unset is Automatic: a Pro Controller, and when a game's supported styles hold neither that nor a Joy-Con
+pair but do hold Handheld, Texel's pad moves to the Handheld slot (and back if the game later accepts a Pro
+Controller). TEXEL_SWITCH_STYLE_MASK=<hex> narrows any game's styles for testing. The controller applet's retry
+no longer spins a core.
+---
+diff --git a/src/Ryujinx.HLE/HOS/Services/Hid/HidDevices/NpadDevices.cs b/src/Ryujinx.HLE/HOS/Services/Hid/HidDevices/NpadDevices.cs
+index 5acee3b..b3abdc9 100644
+--- a/src/Ryujinx.HLE/HOS/Services/Hid/HidDevices/NpadDevices.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Hid/HidDevices/NpadDevices.cs
+@@ -33,6 +33,13 @@ namespace Ryujinx.HLE.HOS.Services.Hid
+         internal bool SixAxisActive = false; // TODO: link to hidserver when implemented
+         internal ControllerType SupportedStyleSets { get; set; }
+ 
++        // Texel: true while a game that refuses the Pro Controller is played as the console held in the hands.
++        // Texel.Switch then sends its pad to the Handheld slot.
++        public bool TexelPlaysHandheld { get; private set; }
++
++        // Texel: the player left the controller on Automatic, so the rule in Remap may move the pad to Handheld.
++        public bool TexelAutomatic { get; set; }
++
+         public Dictionary<PlayerIndex, ConcurrentQueue<(VibrationValue, VibrationValue)>> RumbleQueues = new();
+         public Dictionary<PlayerIndex, (VibrationValue, VibrationValue)> LastVibrationValues = new();
+ 
+@@ -129,6 +136,7 @@ namespace Ryujinx.HLE.HOS.Services.Hid
+         public void Configure(params ReadOnlySpan<ControllerConfig> configs)
+         {
+             _configuredTypes = new ControllerType[MaxControllers];
++            TexelPlaysHandheld = false;
+ 
+             for (int i = 0; i < configs.Length; ++i)
+             {
+@@ -178,6 +186,23 @@ namespace Ryujinx.HLE.HOS.Services.Hid
+ 
+         private void Remap()
+         {
++            // On Automatic, Texel offers one Pro Controller. Some games take neither that nor a Joy-Con pair (Pokemon: Let's
++            // Go, Pikachu! and Eevee! accept a single Joy-Con or handheld play only): the rule below then left no
++            // controller at all and the game could not go on. Such a game is played as the console held in the hands,
++            // and goes back to the Pro Controller if it later accepts one.
++            bool texelPad = TexelAutomatic && (TexelPlaysHandheld || _configuredTypes[(int)PlayerIndex.Player1] == ControllerType.ProController);
++            bool handheldOnly = (SupportedStyleSets & (ControllerType.ProController | ControllerType.JoyconPair)) == 0
++                && (SupportedStyleSets & ControllerType.Handheld) != 0 && !_device.System.State.DockedMode;
++            if (texelPad && handheldOnly != TexelPlaysHandheld)
++            {
++                TexelPlaysHandheld = handheldOnly;
++                _configuredTypes[(int)PlayerIndex.Player1] = handheldOnly ? ControllerType.None : ControllerType.ProController;
++                _configuredTypes[(int)PlayerIndex.Handheld] = handheldOnly ? ControllerType.Handheld : ControllerType.None;
++                Logger.Info?.Print(LogClass.Hid, handheldOnly
++                    ? $"Texel: the game accepts '{SupportedStyleSets}', not a Pro Controller. Playing handheld."
++                    : "Texel: the game accepts a Pro Controller again.");
++            }
++
+             // Remap/Init if necessary
+             for (int i = 0; i < MaxControllers; ++i)
+             {
+diff --git a/src/Ryujinx.HLE/HOS/Services/Hid/IHidServer.cs b/src/Ryujinx.HLE/HOS/Services/Hid/IHidServer.cs
+index daff53d..4f459c8 100644
+--- a/src/Ryujinx.HLE/HOS/Services/Hid/IHidServer.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Hid/IHidServer.cs
+@@ -740,6 +740,14 @@ namespace Ryujinx.HLE.HOS.Services.Hid
+ 
+             Logger.Stub?.PrintStub(LogClass.ServiceHid, new { pid, appletResourceUserId, type });
+ 
++            // Texel test switch: TEXEL_SWITCH_STYLE_MASK=<hex> keeps only those styles, to make any game behave like
++            // one that refuses the Pro Controller (0x1A = Handheld, left Joy-Con, right Joy-Con).
++            if (uint.TryParse(Environment.GetEnvironmentVariable("TEXEL_SWITCH_STYLE_MASK")?.Replace("0x", ""),
++                    System.Globalization.NumberStyles.HexNumber, null, out uint mask) && mask != 0)
++            {
++                type &= (ControllerType)mask;
++            }
++
+             context.Device.Hid.Npads.SupportedStyleSets = type;
+ 
+             return ResultCode.Success;
+diff --git a/src/Texel.Switch/Core.cs b/src/Texel.Switch/Core.cs
+index 3fe2858..22e9b80 100644
+--- a/src/Texel.Switch/Core.cs
++++ b/src/Texel.Switch/Core.cs
+@@ -183,12 +183,20 @@ namespace Texel.SwitchCore
+                 try
+                 {
+                     _content.LoadEntries(device);
+-                    // TEXEL_SWITCH_CONTROLLER=handheld: the console held in the hands with its Joy-Con attached, the
+-                    // mode in which games take touches on the screen. Otherwise a Pro Controller, as before.
+-                    bool handheld = Environment.GetEnvironmentVariable("TEXEL_SWITCH_CONTROLLER") == "handheld";
+-                    PlayerIndex player = handheld ? PlayerIndex.Handheld : PlayerIndex.Player1;
++                    // TEXEL_SWITCH_CONTROLLER, the game's "Switch controller" setting in Texel: "pro", "handheld" (the
++                    // console held in the hands, as a Switch Lite) or "pair" (two Joy-Con as one controller). Unset is
++                    // Automatic: a Pro Controller, or handheld for a game that refuses one (NpadDevices.Remap).
++                    string controller = Environment.GetEnvironmentVariable("TEXEL_SWITCH_CONTROLLER");
++                    ControllerType controllerType = controller switch
++                    {
++                        "handheld" => ControllerType.Handheld,
++                        "pair" => ControllerType.JoyconPair,
++                        _ => ControllerType.ProController,
++                    };
++                    PlayerIndex player = controllerType == ControllerType.Handheld ? PlayerIndex.Handheld : PlayerIndex.Player1;
+                     lock (Sync) _pad.PlayerId = player;
+-                    device.Hid.Npads.Configure(new ControllerConfig { Player = player, Type = handheld ? ControllerType.Handheld : ControllerType.ProController });
++                    device.Hid.Npads.Configure(new ControllerConfig { Player = player, Type = controllerType });
++                    device.Hid.Npads.TexelAutomatic = controller is not ("pro" or "handheld" or "pair");
+                     bool loaded = Path.GetExtension(game).ToLowerInvariant() switch
+                     {
+                         ".nsp" => device.LoadNsp(game),
+@@ -231,7 +239,8 @@ namespace Texel.SwitchCore
+                         float volume = -1f;
+                         lock (Sync)
+                         {
+-                            _pad.PlayerId = player;
++                            // A game that refuses the Pro Controller is played handheld (NpadDevices.Remap).
++                            _pad.PlayerId = device.Hid.Npads.TexelPlaysHandheld ? PlayerIndex.Handheld : player;
+                             samples[0] = _pad;
+                             requestedPause = _paused;
+                             if (_volumeChanged) { volume = _volume; _volumeChanged = false; }
+diff --git a/src/Texel.Switch/TexelUIHandler.cs b/src/Texel.Switch/TexelUIHandler.cs
+index ac3177a..12c1dd9 100644
+--- a/src/Texel.Switch/TexelUIHandler.cs
++++ b/src/Texel.Switch/TexelUIHandler.cs
+@@ -186,7 +186,9 @@ namespace Texel.SwitchCore
+ 
+         public bool DisplayMessageDialog(ControllerAppletUIArgs args)
+         {
+-            Logger.Info?.Print(LogClass.Application, $"Controller applet: {args.PlayerCountMin}-{args.PlayerCountMax} players");
++            Logger.Info?.Print(LogClass.Application, $"Controller applet: {args.PlayerCountMin}-{args.PlayerCountMax} players, styles {args.SupportedStyles}");
++            // The applet asks again until a controller fits; don't spin a core while Texel's pad is being remapped.
++            System.Threading.Thread.Sleep(100);
+             return true;
+         }
+ 

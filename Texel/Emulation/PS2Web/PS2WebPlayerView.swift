@@ -157,6 +157,8 @@ struct PS2WebPlayerView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var session = PS2WebSession()
     @State private var showMenu = false
+    @AppStorage(FrameRate.showKey) private var showFrameRate = false
+    @Environment(\.scenePhase) private var scenePhase
     @State private var exitConfirmation = ExitConfirmation()
     @State private var screenshotStatus: String?
     @State private var showControlSettings = false
@@ -197,11 +199,7 @@ struct PS2WebPlayerView: View {
 
             VStack {
                 HStack {
-                    #if DEBUG
-                    Text(String(format: "%.0f fps", session.measuredFPS))
-                        .font(Theme.mono(11, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.5))
-                    #endif
+                    if showFrameRate, session.measuredFPS > 0 { FrameRateBadge(fps: session.measuredFPS) }
                     Spacer()
                     if !showsTouchPad || (!style.usesButtonColors && !overlay) {
                         Button { toggleMenu() } label: {
@@ -236,10 +234,11 @@ struct PS2WebPlayerView: View {
         }
         .modifier(InGameControls(game: game, presented: $showControlSettings, supportsImports: false))
         .onChange(of: showMenu) { if !showMenu { exitConfirmation.dismiss() } }
-        .sheet(isPresented: $showPreferences) { GamePreferencesView(game: game) }
+        .sheet(isPresented: $showPreferences) { Group { GamePreferencesView(game: game) }.texelEnvironment() }
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
         .onAppear(perform: begin)
+        .recordsFrameRate(game: game.id, running: !showMenu && scenePhase == .active) { session.measuredFPS }
         .onDisappear(perform: end)
         .keepsScreenAwakeWhilePlaying()
     }

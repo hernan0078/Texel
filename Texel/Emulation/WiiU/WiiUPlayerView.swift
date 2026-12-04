@@ -155,6 +155,7 @@ struct WiiUPlayerView: View {
     @State private var showPauseSound = false
     @State private var menuHold: DispatchWorkItem?
     @AppStorage("showClockInGame") private var showClockInGame = false
+    @AppStorage(FrameRate.showKey) private var showFrameRate = false
     /// Shows the GamePad's own screen below the TV picture in the console skin. Players who don't need it turn it off.
     @AppStorage("wiiu.showGamePadScreen") private var showGamePadScreen = true
     @AppStorage("wiiu.padOnly") private var padOnly = false
@@ -257,6 +258,8 @@ struct WiiUPlayerView: View {
                             .font(Theme.mono(12, weight: .bold))
                             .padding(.horizontal, 10).frame(height: 28)
                             .background(.black.opacity(0.5), in: Capsule())
+                    } else if showFrameRate, session.measuredFPS > 0 {
+                        FrameRateBadge(fps: session.measuredFPS)
                     }
                     Spacer()
                     // A console skin carries its own swap key; the others get this floating one.
@@ -296,7 +299,7 @@ struct WiiUPlayerView: View {
         }
         .modifier(InGameControls(game: game, presented: $showControlSettings, supportsImports: false))
         .onChange(of: showMenu) { if !showMenu { exitConfirmation.dismiss() } }
-        .sheet(isPresented: $showPreferences, onDismiss: applyControllerPreference) { GamePreferencesView(game: game) }
+        .sheet(isPresented: $showPreferences, onDismiss: applyControllerPreference) { Group { GamePreferencesView(game: game) }.texelEnvironment() }
         .onChange(of: pad.portRevision) { session.updatePlayers(pad.playerControllers, touchPlayerOne: touchPlayerOne) }
         .onChange(of: pad.navigationControllerID) {
             menuHold?.cancel()
@@ -342,6 +345,7 @@ struct WiiUPlayerView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase != .active, session.phase == .running, !showMenu { toggleMenu() }
         }
+        .recordsFrameRate(game: game.id, running: !showMenu && scenePhase == .active) { session.measuredFPS }
         .onDisappear(perform: end)
         .keepsScreenAwakeWhilePlaying()
     }

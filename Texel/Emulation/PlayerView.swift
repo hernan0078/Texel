@@ -1,3 +1,4 @@
+import GameController
 import SwiftUI
 import TipKit
 import UIKit
@@ -135,11 +136,14 @@ struct PlayerView: View {
     /// Test hook value: how many moments back quick rewind opens at.
     @State private var quickRewindStartBack = 0
     @State private var paywallFeature: ProFeature?
+    /// 4× fast forward was offered this session (once is enough).
+    @State private var fastForwardOffered = false
     @State private var autoSaveTimer: Timer?
     @State private var secondsSinceAutoSave = 0
     /// Seconds between automatic saves for the rewind timeline. 0 turns them off.
     @AppStorage("rewindInterval") private var rewindInterval = 30
     @AppStorage("showClockInGame") private var showClockInGame = false
+    @AppStorage(FrameRate.showKey) private var showFrameRate = false
     /// Ambient mode: the game's colours glow in the bars around the picture (consoles in `supportsAmbientGlow`).
     @AppStorage("ambientGlow") private var ambientGlow = true
     /// Tips for the game menu's symbol buttons, one at a time, for the buttons this console has (TexelTips).
@@ -345,7 +349,7 @@ struct PlayerView: View {
         }
         .environment(\.vitaUsesBothPanels, game.system == .vita && vitaTouchMode == .both)
         .modifier(InGameControls(game: game, presented: $showControlSettings))
-        .sheet(item: $paywallFeature) { PaywallView(highlight: $0) }
+        .sheet(item: $paywallFeature) { presented in Group { PaywallView(highlight: presented) }.texelEnvironment() }
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
         .focusable()
@@ -401,8 +405,8 @@ struct PlayerView: View {
         .confirmationDialog("Restart this game?", isPresented: $confirmRestart, titleVisibility: .visible) {
             Button("Restart", role: .destructive) { session.restart(); toggleMenu() }
         } message: { Text("Progress since your last save will be lost.") }
-        .sheet(isPresented: $showPreferences, onDismiss: applyControllerPreference) { GamePreferencesView(game: game) }
-        .sheet(isPresented: $showCheats) { GameCheatsView(game: game, rom: library.fileURL(for: game), session: session) }
+        .sheet(isPresented: $showPreferences, onDismiss: applyControllerPreference) { Group { GamePreferencesView(game: game) }.texelEnvironment() }
+        .sheet(isPresented: $showCheats) { Group { GameCheatsView(game: game, rom: library.fileURL(for: game), session: session) }.texelEnvironment() }
         .onAppear(perform: begin)
         .overlay {
             if translateGame && sourceLanguage != targetLanguage && !showMenu {
@@ -414,6 +418,9 @@ struct PlayerView: View {
         // from a background app, and a core still submitting frames then stops itself (PPSSPP: "Lost the Vulkan device").
         .onChange(of: scenePhase) { _, phase in
             if phase != .active, session.phase == .running, !showMenu, layoutDraft == nil { toggleMenu() }
+        }
+        .recordsFrameRate(game: game.id, running: !showMenu && scenePhase == .active && session.speed <= 1) {
+            session.measuredFPS
         }
         .onDisappear(perform: end)
         .keepsScreenAwakeWhilePlaying()
@@ -473,6 +480,7 @@ struct PlayerView: View {
                     .foregroundStyle(.white.opacity(0.28))
                     .accessibilityLabel("Clock")
                 }
+                if showFrameRate, session.measuredFPS > 0 { FrameRateBadge(fps: session.measuredFPS) }
                 if session.speed > 1 {
                     Label("\(session.speed)×", systemImage: "forward.fill")
                         .font(Theme.mono(12, weight: .bold))
@@ -596,7 +604,9 @@ struct PlayerView: View {
                 iconToggle(.fastForward, "Fast forward", "forward.fill", isOn: session.speed != 1,
                            value: session.speed == 1 ? nil : "\(session.speed)×")
             }
-            .onAppear { if menuTips == nil { menuTips = Self.menuTips(for: game.system) } }
+            // Touch players only: a popover tip can't be closed from a controller, and while it is up the menu can't
+            // present anything else.
+            .onAppear { if menuTips == nil, GCController.controllers().isEmpty { menuTips = Self.menuTips(for: game.system) } }
             if game.system.supportsTextTranslation {
                 if translateGame {
                     languagePicker(.sourceLanguage, "Game language", selection: $sourceLanguage)
@@ -828,10 +838,14 @@ struct PlayerView: View {
         case .disc:
             show(session.switchDisc() ? String(format: "Disc %lld inserted".localized, session.discNumber) : "Couldn’t switch discs")
         case .fastForward:
-            // 2× is free. 4× is part of Pro.
+            // 2× is free. 4× is part of Pro: going past 2× offers it once a session, from the paused menu.
             if pro.isPro {
                 session.speed = session.speed == 1 ? 2 : (session.speed == 2 ? 4 : 1)
             } else {
+                if session.speed == 2 && !fastForwardOffered {
+                    fastForwardOffered = true
+                    paywallFeature = .fastForward
+                }
                 session.speed = session.speed == 1 ? 2 : 1
             }
         case .screenshot:
@@ -866,8 +880,15 @@ struct PlayerView: View {
         case .loadState:
             if let slot = latestSlot { show(session.loadSlot(slot) ? "Loaded" : "Couldn't load") } else { show("No save yet") }
         case .fastForward:
+            let offersFourTimes = !pro.isPro && session.speed == 2 && !fastForwardOffered
             session.speed = session.speed == 1 ? 2 : (session.speed == 2 && pro.isPro ? 4 : 1)
-            show(session.speed == 1 ? "Normal speed" : String(format: "%lld× speed".localized, session.speed))
+            if offersFourTimes {
+                // During play a note is enough; the paywall would stop the game.
+                fastForwardOffered = true
+                show("Normal speed · 4× is part of Texel Pro")
+            } else {
+                show(session.speed == 1 ? "Normal speed" : String(format: "%lld× speed".localized, session.speed))
+            }
         case .controls: showControlSettings = true
         case .menu: toggleMenu()
         }
@@ -922,7 +943,8 @@ struct PlayerView: View {
         if save, let draft = layoutDraft { touchLayouts.save(draft, for: game, thisGameOnly: thisGameOnly) }
         layoutDraft = nil
         layoutSelection = nil
-        pad.suppressNavigation = false
+        // The game resumes, so the controller goes back to the game: no menu navigation or interface sounds.
+        pad.suppressNavigation = true
         session.resume()
     }
 
@@ -1013,6 +1035,11 @@ struct PlayerView: View {
         session.saveSlot((autos.map(\.index).max() ?? 0) + 1, kind: .auto)
         // `slots` is newest first; drop whatever falls past the limit.
         autos.dropFirst(limit - 1).forEach(SaveStateStore.delete)
+        // The first time Free replaces its oldest automatic save, say once that Pro keeps more.
+        if !pro.isPro, autos.count >= limit, !UserDefaults.standard.bool(forKey: "pro.autoSaveNoteShown") {
+            UserDefaults.standard.set(true, forKey: "pro.autoSaveNoteShown")
+            show("Automatic save · Texel Pro keeps up to 40")
+        }
     }
 
     /// From the slowdown notice: this game plays without its effect from now on.
@@ -1053,7 +1080,7 @@ struct PlayerView: View {
                                 keepWhenSlow: preferences.keepsScreenEffectWhenSlow == true)
         session.dsTopScreenOnTV = game.system == .nds && preferences.dsTopScreenOnTV == true
         dsSwapScreens = game.system == .nds && preferences.dsSwapScreens == true
-        dsBook = game.system == .nds ? preferences.dsBook : nil
+        dsBook = game.system == .nds && FoldingPhone.isCurrent ? preferences.dsBook : nil
         #if DEBUG
         if let side = UserDefaults.standard.string(forKey: "dsBook"), game.system == .nds { dsBook = DSBook(rawValue: side) }
         #endif

@@ -177,8 +177,8 @@ targets:
       path: Texel/Resources/Info.plist
       properties:
         CFBundleDisplayName: Texel
-        CFBundleShortVersionString: "1.0.4"
-        CFBundleVersion: "17"
+        CFBundleShortVersionString: "1.0.5"
+        CFBundleVersion: "20"
         UIAppFonts:
           - Oxanium-Bold.ttf
         UIApplicationSceneManifest:

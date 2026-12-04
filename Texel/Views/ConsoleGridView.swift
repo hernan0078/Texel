@@ -7,7 +7,12 @@ struct ConsoleGridView: View {
     @Environment(LibraryStore.self) private var library
     @Environment(LauncherStore.self) private var launcher
     @Environment(ControllerManager.self) private var pad
+    /// False while the regular layout is in front: the grid stays built so switching back is instant, but it doesn't
+    /// take controller input.
+    var isActive = true
     @State private var model = GridModel()
+    /// The iOS game whose cover is being chosen.
+    @State private var artworkApp: StoreApp?
 
     enum Tab: Hashable {
         case all, ios, system(GameSystem)
@@ -154,8 +159,13 @@ struct ConsoleGridView: View {
             .onChange(of: columns) { _, value in model.columns = value }
             .onChange(of: shelf) { _, value in model.shelf = value }
         }
-        .onAppear { pad.push("grid", handle) }
-        .onDisappear { pad.pop("grid") }
+        .onChange(of: isActive, initial: true) { _, active in
+            if active { pad.push("grid", handle) } else { pad.pop("grid") }
+        }
+        .onDisappear { if isActive { pad.pop("grid") } }
+        .sheet(item: $artworkApp) { presented in Group { AppArtworkSheet(app: presented) }.texelEnvironment() }
+        // iOS games get covers like console games once the grid is in front.
+        .task(id: isActive) { if isActive { await launcher.fetchMissingCovers() } }
     }
 
     // MARK: Bars
@@ -327,17 +337,10 @@ struct ConsoleGridView: View {
                         if tab == .all { library.prepareGridArt(for: game, preferring: tileArt) }
                     }
             case .app(let app):
-                ZStack {
-                    LinearGradient(
-                        colors: [.white.opacity(0.16), .white.opacity(0.05)], startPoint: .top, endPoint: .bottom)
-                    VStack(spacing: 10) {
-                        AppIconView(app: app, size: 84)
-                        Text(app.name)
-                            .font(Theme.display(14, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(2).multilineTextAlignment(.center)
-                            .padding(.horizontal, 10)
-                    }
+                if let cover = launcher.cover(for: app) {
+                    AppCoverTile(app: app, cover: cover, revision: launcher.coverRevisions[app.id] ?? 0)
+                } else {
+                    appIconTile(app)
                 }
             case .add:
                 ZStack {
@@ -356,7 +359,31 @@ struct ConsoleGridView: View {
         .zIndex(focused ? 1 : 0)
         .accessibilityAddTraits(.isButton)
         .contextMenu {
-            if case .game(let game) = item { ChangeArtworkButton(game: game, slot: tileArt) }
+            switch item {
+            case .game(let game): ChangeArtworkButton(game: game, slot: tileArt)
+            case .app(let storeApp):
+                Button("Change artwork", systemImage: "photo.on.rectangle") { artworkApp = storeApp }
+                if launcher.coverRevisions[storeApp.id] != nil {
+                    Button("Use App Store icon", systemImage: "arrow.uturn.backward") { launcher.removeCover(for: storeApp) }
+                }
+            case .add: EmptyView()
+            }
+        }
+    }
+
+    /// An iOS game without a chosen cover: its App Store icon and name.
+    private func appIconTile(_ app: StoreApp) -> some View {
+        ZStack {
+            LinearGradient(
+                colors: [.white.opacity(0.16), .white.opacity(0.05)], startPoint: .top, endPoint: .bottom)
+            VStack(spacing: 10) {
+                AppIconView(app: app, size: 84)
+                Text(app.name)
+                    .font(Theme.display(14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(2).multilineTextAlignment(.center)
+                    .padding(.horizontal, 10)
+            }
         }
     }
 
@@ -391,5 +418,32 @@ struct ConsoleGridView: View {
         let count = tabs.count
         model.tabIndex = (model.tabIndex + step + count) % count
         model.focus = 0
+    }
+}
+
+/// An iOS game's chosen cover, drawn the way a console game's cover is in the mixed grid:
+/// the whole picture, with its own colors filling any margin.
+private struct AppCoverTile: View {
+    let app: StoreApp
+    let cover: UIImage
+    let revision: Int
+
+    var body: some View {
+        GeometryReader { geo in
+            let aspect = geo.size.width / max(1, geo.size.height)
+            ZStack {
+                Theme.substrate
+                if CoverFiles.coverage(of: cover, in: aspect) < 0.98 {
+                    Image(uiImage: AppArtFiles.colorField(for: cover, appID: app.id, revision: revision))
+                        .resizable().interpolation(.high)
+                        .overlay(.black.opacity(0.24))
+                }
+                Image(uiImage: cover).resizable().interpolation(.high).scaledToFit()
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: "\(app.name), iOS"))
     }
 }

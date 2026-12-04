@@ -3,7 +3,7 @@ import StoreKit
 
 /// What Texel Pro adds. Each case is something that exists in the app today.
 enum ProFeature: String, CaseIterable, Identifiable {
-    case rewind, fastForward, saveStates, skins, mapping, touchLayout
+    case rewind, fastForward, saveStates, resolution, skins, mapping, touchLayout
 
     var id: String { rawValue }
 
@@ -12,6 +12,7 @@ enum ProFeature: String, CaseIterable, Identifiable {
         case .rewind: "Rewind & automatic saves"
         case .fastForward: "Fast forward"
         case .saveStates: "Save states"
+        case .resolution: "Higher resolution"
         case .skins: "Controller skins"
         case .mapping: "Controller mapping"
         case .touchLayout: "Touch layouts"
@@ -23,6 +24,7 @@ enum ProFeature: String, CaseIterable, Identifiable {
         case .rewind: "clock.arrow.circlepath"
         case .fastForward: "forward.fill"
         case .saveStates: "square.and.arrow.down"
+        case .resolution: "sparkles.tv"
         case .skins: "paintpalette.fill"
         case .mapping: "gamecontroller.fill"
         case .touchLayout: "hand.draw.fill"
@@ -34,6 +36,7 @@ enum ProFeature: String, CaseIterable, Identifiable {
         case .rewind: "3 automatic saves, every 5 minutes"
         case .fastForward: "Up to 2×"
         case .saveStates: String(format: "%lld per game".localized, ProStore.freeSaveSlots)
+        case .resolution: "Each console's normal resolution"
         case .skins: "Original and Texel skins, plus imports"
         case .mapping: "1 profile per console"
         case .touchLayout: "1 layout per console"
@@ -45,6 +48,7 @@ enum ProFeature: String, CaseIterable, Identifiable {
         case .rewind: "Scrub back through recent gameplay on supported systems. Keep up to 40 automatic saves."
         case .fastForward: "Play at up to 4× speed."
         case .saveStates: "Keep unlimited manual save slots for each game."
+        case .resolution: "Sharper PS2, 3DS, PSP, GameCube and Wii games, at up to 4× the console's resolution."
         case .skins: "Play with the Midnight, Clear and Sorbet finishes."
         case .mapping: "Create unlimited profiles and assign them per game."
         case .touchLayout: "Give each game its own on-screen button layout."
@@ -56,6 +60,7 @@ enum ProFeature: String, CaseIterable, Identifiable {
 @Observable
 final class ProStore {
     static let monthlyID = "app.texel.emulator.pro.monthly"
+    static let yearlyID = "app.texel.emulator.pro.yearly"
     static let lifetimeID = "app.texel.emulator.pro.lifetime"
     static let tipIDs = ["app.texel.emulator.tip.small", "app.texel.emulator.tip.medium", "app.texel.emulator.tip.large"]
     static let freeSaveSlots = 3
@@ -68,7 +73,11 @@ final class ProStore {
         return url
     }
 
-    private var hasPurchasedPro = false
+    private var hasPurchasedPro = false {
+        didSet { Self.entitled = isPro }
+    }
+    /// Pro as last known, for code that runs outside the views (a game's launch options). Main-thread writes only.
+    nonisolated(unsafe) static var entitled = false
     #if DEBUG && TEXEL_PRO_PREVIEW
     var previewUnlock = UserDefaults.standard.object(forKey: "texel.previewUnlock") as? Bool ?? true {
         didSet { UserDefaults.standard.set(previewUnlock, forKey: "texel.previewUnlock") }
@@ -87,6 +96,8 @@ final class ProStore {
     private(set) var products: [String: Product] = [:]
     private(set) var didLoad = false
     private(set) var purchasing: String?
+    /// True while this Apple Account can still start the yearly plan's free week.
+    private(set) var yearlyTrialAvailable = false
     var message: String?
 
     @ObservationIgnored private var updates: Task<Void, Never>?
@@ -95,6 +106,9 @@ final class ProStore {
     #endif
 
     var monthly: Product? { products[Self.monthlyID] }
+    var yearly: Product? { products[Self.yearlyID] }
+    /// The products that unlock Pro.
+    static let proIDs = [yearlyID, monthlyID, lifetimeID]
     var lifetime: Product? { products[Self.lifetimeID] }
     var tips: [Product] { Self.tipIDs.compactMap { products[$0] } }
 
@@ -116,9 +130,10 @@ final class ProStore {
 
     @MainActor
     func loadProducts() async {
-        let ids = [Self.monthlyID, Self.lifetimeID] + Self.tipIDs
+        let ids = Self.proIDs + Self.tipIDs
         let loaded = (try? await Product.products(for: ids)) ?? []
         products = Dictionary(uniqueKeysWithValues: loaded.map { ($0.id, $0) })
+        await refreshTrial()
         didLoad = true
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-logStoreKit") {
@@ -137,12 +152,37 @@ final class ProStore {
         var entitled = false
         for await result in Transaction.currentEntitlements {
             if case .verified(let transaction) = result,
-               [Self.monthlyID, Self.lifetimeID].contains(transaction.productID),
+               Self.proIDs.contains(transaction.productID),
                transaction.revocationDate == nil {
                 entitled = true
             }
         }
         hasPurchasedPro = entitled
+        Self.entitled = isPro
+        await refreshTrial()
+    }
+
+    /// The free week is offered once per Apple Account and subscription group, and only if the yearly plan has one.
+    @MainActor
+    private func refreshTrial() async {
+        guard let subscription = yearly?.subscription, subscription.introductoryOffer?.paymentMode == .freeTrial else {
+            yearlyTrialAvailable = false
+            return
+        }
+        yearlyTrialAvailable = await subscription.isEligibleForIntroOffer
+    }
+
+    /// "7 days free", from the yearly plan's own offer, so a change in App Store Connect shows up without an update.
+    var trialLength: String? {
+        guard yearlyTrialAvailable, let period = yearly?.subscription?.introductoryOffer?.period else { return nil }
+        let days = switch period.unit {
+        case .day: period.value
+        case .week: period.value * 7
+        case .month: period.value * 30
+        case .year: period.value * 365
+        @unknown default: period.value
+        }
+        return String(format: "%lld days free".localized, days)
     }
 
     @MainActor

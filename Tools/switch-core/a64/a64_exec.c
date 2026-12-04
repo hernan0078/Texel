@@ -1673,26 +1673,46 @@ void a64_op_ldr_vec_lit(A64State *s, const A64Op *op) {
 // ---- Global exclusive monitor ----
 // LDXR/STXR used to succeed whenever the value was unchanged, so another thread's A -> B -> A went unnoticed. Lock-free
 // code written for ARM (Unity's job queues and allocators, Mono, NintendoSDK) relies on the hardware failing the STXR
-// after ANY successful exclusive store by another core. Each 64-byte host granule hashes to a slot with a write count:
-// LDXR records it, a successful STXR bumps it under the slot's lock, and an STXR whose slot moved fails. Like
-// Dynarmic's monitor, plain stores don't clear reservations; hash collisions only cause a retry.
-#define A64_EXCL_SLOTS 4096u
-static uint32_t g_excl_tags[A64_EXCL_SLOTS];
-static uint8_t g_excl_locks[A64_EXCL_SLOTS];
+// after ANY successful exclusive store by another core. Each 64-byte host granule hashes to a cache-line-isolated slot
+// packing a write counter (bits 31:1, always even) and a lock bit (bit 0) into one atomic word:
+//   - LDXR snapshots the unlocked even tag before reading *hp.
+//   - STXR verifies the tag AND acquires bit 0 in one atomic CAS; if another thread already moved the tag, STXR fails
+//     immediately without taking the lock or dirtying the line. On success, one release store bumps the tag by 2 and
+//     clears bit 0. Padding each slot to 64 bytes eliminates false sharing across guest threads.
+#define A64_EXCL_SLOTS 1024u
+typedef struct {
+    _Alignas(64) uint32_t state;
+} A64ExclSlot;
+static A64ExclSlot g_excl_slots[A64_EXCL_SLOTS];
 
 static inline uint32_t a64_excl_slot(const void *host) {
     uint64_t granule = (uint64_t)(uintptr_t)host >> 6;
-    return (uint32_t)((granule * UINT64_C(0x9E3779B97F4A7C15)) >> 52) & (A64_EXCL_SLOTS - 1u);
+    return (uint32_t)((granule * UINT64_C(0x9E3779B97F4A7C15)) >> 54) & (A64_EXCL_SLOTS - 1u);
 }
 
-static inline void a64_excl_lock(uint32_t slot) {
-    while (__atomic_test_and_set(&g_excl_locks[slot], __ATOMIC_ACQUIRE)) {
-        while (__atomic_load_n(&g_excl_locks[slot], __ATOMIC_RELAXED)) __builtin_arm_yield();
+static inline uint32_t a64_excl_load_tag(uint32_t slot) {
+    uint32_t t = __atomic_load_n(&g_excl_slots[slot].state, __ATOMIC_ACQUIRE);
+    while (A64_UNLIKELY((t & 1u) != 0u)) {
+        __builtin_arm_yield();
+        t = __atomic_load_n(&g_excl_slots[slot].state, __ATOMIC_ACQUIRE);
     }
+    return t;
 }
 
-static inline void a64_excl_unlock(uint32_t slot) {
-    __atomic_clear(&g_excl_locks[slot], __ATOMIC_RELEASE);
+static inline bool a64_excl_try_lock_tag(uint32_t slot, uint32_t tag) {
+    uint32_t exp = tag;
+    if (__builtin_expect(__atomic_compare_exchange_n(&g_excl_slots[slot].state, &exp, tag | 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1)) {
+        return true;
+    }
+    while ((exp & ~1u) == tag) {
+        if ((exp & 1u) != 0u) {
+            __builtin_arm_yield();
+            exp = __atomic_load_n(&g_excl_slots[slot].state, __ATOMIC_RELAXED);
+        } else if (__atomic_compare_exchange_n(&g_excl_slots[slot].state, &exp, tag | 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // ---- Atomics & Barriers ----
@@ -1721,7 +1741,7 @@ A64_INLINE bool a64_atomic_excl_at(A64State *s, const A64Op *op, void *hp) {
     if (is_load) {
         // Take the slot's write count before the value, so a store that lands in between fails our STXR.
         s->excl_slot = slot;
-        s->excl_tag = __atomic_load_n(&g_excl_tags[slot], __ATOMIC_ACQUIRE);
+        s->excl_tag = a64_excl_load_tag(slot);
         if (!is_pair) {
             uint64_t v = 0;
             switch (size) {
@@ -1746,12 +1766,7 @@ A64_INLINE bool a64_atomic_excl_at(A64State *s, const A64Op *op, void *hp) {
     } else {
         uint8_t want = is_pair ? (uint8_t)(2u << size) : (uint8_t)(1u << size);
         bool ok = false;
-        bool locked = false;
-        if (s->excl_size == want && s->excl_va == va && s->excl_slot == slot) {
-            a64_excl_lock(slot);
-            locked = true;
-        }
-        if (locked && __atomic_load_n(&g_excl_tags[slot], __ATOMIC_RELAXED) == s->excl_tag) {
+        if (s->excl_size == want && s->excl_va == va && s->excl_slot == slot && a64_excl_try_lock_tag(slot, s->excl_tag)) {
             if (!is_pair) {
                 switch (size) {
                 case 0u: { uint8_t exp = (uint8_t)s->excl_val_lo; ok = __atomic_compare_exchange_n((uint8_t *)hp, &exp, (uint8_t)s->x[op->rd], false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); break; }
@@ -1768,10 +1783,7 @@ A64_INLINE bool a64_atomic_excl_at(A64State *s, const A64Op *op, void *hp) {
                 __uint128_t nv = ((__uint128_t)s->x[op->rm] << 64) | s->x[op->rd];
                 ok = __atomic_compare_exchange_n((__uint128_t *)hp, &exp, nv, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
             }
-        }
-        if (locked) {
-            if (ok) __atomic_store_n(&g_excl_tags[slot], s->excl_tag + 1u, __ATOMIC_RELEASE);
-            a64_excl_unlock(slot);
+            __atomic_store_n(&g_excl_slots[slot].state, ok ? (s->excl_tag + 2u) : s->excl_tag, __ATOMIC_RELEASE);
         }
         s->excl_size = 0;
         s->x[op->ra] = ok ? 0u : 1u;

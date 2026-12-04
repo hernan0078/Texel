@@ -13,6 +13,37 @@ static inline void a64_vzero_hi(A64State *s, uint8_t rd, bool Q) {
     if (!Q) s->v[rd].hi = 0;
 }
 
+static inline uint64_t a64_el_u(const A64Vec *v, uint32_t size, uint32_t i) {
+    const uint8_t *p = (const uint8_t *)v + ((size_t)i << size);
+    switch (size) {
+    case 0u: return p[0];
+    case 1u: { uint16_t t; memcpy(&t, p, 2); return t; }
+    case 2u: { uint32_t t; memcpy(&t, p, 4); return t; }
+    default: { uint64_t t; memcpy(&t, p, 8); return t; }
+    }
+}
+static inline int64_t a64_el_s(const A64Vec *v, uint32_t size, uint32_t i) {
+    uint32_t sh = 64u - (8u << size);
+    return (int64_t)(a64_el_u(v, size, i) << sh) >> sh;
+}
+static inline void a64_el_set(A64Vec *v, uint32_t size, uint32_t i, uint64_t x) {
+    uint8_t *p = (uint8_t *)v + ((size_t)i << size);
+    switch (size) {
+    case 0u: p[0] = (uint8_t)x; break;
+    case 1u: { uint16_t t = (uint16_t)x; memcpy(p, &t, 2); break; }
+    case 2u: { uint32_t t = (uint32_t)x; memcpy(p, &t, 4); break; }
+    default: memcpy(p, &x, 8); break;
+    }
+}
+static inline void a64_copy_elem(uint8_t *dst, const uint8_t *src, uint32_t size) {
+    switch (size) {
+    case 0u: dst[0] = src[0]; break;
+    case 1u: { uint16_t t; memcpy(&t, src, 2); memcpy(dst, &t, 2); break; }
+    case 2u: { uint32_t t; memcpy(&t, src, 4); memcpy(dst, &t, 4); break; }
+    default: { uint64_t t; memcpy(&t, src, 8); memcpy(dst, &t, 8); break; }
+    }
+}
+
 #if defined(__aarch64__)
 static inline uint8x16_t a64_ldq_u8(const A64State *s, uint8_t r) {
     return vld1q_u8((const uint8_t *)&s->v[r]);
@@ -128,48 +159,46 @@ void a64_op_neon_copy(A64State *s, const A64Op *op) {
     bool Q = (op->ra >> 5) != 0u;
     uint32_t idx_d = op->aux & 15u;
     uint32_t idx_s = (op->aux >> 4) & 15u;
-    uint8_t *vd = (uint8_t *)&s->v[op->rd];
-    const uint8_t *vn = (const uint8_t *)&s->v[op->rn];
-    uint32_t esize = 1u << size;
-    uint32_t bytes = Q ? 16u : 8u;
 
     switch (kind) {
-    case 0u: { // DUP Vd, Vn.T[idx_s]
-        uint8_t elem[8];
-        memcpy(elem, vn + idx_s * esize, esize);
-        for (uint32_t off = 0; off < bytes; off += esize) memcpy(vd + off, elem, esize);
-        a64_vzero_hi(s, op->rd, Q);
-        break;
-    }
-    case 1u: { // DUP Vd, Rn
-        uint64_t v = s->x[op->rn];
-        for (uint32_t off = 0; off < bytes; off += esize) memcpy(vd + off, &v, esize);
-        a64_vzero_hi(s, op->rd, Q);
+    case 0u:
+    case 1u: { // DUP Vd, Vn.T[idx_s] / DUP Vd, Rn
+        uint64_t v = (kind == 0u) ? a64_el_u(&s->v[op->rn], size, idx_s) : s->x[op->rn];
+#if defined(__aarch64__)
+        uint8x16_t r;
+        switch (size) {
+        case 0u: r = vdupq_n_u8((uint8_t)v); break;
+        case 1u: r = vreinterpretq_u8_u16(vdupq_n_u16((uint16_t)v)); break;
+        case 2u: r = vreinterpretq_u8_u32(vdupq_n_u32((uint32_t)v)); break;
+        default: r = vreinterpretq_u8_u64(vdupq_n_u64(v)); break;
+        }
+        a64_stq_u8(s, op->rd, r, Q);
+#else
+        uint64_t lo = v;
+        if (size == 0u) lo = (uint8_t)v * UINT64_C(0x0101010101010101);
+        else if (size == 1u) lo = (uint16_t)v * UINT64_C(0x0001000100010001);
+        else if (size == 2u) lo = (uint32_t)v * UINT64_C(0x0000000100000001);
+        s->v[op->rd].lo = lo;
+        s->v[op->rd].hi = Q ? lo : 0u;
+#endif
         break;
     }
     case 2u: { // SMOV Rd, Vn.T[idx_s]
-        int64_t v = 0;
-        if (size == 0u)      { int8_t  t; memcpy(&t, vn + idx_s, 1); v = t; }
-        else if (size == 1u) { int16_t t; memcpy(&t, vn + idx_s * 2u, 2); v = t; }
-        else                 { int32_t t; memcpy(&t, vn + idx_s * 4u, 4); v = t; }
+        int64_t v = a64_el_s(&s->v[op->rn], size, idx_s);
         s->x[op->rd] = Q ? (uint64_t)v : (uint32_t)v;
         break;
     }
     case 3u: { // UMOV Rd, Vn.T[idx_s]
-        uint64_t v = 0;
-        memcpy(&v, vn + idx_s * esize, esize);
-        s->x[op->rd] = v;
+        s->x[op->rd] = a64_el_u(&s->v[op->rn], size, idx_s);
         break;
     }
     case 4u: { // INS Vd.T[idx_d], Rn
-        uint64_t v = s->x[op->rn];
-        memcpy(vd + idx_d * esize, &v, esize);
+        a64_el_set(&s->v[op->rd], size, idx_d, s->x[op->rn]);
         break;
     }
     default: { // INS Vd.T[idx_d], Vn.T[idx_s]
-        uint8_t elem[8];
-        memcpy(elem, vn + idx_s * esize, esize);
-        memcpy(vd + idx_d * esize, elem, esize);
+        uint64_t v = a64_el_u(&s->v[op->rn], size, idx_s);
+        a64_el_set(&s->v[op->rd], size, idx_d, v);
         break;
     }
     }
@@ -243,20 +272,47 @@ void a64_op_neon_scalar_2misc(A64State *s, const A64Op *op) {
 }
 
 // ---- 5. NEON Vector Bitwise (AND/BIC/ORR/ORN/EOR/BSL/BIT/BIF) ----
+static void a64_op_neon_mov_16b(A64State *s, const A64Op *op) {
+    s->v[op->rd] = s->v[op->rn];
+    A64_NEXT();
+}
+static void a64_op_neon_mov_8b(A64State *s, const A64Op *op) {
+    s->v[op->rd].lo = s->v[op->rn].lo;
+    s->v[op->rd].hi = 0;
+    A64_NEXT();
+}
+
 void a64_op_neon_bit(A64State *s, const A64Op *op) {
     bool Q = (op->ra >> 4) != 0u;
     uint32_t kind = op->ra & 7u;
+#if defined(__aarch64__)
+    uint64x2_t n = vld1q_u64(&s->v[op->rn].lo);
+    uint64x2_t m = vld1q_u64(&s->v[op->rm].lo);
+    uint64x2_t r;
+    switch (kind) {
+    case 0u: r = vandq_u64(n, m); break;                              // AND
+    case 1u: r = vbicq_u64(n, m); break;                              // BIC
+    case 2u: r = vorrq_u64(n, m); break;                              // ORR / MOV
+    case 3u: r = vornq_u64(n, m); break;                              // ORN
+    case 4u: r = veorq_u64(n, m); break;                              // EOR
+    case 5u: r = vbslq_u64(vld1q_u64(&s->v[op->rd].lo), n, m); break; // BSL
+    case 6u: r = vbslq_u64(m, n, vld1q_u64(&s->v[op->rd].lo)); break; // BIT
+    default: r = vbslq_u64(m, vld1q_u64(&s->v[op->rd].lo), n); break; // BIF
+    }
+    vst1q_u64(&s->v[op->rd].lo, r);
+    if (!Q) s->v[op->rd].hi = 0;
+#else
     uint64_t n0 = s->v[op->rn].lo, m0 = s->v[op->rm].lo, d0 = s->v[op->rd].lo;
     uint64_t r0 = 0;
     switch (kind) {
-    case 0u: r0 = n0 & m0; break;            // AND
-    case 1u: r0 = n0 & ~m0; break;           // BIC
-    case 2u: r0 = n0 | m0; break;            // ORR / MOV
-    case 3u: r0 = n0 | ~m0; break;           // ORN
-    case 4u: r0 = n0 ^ m0; break;            // EOR
-    case 5u: r0 = (n0 & d0) | (m0 & ~d0); break; // BSL: Vd selects Vn(1) / Vm(0)
-    case 6u: r0 = (n0 & m0) | (d0 & ~m0); break; // BIT: Vm selects Vn(1) / Vd(0)
-    default: r0 = (d0 & m0) | (n0 & ~m0); break; // BIF: Vm selects Vd(1) / Vn(0)
+    case 0u: r0 = n0 & m0; break;
+    case 1u: r0 = n0 & ~m0; break;
+    case 2u: r0 = n0 | m0; break;
+    case 3u: r0 = n0 | ~m0; break;
+    case 4u: r0 = n0 ^ m0; break;
+    case 5u: r0 = (n0 & d0) | (m0 & ~d0); break;
+    case 6u: r0 = (n0 & m0) | (d0 & ~m0); break;
+    default: r0 = (d0 & m0) | (n0 & ~m0); break;
     }
     s->v[op->rd].lo = r0;
     if (Q) {
@@ -276,10 +332,33 @@ void a64_op_neon_bit(A64State *s, const A64Op *op) {
     } else {
         s->v[op->rd].hi = 0;
     }
+#endif
     A64_NEXT();
 }
 
 // ---- 6. NEON Vector FP 3-Same (.2S / .4S / .2D) ----
+#if defined(__aarch64__)
+static void a64_op_neon_fadd_4s(A64State *s, const A64Op *op) {
+    vst1q_f32((float *)&s->v[op->rd], vaddq_f32(a64_ldq_f32(s, op->rn), a64_ldq_f32(s, op->rm)));
+    A64_NEXT();
+}
+static void a64_op_neon_fsub_4s(A64State *s, const A64Op *op) {
+    vst1q_f32((float *)&s->v[op->rd], vsubq_f32(a64_ldq_f32(s, op->rn), a64_ldq_f32(s, op->rm)));
+    A64_NEXT();
+}
+static void a64_op_neon_fmul_4s(A64State *s, const A64Op *op) {
+    vst1q_f32((float *)&s->v[op->rd], vmulq_f32(a64_ldq_f32(s, op->rn), a64_ldq_f32(s, op->rm)));
+    A64_NEXT();
+}
+static void a64_op_neon_fmla_4s(A64State *s, const A64Op *op) {
+    vst1q_f32((float *)&s->v[op->rd], vfmaq_f32(a64_ldq_f32(s, op->rd), a64_ldq_f32(s, op->rn), a64_ldq_f32(s, op->rm)));
+    A64_NEXT();
+}
+static void a64_op_neon_fmls_4s(A64State *s, const A64Op *op) {
+    vst1q_f32((float *)&s->v[op->rd], vfmsq_f32(a64_ldq_f32(s, op->rd), a64_ldq_f32(s, op->rn), a64_ldq_f32(s, op->rm)));
+    A64_NEXT();
+}
+#endif
 void a64_op_neon_fp3(A64State *s, const A64Op *op) {
     bool Q = (op->ra >> 6) != 0u;
     bool is_d = ((op->ra >> 5) & 1u) != 0u;
@@ -345,6 +424,27 @@ void a64_op_neon_fp3(A64State *s, const A64Op *op) {
 }
 
 // ---- 7. NEON Vector / Scalar FP & Int by Indexed Element ----
+#if defined(__aarch64__)
+static void a64_op_neon_fmul_4s_elem(A64State *s, const A64Op *op) {
+    float scalar;
+    memcpy(&scalar, ((const uint8_t *)&s->v[op->rm]) + op->aux * 4u, 4);
+    vst1q_f32((float *)&s->v[op->rd], vmulq_n_f32(a64_ldq_f32(s, op->rn), scalar));
+    A64_NEXT();
+}
+static void a64_op_neon_fmla_4s_elem(A64State *s, const A64Op *op) {
+    float scalar;
+    memcpy(&scalar, ((const uint8_t *)&s->v[op->rm]) + op->aux * 4u, 4);
+    vst1q_f32((float *)&s->v[op->rd], vfmaq_n_f32(a64_ldq_f32(s, op->rd), a64_ldq_f32(s, op->rn), scalar));
+    A64_NEXT();
+}
+static void a64_op_neon_fmls_4s_elem(A64State *s, const A64Op *op) {
+    float scalar;
+    memcpy(&scalar, ((const uint8_t *)&s->v[op->rm]) + op->aux * 4u, 4);
+    vst1q_f32((float *)&s->v[op->rd], vfmsq_n_f32(a64_ldq_f32(s, op->rd), a64_ldq_f32(s, op->rn), scalar));
+    A64_NEXT();
+}
+#endif
+
 void a64_op_neon_elem(A64State *s, const A64Op *op) {
     bool Q = (op->ra >> 6) != 0u;
     uint32_t size = (op->ra >> 4) & 3u; // 1=H, 2=S, 3=D
@@ -712,92 +812,132 @@ void a64_op_neon_shift_imm(A64State *s, const A64Op *op) {
     uint32_t size = (op->ra >> 4) & 3u; // 0=B,1=H,2=S,3=D
     uint32_t kind = op->ra & 15u;       // 0=SHL, 1=SSHR, 2=USHR, 3=SSHLL, 4=USHLL, 5=SHRN, 6=SLI, 7=SRI, 8=SSRA, 9=USRA
     uint32_t sh = op->aux;
-    const uint8_t *vn = (const uint8_t *)&s->v[op->rn];
-    uint8_t *vd = (uint8_t *)&s->v[op->rd];
-    uint8_t tmp[16];
-    memset(tmp, 0, sizeof(tmp));
-
+#if defined(__aarch64__)
     if (kind == 3u || kind == 4u) { // SSHLL / USHLL (src size = 0/1/2 -> dst size = 1/2/3, always 128-bit dst)
-        const uint8_t *src = vn + (Q ? 8u : 0u);
+        uint8x16_t vn = a64_ldq_u8(s, op->rn);
+        uint8x16_t r;
         if (size == 0u) {
-            for (int i = 0; i < 8; i++) {
-                uint16_t v = (kind == 3u) ? (uint16_t)((int16_t)(int8_t)src[i] << sh) : (uint16_t)((uint16_t)src[i] << sh);
-                memcpy(tmp + i * 2, &v, 2);
+            if (kind == 3u) {
+                int16x8_t w = Q ? vmovl_high_s8(vreinterpretq_s8_u8(vn)) : vmovl_s8(vget_low_s8(vreinterpretq_s8_u8(vn)));
+                r = vreinterpretq_u8_s16(vshlq_s16(w, vdupq_n_s16((int16_t)sh)));
+            } else {
+                uint16x8_t w = Q ? vmovl_high_u8(vn) : vmovl_u8(vget_low_u8(vn));
+                r = vreinterpretq_u8_u16(vshlq_u16(w, vdupq_n_s16((int16_t)sh)));
             }
         } else if (size == 1u) {
-            for (int i = 0; i < 4; i++) {
-                uint16_t x; memcpy(&x, src + i * 2, 2);
-                uint32_t v = (kind == 3u) ? (uint32_t)((int32_t)(int16_t)x << sh) : ((uint32_t)x << sh);
-                memcpy(tmp + i * 4, &v, 4);
+            if (kind == 3u) {
+                int32x4_t w = Q ? vmovl_high_s16(vreinterpretq_s16_u8(vn)) : vmovl_s16(vget_low_s16(vreinterpretq_s16_u8(vn)));
+                r = vreinterpretq_u8_s32(vshlq_s32(w, vdupq_n_s32((int32_t)sh)));
+            } else {
+                uint32x4_t w = Q ? vmovl_high_u16(vreinterpretq_u16_u8(vn)) : vmovl_u16(vget_low_u16(vreinterpretq_u16_u8(vn)));
+                r = vreinterpretq_u8_u32(vshlq_u32(w, vdupq_n_s32((int32_t)sh)));
             }
         } else {
-            for (int i = 0; i < 2; i++) {
-                uint32_t x; memcpy(&x, src + i * 4, 4);
-                uint64_t v = (kind == 3u) ? (uint64_t)((int64_t)(int32_t)x << sh) : ((uint64_t)x << sh);
-                memcpy(tmp + i * 8, &v, 8);
+            if (kind == 3u) {
+                int64x2_t w = Q ? vmovl_high_s32(vreinterpretq_s32_u8(vn)) : vmovl_s32(vget_low_s32(vreinterpretq_s32_u8(vn)));
+                r = vreinterpretq_u8_s64(vshlq_s64(w, vdupq_n_s64((int64_t)sh)));
+            } else {
+                uint64x2_t w = Q ? vmovl_high_u32(vreinterpretq_u32_u8(vn)) : vmovl_u32(vget_low_u32(vreinterpretq_u32_u8(vn)));
+                r = vreinterpretq_u8_u64(vshlq_u64(w, vdupq_n_s64((int64_t)sh)));
             }
         }
-        memcpy(vd, tmp, 16);
+        vst1q_u8((uint8_t *)&s->v[op->rd], r);
         A64_NEXT();
     }
     if (kind == 5u) { // SHRN / SHRN2 (src size 1->0, 2->1, 3->2; sh in 1..esize/2)
-        uint8_t out8[8];
+        uint8x16_t vn = a64_ldq_u8(s, op->rn);
+        uint64_t lo64;
         if (size == 0u) {
-            for (int i = 0; i < 8; i++) { uint16_t x; memcpy(&x, vn + i * 2, 2); out8[i] = (uint8_t)(x >> sh); }
+            uint8x8_t n = vmovn_u16(vshlq_u16(vreinterpretq_u16_u8(vn), vdupq_n_s16(-(int16_t)sh)));
+            lo64 = vget_lane_u64(vreinterpret_u64_u8(n), 0);
         } else if (size == 1u) {
-            for (int i = 0; i < 4; i++) { uint32_t x; memcpy(&x, vn + i * 4, 4); uint16_t v = (uint16_t)(x >> sh); memcpy(out8 + i * 2, &v, 2); }
+            uint16x4_t n = vmovn_u32(vshlq_u32(vreinterpretq_u32_u8(vn), vdupq_n_s32(-(int32_t)sh)));
+            lo64 = vget_lane_u64(vreinterpret_u64_u16(n), 0);
         } else {
-            for (int i = 0; i < 2; i++) { uint64_t x; memcpy(&x, vn + i * 8, 8); uint32_t v = (uint32_t)(x >> sh); memcpy(out8 + i * 4, &v, 4); }
+            uint32x2_t n = vmovn_u64(vshlq_u64(vreinterpretq_u64_u8(vn), vdupq_n_s64(-(int64_t)sh)));
+            lo64 = vget_lane_u64(vreinterpret_u64_u32(n), 0);
         }
-        if (!Q) { memcpy(vd, out8, 8); s->v[op->rd].hi = 0; }
-        else    { memcpy(vd + 8, out8, 8); }
+        if (!Q) { s->v[op->rd].lo = lo64; s->v[op->rd].hi = 0; }
+        else    { s->v[op->rd].hi = lo64; }
         A64_NEXT();
     }
-
-    uint32_t bytes = Q ? 16u : 8u;
-    uint32_t esize = 1u << size;
-    uint32_t lanes = bytes >> size;
-    for (uint32_t i = 0; i < lanes; i++) {
-        uint64_t x = 0, d = 0, r = 0;
-        memcpy(&x, vn + i * esize, esize);
-        memcpy(&d, vd + i * esize, esize);
-        uint32_t ebits = esize * 8u;
-        uint64_t emask = (ebits == 64u) ? UINT64_MAX : ((UINT64_C(1) << ebits) - 1u);
-        switch (kind) {
-        case 0u: r = (x << sh) & emask; break; // SHL
-        case 1u: { // SSHR (sh in 1..ebits)
-            int64_t sx = a64_sext(x, ebits);
-            r = (sh >= ebits) ? (uint64_t)(sx >> 63) : (uint64_t)(sx >> sh);
-            break;
-        }
-        case 2u: r = (sh >= ebits) ? 0u : (x >> sh); break; // USHR
-        case 6u: { // SLI
-            uint64_t lo_mask = (sh == 0u) ? 0u : ((UINT64_C(1) << sh) - 1u);
-            r = ((x << sh) & ~lo_mask) | (d & lo_mask);
-            break;
-        }
-        case 7u: { // SRI (sh in 1..ebits)
-            uint64_t hi_mask = (sh >= ebits) ? emask : (emask & ~((UINT64_C(1) << (ebits - sh)) - 1u));
-            uint64_t shifted = (sh >= ebits) ? 0u : (x >> sh);
-            r = (d & hi_mask) | shifted;
-            break;
-        }
-        case 8u: { // SSRA
-            int64_t sx = a64_sext(x, ebits);
-            uint64_t shifted = (sh >= ebits) ? (uint64_t)(sx >> 63) : (uint64_t)(sx >> sh);
-            r = (d + shifted) & emask;
-            break;
-        }
-        default: { // USRA
-            uint64_t shifted = (sh >= ebits) ? 0u : (x >> sh);
-            r = (d + shifted) & emask;
-            break;
-        }
-        }
-        memcpy(tmp + i * esize, &r, esize);
+    uint8x16_t vn = a64_ldq_u8(s, op->rn);
+    uint8x16_t vd = a64_ldq_u8(s, op->rd);
+    uint8x16_t r;
+    int32_t s_amt = (kind == 0u || kind == 6u) ? (int32_t)sh : -(int32_t)sh;
+    bool is_signed = (kind == 1u || kind == 8u);
+    uint8x16_t shifted;
+    if (size == 0u) {
+        shifted = is_signed ? vreinterpretq_u8_s8(vshlq_s8(vreinterpretq_s8_u8(vn), vdupq_n_s8((int8_t)s_amt)))
+                            : vshlq_u8(vn, vdupq_n_s8((int8_t)s_amt));
+    } else if (size == 1u) {
+        shifted = is_signed ? vreinterpretq_u8_s16(vshlq_s16(vreinterpretq_s16_u8(vn), vdupq_n_s16((int16_t)s_amt)))
+                            : vreinterpretq_u8_u16(vshlq_u16(vreinterpretq_u16_u8(vn), vdupq_n_s16((int16_t)s_amt)));
+    } else if (size == 2u) {
+        shifted = is_signed ? vreinterpretq_u8_s32(vshlq_s32(vreinterpretq_s32_u8(vn), vdupq_n_s32(s_amt)))
+                            : vreinterpretq_u8_u32(vshlq_u32(vreinterpretq_u32_u8(vn), vdupq_n_s32(s_amt)));
+    } else {
+        shifted = is_signed ? vreinterpretq_u8_s64(vshlq_s64(vreinterpretq_s64_u8(vn), vdupq_n_s64((int64_t)s_amt)))
+                            : vreinterpretq_u8_u64(vshlq_u64(vreinterpretq_u64_u8(vn), vdupq_n_s64((int64_t)s_amt)));
     }
-    memcpy(vd, tmp, bytes);
+    if (kind <= 2u) {
+        r = shifted;
+    } else if (kind == 8u || kind == 9u) { // SSRA / USRA
+        if (size == 0u)      r = vaddq_u8(vd, shifted);
+        else if (size == 1u) r = vreinterpretq_u8_u16(vaddq_u16(vreinterpretq_u16_u8(vd), vreinterpretq_u16_u8(shifted)));
+        else if (size == 2u) r = vreinterpretq_u8_u32(vaddq_u32(vreinterpretq_u32_u8(vd), vreinterpretq_u32_u8(shifted)));
+        else                 r = vreinterpretq_u8_u64(vaddq_u64(vreinterpretq_u64_u8(vd), vreinterpretq_u64_u8(shifted)));
+    } else { // SLI (6) / SRI (7)
+        uint32_t ebits = 8u << size;
+        uint64_t emask = (ebits == 64u) ? UINT64_MAX : ((UINT64_C(1) << ebits) - 1u);
+        uint64_t d_mask;
+        if (kind == 6u) d_mask = (sh == 0u) ? 0u : ((UINT64_C(1) << sh) - 1u);
+        else            d_mask = (sh >= ebits) ? emask : (emask & ~((UINT64_C(1) << (ebits - sh)) - 1u));
+        uint8x16_t m;
+        if (size == 0u)      m = vdupq_n_u8((uint8_t)d_mask);
+        else if (size == 1u) m = vreinterpretq_u8_u16(vdupq_n_u16((uint16_t)d_mask));
+        else if (size == 2u) m = vreinterpretq_u8_u32(vdupq_n_u32((uint32_t)d_mask));
+        else                 m = vreinterpretq_u8_u64(vdupq_n_u64(d_mask));
+        r = vbslq_u8(m, vd, shifted);
+    }
+    a64_stq_u8(s, op->rd, r, Q);
+#else
+    A64Vec a = s->v[op->rn], dv = s->v[op->rd], rv = {0, 0};
+    if (kind == 3u || kind == 4u) {
+        uint32_t n = 8u >> size, h = Q ? n : 0u;
+        for (uint32_t i = 0; i < n; i++) {
+            uint64_t v = (kind == 3u) ? (uint64_t)(a64_el_s(&a, size, h + i) << sh) : (a64_el_u(&a, size, h + i) << sh);
+            a64_el_set(&rv, size + 1u, i, v);
+        }
+        s->v[op->rd] = rv;
+        A64_NEXT();
+    }
+    if (kind == 5u) {
+        uint32_t n = 8u >> size;
+        for (uint32_t i = 0; i < n; i++) a64_el_set(&rv, size, i, a64_el_u(&a, size + 1u, i) >> sh);
+        if (!Q) { s->v[op->rd].lo = rv.lo; s->v[op->rd].hi = 0; }
+        else    { s->v[op->rd].hi = rv.lo; }
+        A64_NEXT();
+    }
+    uint32_t lanes = (Q ? 16u : 8u) >> size;
+    uint32_t ebits = 8u << size;
+    uint64_t emask = (ebits == 64u) ? UINT64_MAX : ((UINT64_C(1) << ebits) - 1u);
+    for (uint32_t i = 0; i < lanes; i++) {
+        uint64_t x = a64_el_u(&a, size, i), d = a64_el_u(&dv, size, i), r = 0;
+        switch (kind) {
+        case 0u: r = (x << sh) & emask; break;
+        case 1u: { int64_t sx = a64_sext(x, ebits); r = (sh >= ebits) ? (uint64_t)(sx >> 63) : (uint64_t)(sx >> sh); break; }
+        case 2u: r = (sh >= ebits) ? 0u : (x >> sh); break;
+        case 6u: { uint64_t lo_mask = (sh == 0u) ? 0u : ((UINT64_C(1) << sh) - 1u); r = ((x << sh) & ~lo_mask) | (d & lo_mask); break; }
+        case 7u: { uint64_t hi_mask = (sh >= ebits) ? emask : (emask & ~((UINT64_C(1) << (ebits - sh)) - 1u)); r = (d & hi_mask) | ((sh >= ebits) ? 0u : (x >> sh)); break; }
+        case 8u: { int64_t sx = a64_sext(x, ebits); r = (d + ((sh >= ebits) ? (uint64_t)(sx >> 63) : (uint64_t)(sx >> sh))) & emask; break; }
+        default: r = (d + ((sh >= ebits) ? 0u : (x >> sh))) & emask; break;
+        }
+        a64_el_set(&rv, size, i, r);
+    }
+    s->v[op->rd] = rv;
     a64_vzero_hi(s, op->rd, Q);
+#endif
     A64_NEXT();
 }
 
@@ -806,45 +946,110 @@ void a64_op_neon_perm(A64State *s, const A64Op *op) {
     bool Q = (op->ra >> 6) != 0u;
     uint32_t size = (op->ra >> 4) & 3u;
     uint32_t kind = op->ra & 7u; // 1=UZP1, 2=TRN1, 3=ZIP1, 5=UZP2, 6=TRN2, 7=ZIP2, 0=EXT
+#if defined(__aarch64__)
     if (kind == 0u) { // EXT Vd, Vn, Vm, #imm4
+        if (!Q) {
+            uint32_t idx = op->aux & 7u;
+            uint64_t n = s->v[op->rn].lo, m = s->v[op->rm].lo;
+            s->v[op->rd].lo = (idx == 0u) ? n : ((n >> (idx * 8u)) | (m << ((8u - idx) * 8u)));
+            s->v[op->rd].hi = 0;
+        } else {
+            static const uint8_t iota[16] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+            uint8x16x2_t pair = {{ a64_ldq_u8(s, op->rn), a64_ldq_u8(s, op->rm) }};
+            uint8x16_t idx = vaddq_u8(vld1q_u8(iota), vdupq_n_u8((uint8_t)(op->aux & 15u)));
+            vst1q_u8((uint8_t *)&s->v[op->rd], vqtbl2q_u8(pair, idx));
+        }
+        A64_NEXT();
+    }
+    if (Q) {
+        uint8x16_t n = a64_ldq_u8(s, op->rn), m = a64_ldq_u8(s, op->rm), r;
+        switch ((size << 3) | kind) {
+        case (0u << 3) | 1u: r = vuzp1q_u8(n, m); break;
+        case (0u << 3) | 5u: r = vuzp2q_u8(n, m); break;
+        case (0u << 3) | 2u: r = vtrn1q_u8(n, m); break;
+        case (0u << 3) | 6u: r = vtrn2q_u8(n, m); break;
+        case (0u << 3) | 3u: r = vzip1q_u8(n, m); break;
+        case (0u << 3) | 7u: r = vzip2q_u8(n, m); break;
+        case (1u << 3) | 1u: r = vreinterpretq_u8_u16(vuzp1q_u16(vreinterpretq_u16_u8(n), vreinterpretq_u16_u8(m))); break;
+        case (1u << 3) | 5u: r = vreinterpretq_u8_u16(vuzp2q_u16(vreinterpretq_u16_u8(n), vreinterpretq_u16_u8(m))); break;
+        case (1u << 3) | 2u: r = vreinterpretq_u8_u16(vtrn1q_u16(vreinterpretq_u16_u8(n), vreinterpretq_u16_u8(m))); break;
+        case (1u << 3) | 6u: r = vreinterpretq_u8_u16(vtrn2q_u16(vreinterpretq_u16_u8(n), vreinterpretq_u16_u8(m))); break;
+        case (1u << 3) | 3u: r = vreinterpretq_u8_u16(vzip1q_u16(vreinterpretq_u16_u8(n), vreinterpretq_u16_u8(m))); break;
+        case (1u << 3) | 7u: r = vreinterpretq_u8_u16(vzip2q_u16(vreinterpretq_u16_u8(n), vreinterpretq_u16_u8(m))); break;
+        case (2u << 3) | 1u: r = vreinterpretq_u8_u32(vuzp1q_u32(vreinterpretq_u32_u8(n), vreinterpretq_u32_u8(m))); break;
+        case (2u << 3) | 5u: r = vreinterpretq_u8_u32(vuzp2q_u32(vreinterpretq_u32_u8(n), vreinterpretq_u32_u8(m))); break;
+        case (2u << 3) | 2u: r = vreinterpretq_u8_u32(vtrn1q_u32(vreinterpretq_u32_u8(n), vreinterpretq_u32_u8(m))); break;
+        case (2u << 3) | 6u: r = vreinterpretq_u8_u32(vtrn2q_u32(vreinterpretq_u32_u8(n), vreinterpretq_u32_u8(m))); break;
+        case (2u << 3) | 3u: r = vreinterpretq_u8_u32(vzip1q_u32(vreinterpretq_u32_u8(n), vreinterpretq_u32_u8(m))); break;
+        case (2u << 3) | 7u: r = vreinterpretq_u8_u32(vzip2q_u32(vreinterpretq_u32_u8(n), vreinterpretq_u32_u8(m))); break;
+        case (3u << 3) | 1u: case (3u << 3) | 2u: case (3u << 3) | 3u:
+            r = vreinterpretq_u8_u64(vzip1q_u64(vreinterpretq_u64_u8(n), vreinterpretq_u64_u8(m))); break;
+        default:
+            r = vreinterpretq_u8_u64(vzip2q_u64(vreinterpretq_u64_u8(n), vreinterpretq_u64_u8(m))); break;
+        }
+        vst1q_u8((uint8_t *)&s->v[op->rd], r);
+    } else {
+        uint8x8_t n = vld1_u8((const uint8_t *)&s->v[op->rn].lo);
+        uint8x8_t m = vld1_u8((const uint8_t *)&s->v[op->rm].lo);
+        uint8x8_t r;
+        switch ((size << 3) | kind) {
+        case (0u << 3) | 1u: r = vuzp1_u8(n, m); break;
+        case (0u << 3) | 5u: r = vuzp2_u8(n, m); break;
+        case (0u << 3) | 2u: r = vtrn1_u8(n, m); break;
+        case (0u << 3) | 6u: r = vtrn2_u8(n, m); break;
+        case (0u << 3) | 3u: r = vzip1_u8(n, m); break;
+        case (0u << 3) | 7u: r = vzip2_u8(n, m); break;
+        case (1u << 3) | 1u: r = vreinterpret_u8_u16(vuzp1_u16(vreinterpret_u16_u8(n), vreinterpret_u16_u8(m))); break;
+        case (1u << 3) | 5u: r = vreinterpret_u8_u16(vuzp2_u16(vreinterpret_u16_u8(n), vreinterpret_u16_u8(m))); break;
+        case (1u << 3) | 2u: r = vreinterpret_u8_u16(vtrn1_u16(vreinterpret_u16_u8(n), vreinterpret_u16_u8(m))); break;
+        case (1u << 3) | 6u: r = vreinterpret_u8_u16(vtrn2_u16(vreinterpret_u16_u8(n), vreinterpret_u16_u8(m))); break;
+        case (1u << 3) | 3u: r = vreinterpret_u8_u16(vzip1_u16(vreinterpret_u16_u8(n), vreinterpret_u16_u8(m))); break;
+        case (1u << 3) | 7u: r = vreinterpret_u8_u16(vzip2_u16(vreinterpret_u16_u8(n), vreinterpret_u16_u8(m))); break;
+        case (2u << 3) | 1u: case (2u << 3) | 2u: case (2u << 3) | 3u:
+            r = vreinterpret_u8_u32(vzip1_u32(vreinterpret_u32_u8(n), vreinterpret_u32_u8(m))); break;
+        default:
+            r = vreinterpret_u8_u32(vzip2_u32(vreinterpret_u32_u8(n), vreinterpret_u32_u8(m))); break;
+        }
+        vst1_u8((uint8_t *)&s->v[op->rd].lo, r);
+        s->v[op->rd].hi = 0;
+    }
+#else
+    if (kind == 0u) {
         uint32_t bytes = Q ? 16u : 8u;
         uint32_t idx = op->aux & (bytes - 1u);
         uint8_t buf[32];
-        memcpy(buf, &s->v[op->rn], bytes);
-        memcpy(buf + bytes, &s->v[op->rm], bytes);
-        memcpy(&s->v[op->rd], buf + idx, bytes);
+        memcpy(buf, &s->v[op->rn], 16);
+        memcpy(buf + bytes, &s->v[op->rm], 16);
+        A64Vec out = {0, 0};
+        for (uint32_t i = 0; i < bytes; i++) ((uint8_t *)&out)[i] = buf[idx + i];
+        s->v[op->rd] = out;
         a64_vzero_hi(s, op->rd, Q);
         A64_NEXT();
     }
-    uint32_t bytes = Q ? 16u : 8u;
-    uint32_t esize = 1u << size;
-    uint32_t lanes = bytes >> size;
-    const uint8_t *vn = (const uint8_t *)&s->v[op->rn];
-    const uint8_t *vm = (const uint8_t *)&s->v[op->rm];
-    uint8_t out[16];
-    memset(out, 0, sizeof(out));
-    if (kind == 1u || kind == 5u) { // UZP1 / UZP2
-        uint32_t part = (kind == 5u) ? 1u : 0u;
-        uint32_t half = lanes >> 1;
+    uint32_t lanes = (Q ? 16u : 8u) >> size;
+    A64Vec vn = s->v[op->rn], vm = s->v[op->rm], out = {0, 0};
+    if (kind == 1u || kind == 5u) {
+        uint32_t part = (kind == 5u) ? 1u : 0u, half = lanes >> 1;
         for (uint32_t i = 0; i < half; i++) {
-            memcpy(out + i * esize, vn + (2u * i + part) * esize, esize);
-            memcpy(out + (half + i) * esize, vm + (2u * i + part) * esize, esize);
+            a64_el_set(&out, size, i, a64_el_u(&vn, size, 2u * i + part));
+            a64_el_set(&out, size, half + i, a64_el_u(&vm, size, 2u * i + part));
         }
-    } else if (kind == 2u || kind == 6u) { // TRN1 / TRN2
+    } else if (kind == 2u || kind == 6u) {
         uint32_t part = (kind == 6u) ? 1u : 0u;
         for (uint32_t i = 0; i < lanes; i += 2u) {
-            memcpy(out + i * esize, vn + (i + part) * esize, esize);
-            memcpy(out + (i + 1u) * esize, vm + (i + part) * esize, esize);
+            a64_el_set(&out, size, i, a64_el_u(&vn, size, i + part));
+            a64_el_set(&out, size, i + 1u, a64_el_u(&vm, size, i + part));
         }
-    } else { // ZIP1 / ZIP2
+    } else {
         uint32_t base = (kind == 7u) ? (lanes >> 1) : 0u;
         for (uint32_t i = 0; i < (lanes >> 1); i++) {
-            memcpy(out + (2u * i) * esize, vn + (base + i) * esize, esize);
-            memcpy(out + (2u * i + 1u) * esize, vm + (base + i) * esize, esize);
+            a64_el_set(&out, size, 2u * i, a64_el_u(&vn, size, base + i));
+            a64_el_set(&out, size, 2u * i + 1u, a64_el_u(&vm, size, base + i));
         }
     }
-    memcpy(&s->v[op->rd], out, bytes);
+    s->v[op->rd] = out;
     a64_vzero_hi(s, op->rd, Q);
+#endif
     A64_NEXT();
 }
 
@@ -880,11 +1085,7 @@ static void a64_op_fp_ccmp(A64State *s, const A64Op *op) {
 
 // ---- 13. NEON Scalar DUP (MOV Bd/Hd/Sd/Dd, Vn.T[idx]) ----
 static void a64_op_neon_scalar_dup(A64State *s, const A64Op *op) {
-    uint32_t esize = 1u << op->ra;
-    uint32_t idx = op->aux;
-    uint64_t v = 0;
-    memcpy(&v, ((const uint8_t *)&s->v[op->rn]) + idx * esize, esize);
-    s->v[op->rd].lo = v;
+    s->v[op->rd].lo = a64_el_u(&s->v[op->rn], op->ra, op->aux);
     s->v[op->rd].hi = 0;
     A64_NEXT();
 }
@@ -1003,6 +1204,27 @@ static void a64_op_neon_tbl(A64State *s, const A64Op *op) {
     bool Q = (op->ra >> 4) != 0u;
     bool is_tbx = ((op->ra >> 3) & 1u) != 0u;
     uint32_t nregs = (op->ra & 3u) + 1u;
+#if defined(__aarch64__)
+    uint8x16_t idx = a64_ldq_u8(s, op->rm);
+    uint8x16_t r;
+    if (!is_tbx) {
+        switch (nregs) {
+        case 1u: r = vqtbl1q_u8(a64_ldq_u8(s, op->rn), idx); break;
+        case 2u: { uint8x16x2_t t = {{ a64_ldq_u8(s, op->rn), a64_ldq_u8(s, (op->rn + 1u) & 31u) }}; r = vqtbl2q_u8(t, idx); break; }
+        case 3u: { uint8x16x3_t t = {{ a64_ldq_u8(s, op->rn), a64_ldq_u8(s, (op->rn + 1u) & 31u), a64_ldq_u8(s, (op->rn + 2u) & 31u) }}; r = vqtbl3q_u8(t, idx); break; }
+        default: { uint8x16x4_t t = {{ a64_ldq_u8(s, op->rn), a64_ldq_u8(s, (op->rn + 1u) & 31u), a64_ldq_u8(s, (op->rn + 2u) & 31u), a64_ldq_u8(s, (op->rn + 3u) & 31u) }}; r = vqtbl4q_u8(t, idx); break; }
+        }
+    } else {
+        uint8x16_t d = a64_ldq_u8(s, op->rd);
+        switch (nregs) {
+        case 1u: r = vqtbx1q_u8(d, a64_ldq_u8(s, op->rn), idx); break;
+        case 2u: { uint8x16x2_t t = {{ a64_ldq_u8(s, op->rn), a64_ldq_u8(s, (op->rn + 1u) & 31u) }}; r = vqtbx2q_u8(d, t, idx); break; }
+        case 3u: { uint8x16x3_t t = {{ a64_ldq_u8(s, op->rn), a64_ldq_u8(s, (op->rn + 1u) & 31u), a64_ldq_u8(s, (op->rn + 2u) & 31u) }}; r = vqtbx3q_u8(d, t, idx); break; }
+        default: { uint8x16x4_t t = {{ a64_ldq_u8(s, op->rn), a64_ldq_u8(s, (op->rn + 1u) & 31u), a64_ldq_u8(s, (op->rn + 2u) & 31u), a64_ldq_u8(s, (op->rn + 3u) & 31u) }}; r = vqtbx4q_u8(d, t, idx); break; }
+        }
+    }
+    a64_stq_u8(s, op->rd, r, Q);
+#else
     uint32_t tbl_len = nregs * 16u;
     uint8_t tbl[64];
     for (uint32_t r = 0; r < nregs; r++) {
@@ -1011,8 +1233,7 @@ static void a64_op_neon_tbl(A64State *s, const A64Op *op) {
     uint32_t bytes = Q ? 16u : 8u;
     const uint8_t *idx = (const uint8_t *)&s->v[op->rm];
     const uint8_t *dst_orig = (const uint8_t *)&s->v[op->rd];
-    uint8_t out[16];
-    memset(out, 0, sizeof(out));
+    uint8_t out[16] = {0};
     for (uint32_t i = 0; i < bytes; i++) {
         uint8_t k = idx[i];
         if (k < tbl_len) out[i] = tbl[k];
@@ -1020,6 +1241,7 @@ static void a64_op_neon_tbl(A64State *s, const A64Op *op) {
         else out[i] = 0;
     }
     memcpy(&s->v[op->rd], out, 16);
+#endif
     A64_NEXT();
 }
 
@@ -1073,23 +1295,34 @@ static void a64_op_neon_ldst_multi(A64State *s, const A64Op *op) {
         uint32_t total = selem * reg_bytes;
         uint8_t buf[64];
         if (is_load) {
-            if (__builtin_expect(!a64_read_slow(s, va, buf, total), 0)) { s->pc = op->imm2; return; }
-            uint8_t regs[4][16];
-            memset(regs, 0, sizeof(regs));
+            const uint8_t *src_mem = buf;
+            const A64TlbEntry *te = &s->tlb_r[(va >> 12) & A64_TLB_MASK];
+            if (__builtin_expect(((va & 4095u) + total <= 4096u) && te->tag == (va & ~4095ULL), 1)) {
+                src_mem = (const uint8_t *)(uintptr_t)(va + te->host);
+            } else if (!a64_read_slow(s, va, buf, total)) {
+                s->pc = op->imm2; return;
+            }
+            A64Vec regs[4];
+            regs[0].lo = 0; regs[0].hi = 0; regs[1].lo = 0; regs[1].hi = 0;
+            regs[2].lo = 0; regs[2].hi = 0; regs[3].lo = 0; regs[3].hi = 0;
             for (uint32_t e = 0; e < elems; e++) {
                 for (uint32_t k = 0; k < selem; k++) {
-                    memcpy(regs[k] + e * esize, buf + (e * selem + k) * esize, esize);
+                    a64_copy_elem(((uint8_t *)&regs[k]) + e * esize, src_mem + (e * selem + k) * esize, size);
                 }
             }
-            for (uint32_t k = 0; k < selem; k++) memcpy(&s->v[(op->rd + k) & 31u], regs[k], 16);
+            for (uint32_t k = 0; k < selem; k++) s->v[(op->rd + k) & 31u] = regs[k];
         } else {
+            uint8_t *dst_mem = buf;
+            const A64TlbEntry *te = &s->tlb_w[(va >> 12) & A64_TLB_MASK];
+            bool fast = __builtin_expect(((va & 4095u) + total <= 4096u) && te->tag == (va & ~4095ULL), 1);
+            if (fast) dst_mem = (uint8_t *)(uintptr_t)(va + te->host);
             for (uint32_t e = 0; e < elems; e++) {
                 for (uint32_t k = 0; k < selem; k++) {
                     const uint8_t *src = (const uint8_t *)&s->v[(op->rd + k) & 31u];
-                    memcpy(buf + (e * selem + k) * esize, src + e * esize, esize);
+                    a64_copy_elem(dst_mem + (e * selem + k) * esize, src + e * esize, size);
                 }
             }
-            if (__builtin_expect(!a64_write_slow(s, va, buf, total), 0)) { s->pc = op->imm2; return; }
+            if (!fast && !a64_write_slow(s, va, buf, total)) { s->pc = op->imm2; return; }
         }
     }
     if (op->aux & 0x100u) {
@@ -1114,24 +1347,40 @@ static void a64_op_neon_ldst_single(A64State *s, const A64Op *op) {
     uint64_t va = s->x[op->rn];
 
     if (replicate) {
-        uint8_t vals[4][8];
+        uint64_t vals[4];
         for (uint32_t k = 0; k < selem; k++) {
-            if (__builtin_expect(!a64_mem_read_n(s, va + k * esize, vals[k], esize), 0)) { s->pc = op->imm2; return; }
+            vals[k] = 0;
+            if (__builtin_expect(!a64_mem_read_n(s, va + k * esize, &vals[k], esize), 0)) { s->pc = op->imm2; return; }
         }
-        uint32_t bytes = Q ? 16u : 8u;
         for (uint32_t k = 0; k < selem; k++) {
-            uint8_t *vd = (uint8_t *)&s->v[(op->rd + k) & 31u];
-            for (uint32_t off = 0; off < bytes; off += esize) memcpy(vd + off, vals[k], esize);
-            a64_vzero_hi(s, (uint8_t)((op->rd + k) & 31u), Q);
+            uint8_t dst = (uint8_t)((op->rd + k) & 31u);
+            uint64_t v = vals[k];
+#if defined(__aarch64__)
+            uint8x16_t r;
+            switch (size) {
+            case 0u: r = vdupq_n_u8((uint8_t)v); break;
+            case 1u: r = vreinterpretq_u8_u16(vdupq_n_u16((uint16_t)v)); break;
+            case 2u: r = vreinterpretq_u8_u32(vdupq_n_u32((uint32_t)v)); break;
+            default: r = vreinterpretq_u8_u64(vdupq_n_u64(v)); break;
+            }
+            a64_stq_u8(s, dst, r, Q);
+#else
+            uint64_t lo = v;
+            if (size == 0u) lo = (uint8_t)v * UINT64_C(0x0101010101010101);
+            else if (size == 1u) lo = (uint16_t)v * UINT64_C(0x0001000100010001);
+            else if (size == 2u) lo = (uint32_t)v * UINT64_C(0x0000000100000001);
+            s->v[dst].lo = lo;
+            s->v[dst].hi = Q ? lo : 0u;
+#endif
         }
     } else if (is_load) {
-        uint8_t vals[4][8];
+        uint64_t vals[4];
         for (uint32_t k = 0; k < selem; k++) {
-            if (__builtin_expect(!a64_mem_read_n(s, va + k * esize, vals[k], esize), 0)) { s->pc = op->imm2; return; }
+            vals[k] = 0;
+            if (__builtin_expect(!a64_mem_read_n(s, va + k * esize, &vals[k], esize), 0)) { s->pc = op->imm2; return; }
         }
         for (uint32_t k = 0; k < selem; k++) {
-            uint8_t *vd = (uint8_t *)&s->v[(op->rd + k) & 31u];
-            memcpy(vd + idx * esize, vals[k], esize);
+            a64_el_set(&s->v[(op->rd + k) & 31u], size, idx, vals[k]);
         }
     } else {
         for (uint32_t k = 0; k < selem; k++) {
@@ -1316,24 +1565,8 @@ bool a64_decode_neon_ldst(uint64_t pc, uint32_t insn, A64Op *op) {
 #define A64_FPSR_QC 0x08000000u
 typedef __int128 a64_wide;
 
-static inline uint64_t a64_el_u(const A64Vec *v, uint32_t size, uint32_t i) {
-    const uint8_t *p = (const uint8_t *)v + ((size_t)i << size);
-    switch (size) {
-    case 0u: return p[0];
-    case 1u: { uint16_t t; memcpy(&t, p, 2); return t; }
-    case 2u: { uint32_t t; memcpy(&t, p, 4); return t; }
-    default: { uint64_t t; memcpy(&t, p, 8); return t; }
-    }
-}
-static inline int64_t a64_el_s(const A64Vec *v, uint32_t size, uint32_t i) {
-    uint32_t sh = 64u - (8u << size);
-    return (int64_t)(a64_el_u(v, size, i) << sh) >> sh;
-}
 static inline a64_wide a64_el_wide(const A64Vec *v, uint32_t size, uint32_t i, bool is_unsigned) {
     return is_unsigned ? (a64_wide)a64_el_u(v, size, i) : (a64_wide)a64_el_s(v, size, i);
-}
-static inline void a64_el_set(A64Vec *v, uint32_t size, uint32_t i, uint64_t x) {
-    memcpy((uint8_t *)v + ((size_t)i << size), &x, (size_t)1u << size); // low bytes: hosts are little-endian
 }
 // SatQ: clamps to an element of esize bits, signed or unsigned.
 static inline uint64_t a64_sat(a64_wide v, uint32_t esize, bool res_unsigned, bool *sat) {
@@ -2106,11 +2339,15 @@ bool a64_decode_neon(uint32_t insn, A64Op *op) {
         uint32_t opc = (insn >> 11) & 0x1Fu;
         // Bitwise ops: opc == 0x03 (AND/BIC/ORR/ORN for U=0; EOR/BSL/BIT/BIF for U=1)
         if (opc == 0x03u) {
-            op->handler = a64_op_neon_bit;
             op->rd = (uint8_t)rd;
             op->rn = (uint8_t)rn;
             op->rm = (uint8_t)rm;
             op->ra = (uint8_t)((Q << 4) | (U << 2) | size);
+            if (U == 0u && size == 2u && rn == rm) {
+                op->handler = Q ? a64_op_neon_mov_16b : a64_op_neon_mov_8b;
+            } else {
+                op->handler = a64_op_neon_bit;
+            }
             return true;
         }
         // Floating-point 3-same ops (sz = size & 1, hi_sz = size >> 1)
@@ -2148,11 +2385,20 @@ bool a64_decode_neon(uint32_t insn, A64Op *op) {
                 }
             }
             if (fkind != 0xFFu) {
-                op->handler = a64_op_neon_fp3;
                 op->rd = (uint8_t)rd;
                 op->rn = (uint8_t)rn;
                 op->rm = (uint8_t)rm;
                 op->ra = (uint8_t)((Q << 6) | (is_d << 5) | fkind);
+#if defined(__aarch64__)
+                if (Q && !is_d) {
+                    if (fkind == 0u)      { op->handler = a64_op_neon_fadd_4s; return true; }
+                    else if (fkind == 1u) { op->handler = a64_op_neon_fsub_4s; return true; }
+                    else if (fkind == 2u) { op->handler = a64_op_neon_fmul_4s; return true; }
+                    else if (fkind == 4u) { op->handler = a64_op_neon_fmla_4s; return true; }
+                    else if (fkind == 5u) { op->handler = a64_op_neon_fmls_4s; return true; }
+                }
+#endif
+                op->handler = a64_op_neon_fp3;
                 return true;
             }
         }
@@ -2242,12 +2488,19 @@ bool a64_decode_neon(uint32_t insn, A64Op *op) {
             bool is_fp = (kind <= 3u);
             if (is_fp && (size == 2u || (size == 3u && Q && L == 0u))) {
                 uint32_t idx = (size == 2u) ? ((H << 1) | L) : H;
-                op->handler = a64_op_neon_elem;
                 op->rd = (uint8_t)rd;
                 op->rn = (uint8_t)rn;
                 op->rm = (uint8_t)((M << 4) | rm4);
                 op->ra = (uint8_t)((Q << 6) | (size << 4) | kind);
                 op->aux = idx;
+#if defined(__aarch64__)
+                if (Q && size == 2u) {
+                    if (kind == 0u)      { op->handler = a64_op_neon_fmul_4s_elem; return true; }
+                    else if (kind == 1u) { op->handler = a64_op_neon_fmla_4s_elem; return true; }
+                    else if (kind == 2u) { op->handler = a64_op_neon_fmls_4s_elem; return true; }
+                }
+#endif
+                op->handler = a64_op_neon_elem;
                 return true;
             }
             if (!is_fp && (size == 1u || size == 2u)) {

@@ -57,7 +57,7 @@ struct PauseLookPicker: View {
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .sheet(isPresented: $showPaywall) { PaywallView(highlight: .skins) }
+        .sheet(isPresented: $showPaywall) { Group { PaywallView(highlight: .skins) }.texelEnvironment() }
     }
 
     private func choice(_ value: ControllerDisplay, _ title: String, _ symbol: String, selected: Bool) -> some View {

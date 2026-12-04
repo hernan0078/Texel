@@ -39,11 +39,34 @@ struct DuoSkinLayout {
     }
 }
 
+/// Whether this iPhone folds (the iPhone Duo). Features made for a folding phone, like holding a DS game sideways as a
+/// book, are offered only there.
+enum FoldingPhone {
+    private static let seenKey = "device.hasHinge"
+
+    static var isCurrent: Bool {
+        #if targetEnvironment(simulator)
+        let model = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] ?? ""
+        #else
+        var info = utsname()
+        uname(&info)
+        let model = withUnsafeBytes(of: &info.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        #endif
+        return model == "iPhone19,4" || UserDefaults.standard.bool(forKey: seenKey)
+    }
+
+    /// A later folding model the list above doesn't name counts once the system has reported its hinge.
+    static func noteHinge() {
+        if !UserDefaults.standard.bool(forKey: seenKey) { UserDefaults.standard.set(true, forKey: seenKey) }
+    }
+}
+
 extension View {
     @ViewBuilder
     func observeDuoHinge(_ changed: @escaping (Bool?, Bool) -> Void) -> some View {
         if #available(iOS 27.1, *) {
             onHingeChange { _, context in
+                if context.hinge != nil { FoldingPhone.noteHinge() }
                 changed(context.hinge.map { $0.status == .closed }, context.hinge?.status == .partiallyOpen)
             }
         } else {

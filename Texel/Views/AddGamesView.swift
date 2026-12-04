@@ -12,6 +12,7 @@ struct AddGamesView: View {
     @State private var showPicker = false
     @State private var pickFolders = false
     @State private var installProblem: String?
+    @State private var installNote: String?
 
     var body: some View {
         ZStack {
@@ -60,6 +61,9 @@ struct AddGamesView: View {
         .alert("Some items weren’t installed", isPresented: Binding(get: { installProblem != nil }, set: { if !$0 { installProblem = nil } })) {
             Button("OK") { installProblem = nil; dismiss() }
         } message: { Text(installProblem ?? "") }
+        .alert("Installed, but the game is missing", isPresented: Binding(get: { installNote != nil }, set: { if !$0 { installNote = nil } })) {
+            Button("OK") { installNote = nil; dismiss() }
+        } message: { Text(installNote ?? "") }
         .onDisappear { session.cancelScan(); pad.pop("add") }
     }
 
@@ -239,10 +243,12 @@ struct AddGamesView: View {
             _ = await session.commit(into: library)
             // Files copied into Texel › Import in the Files app are removed once they're in the library.
             ImportFolder.removeImported(session.committedSources)
-            if session.commitProblems.isEmpty {
-                dismiss()
+            if !session.commitProblems.isEmpty {
+                installProblem = (session.commitProblems + session.commitNotes).joined(separator: "\n\n")
+            } else if !session.commitNotes.isEmpty {
+                installNote = session.commitNotes.joined(separator: "\n\n")
             } else {
-                installProblem = session.commitProblems.joined(separator: "\n\n")
+                dismiss()
             }
         }
     }

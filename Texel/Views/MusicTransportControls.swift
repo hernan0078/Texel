@@ -68,7 +68,7 @@ struct MusicTransportControls: View {
         .accessibilityIdentifier("music.strip")
         .onAppear { music.start() }
         .onChange(of: scenePhase) { _, phase in if phase == .active { music.start() } }
-        .sheet(isPresented: presentation) { MusicProvidersSheet() }
+        .sheet(isPresented: presentation) { Group { MusicProvidersSheet() }.texelEnvironment() }
     }
 
     private var sourceControl: some View {

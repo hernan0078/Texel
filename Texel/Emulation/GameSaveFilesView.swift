@@ -30,6 +30,8 @@ struct GameSaveFilesView: View {
     @State private var busy = false
     @State private var message: String?
     @State private var export: GameSaveExport?
+    /// This screen is itself a sheet, so the paywall opens from here rather than from the app's root.
+    @State private var showPaywall = false
 
     private var support: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0] }
     private var batteryFile: URL { SaveStateStore.batterySaveURL(for: game.id) }
@@ -46,9 +48,16 @@ struct GameSaveFilesView: View {
                             Label("Slot \(slot.index) · \(slot.date.formatted(date: .abbreviated, time: .shortened))", systemImage: "square.and.arrow.up")
                         }
                     }
-                    Button("Import into a new slot") {
-                        if pro.isPro || states.count < ProStore.freeSaveSlots { choose(nil) }
-                        else { app.showPaywall = true }
+                    Button {
+                        if pro.isPro || states.count < ProStore.freeSaveSlots { choose(nil) } else { showPaywall = true }
+                    } label: {
+                        HStack {
+                            Text("Import into a new slot")
+                            if !pro.isPro && states.count >= ProStore.freeSaveSlots {
+                                Spacer()
+                                ProBadge()
+                            }
+                        }
                     }
                 }
                 if game.system == .gamecube { GameCubeSaveSection(game: game, exportFile: presentExport) }
@@ -88,7 +97,8 @@ struct GameSaveFilesView: View {
                 Button("Replace", role: .destructive) { Task { await importFile() } }
                 Button("Cancel", role: .cancel) { incoming = nil }
             }
-            .sheet(item: $export, onDismiss: clearExport) { item in ExportSavePicker(file: item.file) }
+            .sheet(item: $export, onDismiss: clearExport) { item in Group { ExportSavePicker(file: item.file) }.texelEnvironment() }
+            .sheet(isPresented: $showPaywall) { Group { PaywallView(highlight: .saveStates) }.texelEnvironment() }
             .onDisappear { if export == nil { clearExport() } }
         }
     }
@@ -323,6 +333,75 @@ private extension NSFileCoordinator {
 /// A 3DS game's own save (the save archive in the 3DS core's virtual SD card), exported and imported as a folder of
 /// save files: the layout Checkpoint and JKSM use on a 3DS, so saves move between Texel, a 3DS and other emulators.
 /// Also says whether an update is installed for the game.
+/// The sheet behind a Switch game's "Updates and DLC" button.
+struct SwitchAddOnsView: View {
+    let game: Game
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List { SwitchAddOnsSection(game: game) }
+                .navigationTitle("Updates and DLC")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+    }
+}
+
+/// A Switch game's installed update and DLC. Both are added like games, from Add games.
+private struct SwitchAddOnsSection: View {
+    let game: Game
+    @Environment(LibraryStore.self) private var library
+    @State private var titleID: UInt64?
+    @State private var update: SwitchPackage.InstalledUpdate?
+    @State private var addOns = 0
+    // One dialog per button: a dialog on the Section itself is attached to every row and never shows.
+    @State private var confirmUpdate = false
+    @State private var confirmAddOns = false
+
+    var body: some View {
+        Section {
+            if let base = titleID {
+                if let update {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("Update installed", systemImage: "checkmark.circle")
+                        if let name = update.name { Text(verbatim: name).font(.caption).foregroundStyle(.secondary) }
+                    }
+                    Button("Remove update", role: .destructive) { confirmUpdate = true }
+                        .confirmationDialog("Remove this game's update?", isPresented: $confirmUpdate, titleVisibility: .visible) {
+                            Button("Remove", role: .destructive) { SwitchPackage.removeUpdate(forGame: base); refresh() }
+                            Button("Cancel", role: .cancel) {}
+                        } message: { Text("The file is deleted from Texel. Your saves stay. You can add it again later.") }
+                } else {
+                    Text("No update installed.").foregroundStyle(.secondary)
+                }
+                if addOns > 0 {
+                    Label(String(format: "DLC installed: %lld".localized, addOns), systemImage: "checkmark.circle")
+                    Button("Remove DLC", role: .destructive) { confirmAddOns = true }
+                        .confirmationDialog("Remove this game's DLC?", isPresented: $confirmAddOns, titleVisibility: .visible) {
+                            Button("Remove", role: .destructive) { SwitchPackage.removeAddOns(forGame: base); refresh() }
+                            Button("Cancel", role: .cancel) {}
+                        } message: { Text("The file is deleted from Texel. Your saves stay. You can add it again later.") }
+                } else {
+                    Text("No DLC installed.").foregroundStyle(.secondary)
+                }
+            } else {
+                Text("Texel couldn’t read this game’s title ID.").foregroundStyle(.secondary)
+            }
+        } footer: {
+            Text("Add an update or DLC (.nsp) the same way you add a game. Texel installs it for this game.")
+        }
+        .task { refresh() }
+    }
+
+    private func refresh() {
+        let base = SwitchPackage.titleID(of: library.fileURL(for: game)).map { $0 & ~0x1FFF }
+        titleID = base
+        update = base.flatMap { SwitchPackage.installedUpdate(forGame: $0) }
+        addOns = base.map { SwitchPackage.installedAddOns(forGame: $0).count } ?? 0
+    }
+}
+
 private struct N3DSSaveSection: View {
     let game: Game
     let exportFile: (URL, URL) -> Void

@@ -95,27 +95,69 @@ enum SwitchPackage {
 
     // MARK: Installing updates
 
-    static var updatesDirectory: URL { SwitchCore.dataDirectory.appending(path: "updates", directoryHint: .isDirectory) }
+    static func metadataURL(forGame base: UInt64, in data: URL = SwitchCore.dataDirectory) -> URL {
+        data.appending(path: "games/\(hex(base))/updates.json")
+    }
 
-    static func metadataURL(forGame base: UInt64) -> URL {
-        SwitchCore.dataDirectory.appending(path: "games/\(hex(base))/updates.json")
+    /// The name the update's file had when it was added, kept for the game's page (the file itself is renamed).
+    private static func updateNameURL(forGame base: UInt64, in data: URL) -> URL {
+        data.appending(path: "games/\(hex(base))/update-name.txt")
     }
 
     /// Moves the update into Texel's Switch folder and points the game at it, replacing any earlier update.
-    static func installUpdate(_ file: URL, base: UInt64) throws {
+    static func installUpdate(_ file: URL, base: UInt64, in data: URL = SwitchCore.dataDirectory) throws {
         let fm = FileManager.default
-        try fm.createDirectory(at: updatesDirectory, withIntermediateDirectories: true)
+        let folder = data.appending(path: "updates", directoryHint: .isDirectory)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         let name = "\(hex(base)).nsp"
-        let destination = updatesDirectory.appending(path: name)
+        let destination = folder.appending(path: name)
+        let original = file.lastPathComponent
         if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
         try fm.moveItem(at: file, to: destination)
         // The core reads this with snake_case names and joins the path to its data folder.
         let relative = "updates/\(name)"
         let metadata = try JSONSerialization.data(withJSONObject: ["selected": relative, "paths": [relative]],
                                                   options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        let url = metadataURL(forGame: base)
+        let url = metadataURL(forGame: base, in: data)
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try metadata.write(to: url, options: .atomic)
+        try? Data(original.utf8).write(to: updateNameURL(forGame: base, in: data), options: .atomic)
+    }
+
+    struct InstalledUpdate: Equatable {
+        let file: URL
+        /// The file name it was added under ("Game [0100…800][v65536].nsp"); nil for updates added before 1.0.5.
+        let name: String?
+    }
+
+    /// The update the game starts with, if its file is still there.
+    static func installedUpdate(forGame base: UInt64, in data: URL = SwitchCore.dataDirectory) -> InstalledUpdate? {
+        guard let json = try? Data(contentsOf: metadataURL(forGame: base, in: data)),
+              let object = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
+              let selected = object["selected"] as? String, !selected.isEmpty else { return nil }
+        let file = data.appending(path: selected)
+        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+        let name = (try? String(contentsOf: updateNameURL(forGame: base, in: data), encoding: .utf8)).flatMap { $0.isEmpty ? nil : $0 }
+        return InstalledUpdate(file: file, name: name)
+    }
+
+    /// Takes the update off: the game starts as its base version again.
+    static func removeUpdate(forGame base: UInt64, in data: URL = SwitchCore.dataDirectory) {
+        let fm = FileManager.default
+        if let update = installedUpdate(forGame: base, in: data) { try? fm.removeItem(at: update.file) }
+        try? fm.removeItem(at: metadataURL(forGame: base, in: data))
+        try? fm.removeItem(at: updateNameURL(forGame: base, in: data))
+    }
+
+    /// Whether the library holds the game an update or DLC belongs to. Nil when a Switch game in the library has no
+    /// readable title ID (an .xci, or a renamed file with no ticket), so Texel can't tell.
+    static func libraryHasGame(_ base: UInt64, switchGameFiles: [URL]) -> Bool? {
+        var unknown = false
+        for file in switchGameFiles {
+            guard let id = titleID(of: file) else { unknown = true; continue }
+            if id & ~0x1FFF == base { return true }
+        }
+        return unknown ? nil : false
     }
 
     // MARK: Installing add-on content (DLC)
@@ -187,6 +229,13 @@ enum SwitchPackage {
             return "  {\n    \"path\": \(quoted(entry.path)),\n    \"dlc_nca_list\": [\n\(ncas)\n    ]\n  }"
         }
         return "[\n" + items.joined(separator: ",\n") + "\n]\n"
+    }
+
+    /// Takes every DLC of the game off, files and list.
+    static func removeAddOns(forGame base: UInt64, in data: URL = SwitchCore.dataDirectory) {
+        let fm = FileManager.default
+        for addOn in installedAddOns(forGame: base, in: data) { try? fm.removeItem(at: data.appending(path: addOn.path)) }
+        try? fm.removeItem(at: addOnListURL(forGame: base, in: data))
     }
 
     static func hasUpdate(forGame base: UInt64) -> Bool {

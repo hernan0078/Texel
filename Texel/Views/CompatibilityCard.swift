@@ -57,7 +57,7 @@ struct CompatibilityCard: View {
             ids = found
             entry = GameCompatibility.match(system: system, ids: found, titles: [game.title, game.originalName ?? ""])
         }
-        .sheet(isPresented: $reporting) { CompatibilityReportSheet(game: game, ids: ids) }
+        .sheet(isPresented: $reporting) { Group { CompatibilityReportSheet(game: game, ids: ids) }.texelEnvironment() }
     }
 }
 
@@ -90,6 +90,8 @@ struct CompatibilityReportSheet: View {
     @State private var note = ""
     @State private var composing = false
     @State private var noMail = false
+    /// How fast the game ran the last time it was played, when it played long enough to tell.
+    private var frameRate: FrameRateLog.Record? { FrameRateLog.shared.record(for: game.id) }
 
     var body: some View {
         NavigationStack {
@@ -108,6 +110,16 @@ struct CompatibilityReportSheet: View {
                 } header: {
                     Text(game.title)
                 }
+                if let frameRate {
+                    Section {
+                        LabeledContent("Usually", value: "\(Int(frameRate.typical.rounded())) fps")
+                        LabeledContent("Lowest", value: "\(Int(frameRate.lowest.rounded())) fps")
+                    } header: {
+                        Text("Last time you played")
+                    } footer: {
+                        Text("Texel measured this while you played and adds it to the report.")
+                    }
+                }
                 Section {
                     TextField("Speed, problems, settings you changed (optional)", text: $note, axis: .vertical)
                         .lineLimit(3...6)
@@ -125,9 +137,9 @@ struct CompatibilityReportSheet: View {
                     }
                 }
             }
-            .sheet(isPresented: $composing, onDismiss: { dismiss() }) {
+            .sheet(isPresented: $composing, onDismiss: { dismiss() }) { Group {
                 MailComposer(subject: subject, body: body(for: rating))
-            }
+            }.texelEnvironment() }
             .alert("No email account on this device", isPresented: $noMail) {
                 Button("Copy details") { UIPasteboard.general.string = DeveloperContact.email + "\n\n" + body(for: rating) }
                 Button("Open in another email app") { if let url = mailto { openURL(url) } }
@@ -155,8 +167,13 @@ struct CompatibilityReportSheet: View {
             "Device: \(DiagnosticReport.modelIdentifier)",
             "iOS: \(device.systemVersion)",
             "Texel: \(DiagnosticReport.appVersion)",
-            "",
         ]
+        if let frameRate {
+            lines.append(String(format: "Frame rate: %.0f fps usually, %.0f lowest (%d s played, %@)", frameRate.typical,
+                                frameRate.lowest, frameRate.seconds,
+                                frameRate.date.formatted(.iso8601.year().month().day())))
+        }
+        lines.append("")
         if !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { lines.append(note) }
         return lines.joined(separator: "\n")
     }

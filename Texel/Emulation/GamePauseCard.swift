@@ -92,7 +92,7 @@ struct GamePauseCard<Actions: View>: View {
         .onReceive(NotificationCenter.default.publisher(for: UIScreen.brightnessDidChangeNotification)) { _ in
             controls.refreshBrightness()
         }
-        .sheet(isPresented: sound) { PauseSoundSheet(mixesGameAudio: mixesGameAudio) }
+        .sheet(isPresented: sound) { Group { PauseSoundSheet(mixesGameAudio: mixesGameAudio) }.texelEnvironment() }
     }
 
     private func gameColumn(_ resume: Subview?) -> some View {

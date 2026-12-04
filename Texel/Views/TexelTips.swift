@@ -10,8 +10,9 @@ enum TexelTips {
         // Test hooks: `-resetTips` shows every tip again; `-showAllTips` shows them all at once, ignoring their rules.
         if arguments.contains("-resetTips") { try? Tips.resetDatastore() }
         if arguments.contains("-showAllTips") { Tips.showAllTipsForTesting() }
-        // Screenshot and device test runs keep the screen as the test expects it.
-        if ScreenshotMode.isOn || arguments.contains("-hideTips") { Tips.hideAllTipsForTesting() }
+        // Screenshot and device test runs keep the screen as the test expects it, and so do unit tests.
+        let unitTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        if ScreenshotMode.isOn || unitTests || arguments.contains("-hideTips") { Tips.hideAllTipsForTesting() }
         #endif
         try? Tips.configure([.displayFrequency(.immediate)])
     }
@@ -36,6 +37,14 @@ struct TVTip: Tip {
     var title: Text { Text("Play on a TV") }
     var message: Text? { Text("Connect a TV by cable, or choose an AirPlay receiver in Screen Mirroring. The game plays on the TV and this device becomes the controller.") }
     var image: Image? { Image(systemName: "tv") }
+}
+
+/// On a game's page, for consoles with save files: players asked how to bring a save from another emulator and
+/// didn't find the Save files button.
+struct SaveFilesTip: Tip {
+    var title: Text { Text("Bring your saves") }
+    var message: Text? { Text("Tap Save files to import a save from your console or another emulator, or to export one.") }
+    var image: Image? { Image(systemName: "externaldrive") }
 }
 
 /// On a DS game's page.

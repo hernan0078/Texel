@@ -6,6 +6,59 @@ import ImageIO
 import UniformTypeIdentifiers
 #endif
 
+/// The name Switch games greet the player with (Settings › Player name). The engine writes it into its saved profile
+/// at every game start (MeloNX patch 0024); the profile's user id, which saves are filed under, stays the same.
+enum SwitchPlayerName {
+    static let key = "switchPlayerName"
+    /// A Switch nickname holds 10 characters; the engine stores at most 32 bytes of UTF-8.
+    static let limit = 10
+    static let fallback = "Player"
+
+    /// For the text field while typing: one line, no control characters, at most 10 characters.
+    static func limited(_ text: String) -> String {
+        let line = text.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0) }
+        return String(String(String.UnicodeScalarView(line)).prefix(limit))
+    }
+
+    /// What the engine gets: trimmed, at most 10 characters and 32 bytes. Empty means "use the fallback".
+    static func clean(_ text: String) -> String {
+        var name = limited(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        while name.utf8.count > 32 { name.removeLast() }
+        return name.trimmingCharacters(in: .whitespaces)
+    }
+
+    static func current(_ defaults: UserDefaults = .standard) -> String {
+        let name = clean(defaults.string(forKey: key) ?? "")
+        return name.isEmpty ? fallback : name
+    }
+}
+
+/// The controller a Switch game is told is connected (the game's "Switch controller" setting). No choice is
+/// Automatic: a Pro Controller, or handheld for the few games that refuse one (Pokémon: Let's Go).
+enum SwitchController: String, Codable, CaseIterable, Identifiable {
+    case pro, handheld, pair
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .pro: "Pro Controller"
+        case .handheld: "Handheld"
+        case .pair: "Joy-Con pair"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .pro: "What most games expect."
+        case .handheld: "The Switch held in your hands, like a Switch Lite."
+        case .pair: "Two Joy-Con used as one controller."
+        }
+    }
+
+    static let automaticDetail = "A Pro Controller, or Handheld for games that refuse one."
+}
+
 /// The render thread publishes an owned image. If UIKit is busy, only the newest frame is kept.
 private final class SwitchFrameImages: @unchecked Sendable {
     private let lock = NSLock()
@@ -185,6 +238,9 @@ final class SwitchSession {
     private(set) var error: String?
     private(set) var rendering = false
     private(set) var finished = false
+    /// Frames the game showed per second, measured once a second while it runs.
+    private(set) var measuredFPS: Double = 0
+    @ObservationIgnored private var frameRateMark: (time: TimeInterval, frames: Int64)?
     private var core: SwitchCore?
     private var timer: Timer?
     private var started = false
@@ -201,16 +257,21 @@ final class SwitchSession {
     /// (tap/640/360, in the guest's 1280x720 picture) for the given seconds, starting the given seconds after the
     /// first guest frame.
     private enum ScriptAction { case button(Int64), stick(Int, Int, Int32), tap(Int32, Int32), drag(Int32, Int32, Int32, Int32) }
-    private let script: [(start: Double, end: Double, action: ScriptAction)] = {
+    private var script: [(start: Double, end: Double, action: ScriptAction)] = {
         let arguments = ProcessInfo.processInfo.arguments
         guard let at = arguments.firstIndex(of: "-switchScript"), at + 1 < arguments.count else { return [] }
+        return SwitchSession.parseScript(arguments[at + 1], offset: 0)
+    }()
+
+    private static func parseScript(_ text: String, offset: Double) -> [(start: Double, end: Double, action: ScriptAction)] {
         let names = ["a": 0, "b": 1, "x": 2, "y": 3, "l": 6, "r": 7, "zl": 8, "zr": 9, "plus": 10, "minus": 11,
                      "left": 12, "up": 13, "right": 14, "down": 15]
         let directions: [String: (axis: Int, value: Int32)] = ["left": (0, -32767), "right": (0, 32767),
                                                                "up": (1, 32767), "down": (1, -32767)]
-        return arguments[at + 1].split(separator: ",").compactMap { step in
-            let parts = step.split(separator: ":").map(String.init)
-            guard parts.count == 3, let start = Double(parts[0]), let hold = Double(parts[2]) else { return nil }
+        return text.split(separator: ",").compactMap { step in
+            let parts = step.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":").map(String.init)
+            guard parts.count == 3, let time = Double(parts[0]), let hold = Double(parts[2]) else { return nil }
+            let start = time + offset
             let name = parts[1]
             if let index = names[name] { return (start, start + hold, .button(Int64(1) << index)) }
             if name.hasPrefix("drag/") {
@@ -227,10 +288,31 @@ final class SwitchSession {
                   let direction = directions[stickParts[1]] else { return nil }
             return (start, start + hold, .stick(stick, direction.axis, direction.value))
         }
-    }()
+    }
+
+    /// Test hook: `-switchLive` also takes steps while the game runs. Each time tmp/switch-live.txt changes (pushed
+    /// with `devicectl device copy to`), its steps are added with their times counted from that moment.
+    private let liveScript = ProcessInfo.processInfo.arguments.contains("-switchLive")
+    private var liveStamp: Date?
+    private var liveChecked: TimeInterval = 0
+
+    private func loadLiveSteps(elapsed: Double) {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("switch-live.txt")
+        guard let stamp = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date else { return }
+        guard let last = liveStamp else { liveStamp = stamp; return } // a file left from an earlier session is skipped
+        guard stamp != last, let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        liveStamp = stamp
+        script.removeAll { $0.end < elapsed }
+        let steps = SwitchSession.parseScript(text, offset: elapsed)
+        script.append(contentsOf: steps)
+        NSLog("Texel Switch live script: %d steps at %.1f s", steps.count, elapsed)
+    }
     private var scriptTouching = false
     private var firstFrameTime: TimeInterval?
     #endif
+
+    /// TEXEL_SWITCH_CONTROLLER as the app was launched with it, before any game set its own.
+    private static let launchController = ProcessInfo.processInfo.environment["TEXEL_SWITCH_CONTROLLER"]
 
     /// Set from the core's error callback, which can't carry context.
     nonisolated(unsafe) static var needsUpdate = false
@@ -260,7 +342,8 @@ final class SwitchSession {
         }
     }
 
-    func start(game: URL, layer: CAMetalLayer, imageLayer: CALayer, renderScale: String = "1", language: String? = nil) {
+    func start(game: URL, layer: CAMetalLayer, imageLayer: CALayer, renderScale: String = "1", language: String? = nil,
+               controller: SwitchController? = nil) {
         guard !started, !stopped, !layer.bounds.isEmpty else { return }
         started = true
         Self.needsUpdate = false
@@ -295,6 +378,15 @@ final class SwitchSession {
             // The game language, a Ryujinx SystemLanguage name (`GameLanguage.console(.nintendoSwitch)`); read once at
             // startup. Unset, the engine keeps its own default.
             if let language { setenv("TEXEL_SWITCH_LANGUAGE", language, 1) } else { unsetenv("TEXEL_SWITCH_LANGUAGE") }
+            // The game's "Switch controller" setting; unset is Automatic (MeloNX patch 0025).
+            // A value given when the app was launched (device tests) stands in for Automatic.
+            if let controller = controller?.rawValue ?? Self.launchController {
+                setenv("TEXEL_SWITCH_CONTROLLER", controller, 1)
+            } else {
+                unsetenv("TEXEL_SWITCH_CONTROLLER")
+            }
+            // The player's name, read by the engine at every game start.
+            setenv("TEXEL_SWITCH_PLAYER_NAME", SwitchPlayerName.current(), 1)
             // Keep the view's layer alive until the renderer has released its swapchain.
             DispatchQueue.global(qos: .userInitiated).async { [self, layer, frameImages] in
                 #if targetEnvironment(simulator)
@@ -365,12 +457,21 @@ final class SwitchSession {
         statsMark = (now, frames)
     }
 
+    private func measureFrameRate(_ frames: Int64) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let mark = frameRateMark else { frameRateMark = (now, frames); return }
+        guard now - mark.time >= 1 else { return }
+        measuredFPS = Double(frames - mark.frames) / (now - mark.time)
+        frameRateMark = (now, frames)
+    }
+
     private func poll() {
         guard let core, !stopped else { return }
         if !rendering && core.frames() > 0 { rendering = true }
         if logsStats { logStats(core.frames()) }
         if let imageLayer { frameImages.present(on: imageLayer) }
-        if paused { return }
+        if paused { frameRateMark = nil; return }
+        measureFrameRate(core.frames())
         input.poll(includeMenu: true)
         var mask: Int64 = 0
         for (index, button) in switchButtons.enumerated() where input.current & button.bit != 0 {
@@ -379,10 +480,14 @@ final class SwitchSession {
         var axes = [Int32(input.axis(stick: 0, axis: 0)), -Int32(input.axis(stick: 0, axis: 1)),
                     Int32(input.axis(stick: 1, axis: 0)), -Int32(input.axis(stick: 1, axis: 1))]
         #if DEBUG
-        if !script.isEmpty, core.frames() > 0 {
+        if !script.isEmpty || liveScript, core.frames() > 0 {
             let now = ProcessInfo.processInfo.systemUptime
             let elapsed = now - (firstFrameTime ?? now)
             if firstFrameTime == nil { firstFrameTime = now }
+            if liveScript, now - liveChecked >= 0.25 {
+                liveChecked = now
+                loadLiveSteps(elapsed: elapsed)
+            }
             var tap: (Int32, Int32)?
             for step in script where elapsed >= step.start && elapsed < step.end {
                 switch step.action {

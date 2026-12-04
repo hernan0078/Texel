@@ -1,0 +1,67 @@
+From: Texel
+Subject: [PATCH] Texel Switch: the player's name instead of "MeloNX"
+
+Games greeted the player as "MeloNX", the name the engine gives the profile it creates. A new profile is now
+"Player", and Texel.Switch writes TEXEL_SWITCH_PLAYER_NAME (Texel's Settings) into the open profile at every
+game start. The profile's user id does not change, so existing saves still match.
+---
+diff --git a/src/Ryujinx.HLE/HOS/Services/Account/Acc/AccountManager.cs b/src/Ryujinx.HLE/HOS/Services/Account/Acc/AccountManager.cs
+index 775ce8d..3fe4014 100644
+--- a/src/Ryujinx.HLE/HOS/Services/Account/Acc/AccountManager.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Account/Acc/AccountManager.cs
+@@ -42,7 +42,7 @@ namespace Ryujinx.HLE.HOS.Services.Account.Acc
+ 
+             if (!_profiles.TryGetValue(DefaultUserId.ToString(), out _))
+             {
+-                AddUser("MeloNX", DefaultUserImage, DefaultUserId);
++                AddUser("Player", DefaultUserImage, DefaultUserId); // Texel: not the engine's own name; Texel.Switch sets the player's
+ 
+                 OpenUser(DefaultUserId);
+             }
+@@ -69,7 +69,7 @@ namespace Ryujinx.HLE.HOS.Services.Account.Acc
+ 
+             if (!_profiles.TryGetValue(DefaultUserId.ToString(), out _) && _profiles.Count == 0)
+             {
+-                AddUser("MeloNX", DefaultUserImage, DefaultUserId);
++                AddUser("Player", DefaultUserImage, DefaultUserId); // Texel: not the engine's own name; Texel.Switch sets the player's
+ 
+                 OpenUser(DefaultUserId);
+             }
+diff --git a/src/Texel.Switch/Core.cs b/src/Texel.Switch/Core.cs
+index 62f2b22..3fe2858 100644
+--- a/src/Texel.Switch/Core.cs
++++ b/src/Texel.Switch/Core.cs
+@@ -150,6 +150,7 @@ namespace Texel.SwitchCore
+                 using var vk = new Vk(new DefaultNativeContext(vulkanLibrary));
+                 var renderer = new VulkanRenderer(vk, (instance, api) => CreateSurface(instance, api, layer),
+                     () => ["VK_KHR_surface", "VK_EXT_metal_surface"], string.Empty);
++                ApplyPlayerName();
+                 // Texel's per-game language: TEXEL_SWITCH_LANGUAGE is a SystemLanguage name (default AmericanEnglish).
+                 // The game picks it if it includes that language. Region follows it only where it matters.
+                 SystemLanguage language = Enum.TryParse(System.Environment.GetEnvironmentVariable("TEXEL_SWITCH_LANGUAGE"), out SystemLanguage chosen)
+@@ -309,6 +310,25 @@ namespace Texel.SwitchCore
+             finally { lock (Sync) { _active = false; Interlocked.Exchange(ref _capture, 0); } }
+         }
+ 
++        // Texel's player name (TEXEL_SWITCH_PLAYER_NAME, from Settings): the name games greet the player with. It is
++        // written into the saved profile at every start, so a change in Settings reaches the next game. The profile
++        // keeps its user id, which is what save data is filed under.
++        private static void ApplyPlayerName()
++        {
++            try
++            {
++                string name = System.Environment.GetEnvironmentVariable("TEXEL_SWITCH_PLAYER_NAME")?.Trim();
++                var user = _accounts?.LastOpenedUser;
++                if (string.IsNullOrEmpty(name) || user == null || user.Name == name) return;
++                _accounts.SetUserName(user.UserId, name);
++                Logger.Info?.Print(LogClass.Application, "Texel: player name set.");
++            }
++            catch (Exception exception)
++            {
++                Logger.Warning?.Print(LogClass.Application, $"Texel: could not set the player name: {exception.Message}");
++            }
++        }
++
+         // The languages the game includes (its NACP, with any update applied), for Texel's language setting:
+         // <data>/games/<program id>/languages.json, {"languages":["AmericanEnglish","Japanese",…]} in Ryujinx
+         // SystemLanguage names (the names TEXEL_SWITCH_LANGUAGE takes). Written once per launch, atomically.

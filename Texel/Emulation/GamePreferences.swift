@@ -62,6 +62,8 @@ struct GamePreferences: Codable, Equatable {
     var wiiStickSwing: Bool?
     /// Nil starts the game with the controller `WiiController.suggested(forGameID:)` picks for it.
     var wiiController: WiiController?
+    /// Nil is Automatic: a Pro Controller, or handheld for a Switch game that refuses one.
+    var switchController: SwitchController?
 
     // Per-game PlayStation 2 (ARMSX2) core options; nil uses the core default.
     var ps2EEFloatMode: String?
@@ -104,7 +106,10 @@ struct GamePreferences: Codable, Equatable {
     func launchOptions(for system: GameSystem, kind: LibretroCore.Kind, global: PerformanceProfile = .global(),
                        language: GameLanguage? = GameLanguage.global(),
                        preferred: [String] = Locale.preferredLanguages) -> [String: String] {
-        profile(global: global).coreOptions(for: kind)
+        // Quality on PS2, 3DS, PSP, GameCube and Wii is part of Texel Pro (HighResolution); without it, Balanced.
+        let chosen = profile(global: global)
+        let profile = HighResolution.allowed() || HighResolution.isFree(chosen, system: system) ? chosen : .balanced
+        return profile.coreOptions(for: kind)
             .merging(GameLanguage.coreOptions(for: system, kind: kind, language: self.language(for: system, global: language, preferred: preferred))) { _, new in new }
             .merging(coreOptions(for: system)) { _, chosen in chosen }
     }
@@ -131,7 +136,8 @@ struct GamePreferences: Codable, Equatable {
 
     func coreOptions(for system: GameSystem) -> [String: String] {
         var result: [String: String] = [:]
-        if let choices = Self.resolutions(for: system), choices.values.contains(resolution) {
+        if let choices = Self.resolutions(for: system), choices.values.contains(resolution),
+           HighResolution.allowed() || HighResolution.isFree(resolution, system: system) {
             result[choices.key] = resolution
         }
         if system == .ps2 {
@@ -153,7 +159,7 @@ struct GamePreferences: Codable, Equatable {
 
 struct GamePreferencesView: View {
     private enum Row: String, Identifiable {
-        case performanceProfile, aspect, smooth, resolution, wiiuScreens, dualLayout, dsSwap, dsBook, ps2EEFloat, ps2GSQueue, ps2Speedups, tv, dsTopScreenOnTV, touchPlayerOne, wiiController, profile, controls
+        case performanceProfile, aspect, smooth, resolution, wiiuScreens, dualLayout, dsSwap, dsBook, ps2EEFloat, ps2GSQueue, ps2Speedups, tv, dsTopScreenOnTV, touchPlayerOne, wiiController, switchController, profile, controls
         case gameLanguage, screenEffect
         case widescreen, noInterlacing, hdTextures, texturePack, metalFX
         var id: Self { self }
@@ -168,6 +174,7 @@ struct GamePreferencesView: View {
             case .dsSwap: "Swap screens"
             case .dsBook: "Hold sideways"
             case .wiiController: "Wii controller"
+            case .switchController: "Switch controller"
             case .ps2EEFloat: "EE floating point"
             case .ps2GSQueue: "GS packet queue"
             case .ps2Speedups: "Interpreter speed-ups"
@@ -206,6 +213,7 @@ struct GamePreferencesView: View {
     @State private var optionFocus = ""
     @State private var tvExpanded = false
     @State private var showMappingPaywall = false
+    @State private var showResolutionPaywall = false
     @State private var showTouchControls = false
     /// Which Wii U pictures the player shows; the same switches as the pause menu's Display row.
     @AppStorage("wiiu.showGamePadScreen") private var showGamePadScreen = true
@@ -232,7 +240,9 @@ struct GamePreferencesView: View {
         if ScreenEffect.supports(system) { rows.append(.screenEffect) }
         if GamePreferences.resolutions(for: system) != nil { rows.append(.resolution) }
         if system == .nds || system == .n3ds { rows.append(.dualLayout) }
-        if system == .nds { rows += [.dsSwap, .dsBook] }
+        if system == .nds { rows.append(.dsSwap) }
+        // Holding the DS like a book (Brain Age) is for the iPhone Duo, open with the fold down the middle.
+        if system == .nds && FoldingPhone.isCurrent { rows.append(.dsBook) }
         return rows
     }
 
@@ -245,6 +255,7 @@ struct GamePreferencesView: View {
         if game.system == .nds { rows.append(.dsTopScreenOnTV) }
         if game.system.supportsTouchMultiplayer { rows.append(.touchPlayerOne) }
         if game.system == .wii { rows.append(.wiiController) }
+        if game.system == .nintendoSwitch { rows.append(.switchController) }
         return rows + [.profile, .controls]
     }
 
@@ -321,7 +332,8 @@ struct GamePreferencesView: View {
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .navigationDestination(item: $picker) { row in choiceList(row) }
             .modifier(InGameControls(game: game, presented: $showTouchControls, supportsImports: game.system != .wiiu && !game.usesWebPS2Core))
-            .sheet(isPresented: $showMappingPaywall) { PaywallView(highlight: .mapping) }
+            .sheet(isPresented: $showMappingPaywall) { Group { PaywallView(highlight: .mapping) }.texelEnvironment() }
+            .sheet(isPresented: $showResolutionPaywall) { Group { PaywallView(highlight: .resolution) }.texelEnvironment() }
         }
         .onAppear {
             if !allRows.contains(focus) { focus = allRows[0] }
@@ -360,7 +372,7 @@ struct GamePreferencesView: View {
                 .accessibilityLabel(item.title.localized)
                 .accessibilityValue(current)
                 .accessibilityHint(effectiveProfile.summary.localized)
-            case .aspect, .resolution, .wiiuScreens, .dualLayout, .dsBook, .wiiController, .ps2EEFloat, .ps2GSQueue, .ps2Speedups, .profile, .gameLanguage, .screenEffect:
+            case .aspect, .resolution, .wiiuScreens, .dualLayout, .dsBook, .wiiController, .switchController, .ps2EEFloat, .ps2GSQueue, .ps2Speedups, .profile, .gameLanguage, .screenEffect:
                 let current = (choices(item).first { $0.id == selected(item) }?.title ?? "").localized
                 Button {
                     open(item)
@@ -496,6 +508,11 @@ struct GamePreferencesView: View {
         }
     }
 
+    /// " · Pro" after a choice this player can't use yet.
+    private func proLabel(_ title: String, free: Bool) -> String {
+        free || HighResolution.allowed(isPro: pro.isPro) ? title : title + " · Pro"
+    }
+
     private func choices(_ row: Row) -> [Choice] {
         switch row {
         case .aspect:
@@ -503,10 +520,15 @@ struct GamePreferencesView: View {
         case .performanceProfile:
             let global = PerformanceProfile.global()
             return [Choice(id: "", title: String(format: "Use default (%@)".localized, global.title.localized))]
-                + PerformanceProfile.allCases.map { Choice(id: $0.rawValue, title: $0.title, detail: $0.summary) }
+                + PerformanceProfile.allCases.map {
+                    Choice(id: $0.rawValue, title: proLabel($0.title.localized, free: HighResolution.isFree($0, system: game.system)),
+                           detail: $0.summary)
+                }
         case .resolution:
             let values = GamePreferences.resolutions(for: game.system)?.values ?? []
-            return [Choice(id: "", title: PerformanceProfile.supports(game.system) ? "Set by profile" : "Core default")] + values.map { Choice(id: $0, title: $0.count == 1 ? $0 + "×" : $0) }
+            return [Choice(id: "", title: PerformanceProfile.supports(game.system) ? "Set by profile" : "Core default")] + values.map {
+                Choice(id: $0, title: proLabel($0.count == 1 ? $0 + "×" : $0, free: HighResolution.isFree($0, system: game.system)))
+            }
         case .ps2EEFloat:
             return [Choice(id: "", title: "Core default (Native)")] + GamePreferences.ps2EEFloatChoices.map { Choice(id: $0, title: $0) }
         case .ps2GSQueue:
@@ -523,6 +545,9 @@ struct GamePreferencesView: View {
             return [Choice(id: "both", title: "Both screens"), Choice(id: "tv", title: "TV only"), Choice(id: "gamepad", title: "GamePad only")]
         case .wiiController:
             return [Choice(id: "", title: "Automatic")] + WiiController.allCases.map { Choice(id: $0.rawValue, title: $0.title) }
+        case .switchController:
+            return [Choice(id: "", title: "Automatic", detail: SwitchController.automaticDetail)]
+                + SwitchController.allCases.map { Choice(id: $0.rawValue, title: $0.title, detail: $0.detail) }
         case .gameLanguage:
             var languages = GameLanguage.console(game.system)?.languages ?? []
             // A Switch game lists only the languages it includes, once the engine has read them from the game.
@@ -562,6 +587,7 @@ struct GamePreferencesView: View {
         case .dualLayout: skins.screenLayout(for: game.system).rawValue
         case .dsBook: preferences.dsBook?.rawValue ?? ""
         case .wiiController: preferences.wiiController?.rawValue ?? ""
+        case .switchController: preferences.switchController?.rawValue ?? ""
         case .gameLanguage: preferences.gameLanguage?.rawValue ?? ""
         case .screenEffect: preferences.screenEffect?.rawValue ?? ""
         default: ""
@@ -578,10 +604,19 @@ struct GamePreferencesView: View {
     private func choose(_ id: String, for row: Row) {
         switch row {
         case .performanceProfile:
+            if let profile = PerformanceProfile(rawValue: id), !HighResolution.isFree(profile, system: game.system),
+               !HighResolution.allowed(isPro: pro.isPro) {
+                showResolutionPaywall = true
+                return
+            }
             preferences.performanceProfile = PerformanceProfile(rawValue: id)
         case .aspect:
             if let aspect = GamePreferences.Aspect(rawValue: id) { preferences.aspect = aspect }
         case .resolution:
+            if !id.isEmpty, !HighResolution.isFree(id, system: game.system), !HighResolution.allowed(isPro: pro.isPro) {
+                showResolutionPaywall = true
+                return
+            }
             preferences.resolution = id
         case .ps2EEFloat:
             preferences.ps2EEFloatMode = id.isEmpty ? nil : id
@@ -598,6 +633,8 @@ struct GamePreferencesView: View {
             padOnly = id == "gamepad"
         case .wiiController:
             preferences.wiiController = WiiController(rawValue: id)
+        case .switchController:
+            preferences.switchController = SwitchController(rawValue: id)
         case .gameLanguage:
             preferences.gameLanguage = GameLanguage(rawValue: id)
         case .screenEffect:
@@ -644,9 +681,10 @@ struct GamePreferencesView: View {
     }
 
     private func handle(_ command: PadCommand) {
-        if showMappingPaywall || showTouchControls {
+        if showMappingPaywall || showTouchControls || showResolutionPaywall {
             if command == .back {
-                if showMappingPaywall { showMappingPaywall = false }
+                if showResolutionPaywall { showResolutionPaywall = false }
+                else if showMappingPaywall { showMappingPaywall = false }
                 else { showTouchControls = false }
             }
             return
@@ -671,7 +709,7 @@ struct GamePreferencesView: View {
         case .back: dismiss()
         case .confirm:
             switch focus {
-            case .performanceProfile, .aspect, .resolution, .wiiuScreens, .dualLayout, .dsBook, .wiiController, .ps2EEFloat, .ps2GSQueue, .ps2Speedups, .profile, .gameLanguage, .screenEffect: open(focus)
+            case .performanceProfile, .aspect, .resolution, .wiiuScreens, .dualLayout, .dsBook, .wiiController, .switchController, .ps2EEFloat, .ps2GSQueue, .ps2Speedups, .profile, .gameLanguage, .screenEffect: open(focus)
             case .smooth: preferences.smoothPixels.toggle()
             case .dsSwap: preferences.dsSwapScreens = preferences.dsSwapScreens != true
             case .tv: tvExpanded.toggle()
@@ -687,7 +725,7 @@ struct GamePreferencesView: View {
         case .left, .right:
             let forward = command == .right
             switch focus {
-            case .performanceProfile, .aspect, .resolution, .wiiuScreens, .dualLayout, .dsBook, .wiiController, .ps2EEFloat, .ps2GSQueue, .ps2Speedups, .profile, .gameLanguage, .screenEffect:
+            case .performanceProfile, .aspect, .resolution, .wiiuScreens, .dualLayout, .dsBook, .wiiController, .switchController, .ps2EEFloat, .ps2GSQueue, .ps2Speedups, .profile, .gameLanguage, .screenEffect:
                 let ids = choices(focus).map(\.id)
                 if let index = ids.firstIndex(of: selected(focus)) {
                     choose(ids[min(max(index + (forward ? 1 : -1), 0), ids.count - 1)], for: focus)

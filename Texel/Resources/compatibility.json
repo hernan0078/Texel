@@ -58,13 +58,12 @@
      "devices": {},
      "note": "Players report it runs slowly."},
     {"title": "Teenage Mutant Ninja Turtles: Shredder's Revenge", "system": "nintendoSwitch", "ids": ["0100FE701475A000"], "status": "issues",
-     "devices": {"iPhone Air": "20–35 fps"},
-     "note": "Sometimes closes after the opening logos."},
-    {"title": "Tomodachi Life: Living the Dream", "system": "nintendoSwitch", "ids": ["010051F0207B2000"], "status": "issues",
-     "devices": {"iPhone 18 Pro": "30 fps"},
-     "note": "The game doesn't respond to touch yet."},
+     "devices": {"iPhone 18 Pro": "40–60 fps", "iPhone Air": "20–35 fps"},
+     "note": "Below full speed in fights."},
+    {"title": "Tomodachi Life: Living the Dream", "system": "nintendoSwitch", "ids": ["010051F0207B2000"], "status": "works",
+     "devices": {"iPhone 18 Pro": "30 fps"}},
     {"title": "Zorro: The Chronicles", "system": "nintendoSwitch", "ids": ["01007FC0170FE000"], "status": "issues",
-     "devices": {"iPhone 18 Pro": "37–44 fps"},
+     "devices": {"iPhone 18 Pro": "40–60 fps"},
      "note": "Below full speed in places, more so when the iPhone gets warm."}
   ]
 }

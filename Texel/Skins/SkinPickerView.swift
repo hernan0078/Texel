@@ -118,7 +118,7 @@ struct SkinPickerView: View {
             note = (names.isEmpty ? [] : [String(format: "Imported %@.".localized, names.joined(separator: ", "))] + problems).joined(separator: " ")
             if names.isEmpty { note = problems.joined(separator: " ") }
         }
-        .sheet(isPresented: $showPaywall) { PaywallView(highlight: .skins) }
+        .sheet(isPresented: $showPaywall) { Group { PaywallView(highlight: .skins) }.texelEnvironment() }
         .onAppear { if !systems.contains(system), let first = systems.first { system = first } }
     }
 

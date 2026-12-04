@@ -23,6 +23,7 @@ struct GameDetailView: View {
     @State private var showCoverPicker = false
     @State private var showPreferences = false
     @State private var showSaveFiles = false
+    @State private var showSwitchAddOns = false
     @State private var showVitaSystemFiles = false
     @State private var showVitaOptions = false
     /// A protected Vita game being decrypted on the phone before it starts (see `play`).
@@ -32,6 +33,8 @@ struct GameDetailView: View {
     @State private var biosMessage: String?
     @State private var encrypted3DS = false
     @State private var vitaFormatAlert = false
+    /// The one-time Texel Pro offer after a few hours of play (PlaySessions).
+    @State private var showProOffer = false
     /// An encrypted 3DS game being decrypted on the phone before it starts (see `play`).
     @State private var n3dsDecryption: N3DSDecryptionJob?
     /// Bumped when a BIOS is added, so the screen notices the file the core choice depends on.
@@ -74,7 +77,16 @@ struct GameDetailView: View {
         .fullScreenCover(item: $playing, onDismiss: {
             cloudSync.endPlaying(playbackToken)
             CrashReporter.shared.gameEnded()
-        }) { game in
+            // After a good session: a rating; after hours of play, one Pro offer. Never both, never during a game.
+            switch PlaySessions.shared.end(reportCount: CrashReporter.shared.reports.count, isPro: pro.isPro) {
+            case .rating:
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { PlaySessions.requestRating() }
+            case .proOffer:
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { showProOffer = true }
+            case .none:
+                break
+            }
+        }) { game in Group {
             Group {
                 if ScreenshotMode.isOn {
                     PlayerView(game: game)
@@ -91,9 +103,11 @@ struct GameDetailView: View {
             .gameExternalDisplay()
             // Cleared when the game closes normally; left behind, it becomes a crash report at the next launch.
             .onAppear { CrashReporter.shared.gameStarted(game, file: library.fileURL(for: game)) }
+            .onAppear { PlaySessions.shared.begin(reportCount: CrashReporter.shared.reports.count) }
             .onAppear { menuAudio.setGamePlaying(true) }
             .onDisappear { menuAudio.setGamePlaying(false) }
-        }
+        }.texelEnvironment() }
+        .sheet(isPresented: $showProOffer) { Group { PaywallView() }.texelEnvironment() }
         .alert("This Vita game is encrypted", isPresented: $vitaFormatAlert) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -104,13 +118,16 @@ struct GameDetailView: View {
         } message: {
             Text("Add aes_keys.txt in Settings › System files › Nintendo 3DS (the keys dumped from your own 3DS). Texel then decrypts this game on your iPhone, once, and starts it.")
         }
-        .sheet(isPresented: $showSaveFiles) {
+        .sheet(isPresented: $showSaveFiles) { Group {
             if let game { GameSaveFilesView(game: game) }
-        }
-        .sheet(isPresented: $showPreferences) {
+        }.texelEnvironment() }
+        .sheet(isPresented: $showSwitchAddOns) { Group {
+            if let game { SwitchAddOnsView(game: game) }
+        }.texelEnvironment() }
+        .sheet(isPresented: $showPreferences) { Group {
             if let game { GamePreferencesView(game: game) }
-        }
-        .sheet(isPresented: $showVitaSystemFiles) {
+        }.texelEnvironment() }
+        .sheet(isPresented: $showVitaSystemFiles) { Group {
             NavigationStack {
                 VitaSystemSettings()
                     .toolbar {
@@ -119,21 +136,21 @@ struct GameDetailView: View {
                         }
                     }
             }
-        }
+        }.texelEnvironment() }
         .sheet(item: $decryption, onDismiss: {
             // The folder no longer has sce_pfs, so Play now starts the game normally.
             if playAfterDecryption { playAfterDecryption = false; play() }
-        }) { job in
+        }) { job in Group {
             VitaDecryptionView(job: job) { decrypted in
                 playAfterDecryption = decrypted
                 decryption = nil
                 if !decrypted { withAnimation { showVitaOptions = true; showCoreNotice = true } }
             }
-        }
+        }.texelEnvironment() }
         .sheet(item: $n3dsDecryption, onDismiss: {
             // The file is decrypted now (or a .cia became its .cxi), so Play starts the game normally.
             if playAfterDecryption { playAfterDecryption = false; play() }
-        }) { job in
+        }) { job in Group {
             N3DSDecryptionView(job: job) { decrypted in
                 if decrypted, let game, let file = job.replacementFile {
                     library.replaceLaunchFile(of: game, with: file.lastPathComponent)
@@ -141,10 +158,10 @@ struct GameDetailView: View {
                 playAfterDecryption = decrypted
                 n3dsDecryption = nil
             }
-        }
-        .sheet(isPresented: $showCoverPicker) {
+        }.texelEnvironment() }
+        .sheet(isPresented: $showCoverPicker) { Group {
             if let game { CoverPickerSheet(game: game) }
-        }
+        }.texelEnvironment() }
         .photosPicker(isPresented: $showPhotoPicker, selection: $pickedPhoto, matching: .images)
         .onChange(of: pickedPhoto) { _, item in
             guard let item else { return }
@@ -163,9 +180,9 @@ struct GameDetailView: View {
                 dismiss()
             }
         }
-        .sheet(isPresented: $showShortcutHelp) {
+        .sheet(isPresented: $showShortcutHelp) { Group {
             if let game { ShortcutHelpSheet(game: game) }
-        }
+        }.texelEnvironment() }
         .onAppear {
             pad.push("detail") { command in
                 switch command {
@@ -216,6 +233,7 @@ struct GameDetailView: View {
                     if game.system.supportsMapping { controlsMenu(game, height: 56, compact: true) }
                     artworkMenu(game, height: 56, compact: true)
                     if hasSaveFiles(game) { saveFilesButton(height: 56) }
+                    if game.system == .nintendoSwitch { switchAddOnsButton(game, height: 56) }
                     settingsButton(height: 56)
                 }
                 CompatibilityCard(game: game)
@@ -283,6 +301,7 @@ struct GameDetailView: View {
                             if game.system.supportsMapping { controlsMenu(game, height: 52, compact: true) }
                             artworkMenu(game, height: 52, compact: true)
                             if hasSaveFiles(game) { saveFilesButton(height: 52) }
+                            if game.system == .nintendoSwitch { switchAddOnsButton(game, height: 52) }
                             settingsButton(height: 52)
                         }
                         CompatibilityCard(game: game)
@@ -509,14 +528,42 @@ struct GameDetailView: View {
         }
     }
 
-    /// One tip at a time on a game's page (TexelTips): Hold sideways for the DS, otherwise playing on a TV.
+    /// One tip at a time on a game's page (TexelTips): first where save files are (for consoles that have them), then
+    /// Hold sideways for the DS on the iPhone Duo, otherwise playing on a TV.
     @ViewBuilder
     private func gameTip(_ game: Game) -> some View {
-        if game.system == .nds {
+        if hasSaveFiles(game), SaveFilesTip().shouldDisplay {
+            TipView(SaveFilesTip()).tipBackground(.white.opacity(0.08))
+        } else if game.system == .nds && FoldingPhone.isCurrent {
             TipView(SidewaysTip()).tipBackground(.white.opacity(0.08))
         } else {
             TipView(TVTip()).tipBackground(.white.opacity(0.08))
         }
+    }
+
+    /// A Switch game's update and DLC: what is installed, and the sheet to remove them.
+    private func switchAddOnsButton(_ game: Game, height: CGFloat) -> some View {
+        let base = SwitchPackage.titleID(of: library.fileURL(for: game)).map { $0 & ~0x1FFF }
+        let hasUpdate = base.flatMap { SwitchPackage.installedUpdate(forGame: $0) } != nil
+        let addOns = base.map { SwitchPackage.installedAddOns(forGame: $0).count } ?? 0
+        var parts: [String] = []
+        if hasUpdate { parts.append("Update".localized) }
+        if addOns > 0 { parts.append(String(format: "%lld DLC".localized, addOns)) }
+        return Button { showSwitchAddOns = true } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.down.circle")
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Updates and DLC").lineLimit(1).minimumScaleFactor(0.8)
+                    Text(verbatim: parts.isEmpty ? "None".localized : parts.joined(separator: " · "))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.7)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: height, alignment: .leading)
+            .padding(.horizontal, 16)
+            .glassCard(cornerRadius: 18)
+        }
+        .accessibilityIdentifier("game.switchAddOns")
+        .id(showSwitchAddOns) // read the installed state again after the sheet closes
     }
 
     private func settingsButton(height: CGFloat) -> some View {

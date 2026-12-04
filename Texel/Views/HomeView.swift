@@ -88,7 +88,7 @@ struct HomeView: View {
             // White reads on every part of the gradient; the mint accent does not.
             .tint(.white)
         }
-        .sheet(item: $directLaunchApp) { item in DirectLaunchSheet(app: item) }
+        .sheet(item: $directLaunchApp) { item in Group { DirectLaunchSheet(app: item) }.texelEnvironment() }
     }
 
     private var logo: some View {

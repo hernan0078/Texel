@@ -12,7 +12,22 @@ struct RootView: View {
     @Environment(SkinStore.self) private var skins
     @State private var showWhatsNew = false
     @State private var showOnboarding = false
+    /// Each layout is built the first time it's shown and then kept.
+    @State private var builtHome = false
+    @State private var builtGrid = false
+    /// The grid stays drawn under the regular layout until that has faded in over it.
+    @State private var gridUnderHome = false
     @Environment(MappingStore.self) private var mappings
+    @Environment(CloudSync.self) private var cloudSync
+    @Environment(ProStore.self) private var pro
+    @Environment(TouchLayoutStore.self) private var touchLayouts
+
+    /// Registered for `.texelEnvironment()` on sheets and covers (see `TexelObjects`).
+    private var texelObjects: TexelObjects {
+        TexelObjects(cloudSync: cloudSync, app: app, library: library, launcher: launcher, pad: pad, controls: controls,
+                     status: status, audio: audio, music: music, pro: pro, skins: skins, mappings: mappings,
+                     touchLayouts: touchLayouts)
+    }
 
     private var usesGrid: Bool {
         switch app.layoutMode {
@@ -23,17 +38,33 @@ struct RootView: View {
     }
 
     var body: some View {
+        let _ = TexelObjects.shared = texelObjects
         @Bindable var app = app
 
         ZStack {
             AuroraBackground()
 
-            if usesGrid {
-                ConsoleGridView()
-                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
-            } else {
+            // Both layouts stay built once shown. Building one from scratch on every switch stalled the first frames
+            // (the screen showed only the background for about 100 ms) and made the regular layout's toolbar jump
+            // between the top bar and the side on the open iPhone Duo.
+            // Only the regular layout fades, over the grid. A fading view is drawn offscreen at its own size, and the
+            // grid reaches past its frame into the side strip and the home-indicator area: faded, those parts were cut
+            // off for the second the fade took on the open Duo.
+            if builtGrid || usesGrid {
+                ConsoleGridView(isActive: usesGrid)
+                    // Drawn while it is in front or while the regular layout is still fading in over it.
+                    .opacity(usesGrid || gridUnderHome ? 1 : 0)
+                    .animation(nil, value: usesGrid)
+                    .allowsHitTesting(usesGrid)
+                    .accessibilityHidden(!usesGrid)
+                    .onAppear { builtGrid = true }
+            }
+            if builtHome || !usesGrid {
                 HomeView()
-                    .transition(.opacity.combined(with: .scale(scale: 1.04)))
+                    .opacity(usesGrid ? 0 : 1)
+                    .allowsHitTesting(!usesGrid)
+                    .accessibilityHidden(usesGrid)
+                    .onAppear { builtHome = true }
             }
 
             if app.showPanel {
@@ -47,20 +78,25 @@ struct RootView: View {
         // After Texel closed during a game: offer that game's report once.
         .overlay(alignment: .bottom) { if !app.showPanel { CrashReportOfferCard() } }
         .animation(.spring(response: 0.5, dampingFraction: 0.86), value: usesGrid)
-        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: app.showPanel)
-        .sheet(item: $app.selectedGame) { game in
-            GameDetailView(gameID: game.id)
+        .onChange(of: usesGrid) { _, grid in
+            guard !grid else { return }
+            gridUnderHome = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { if !usesGrid { gridUnderHome = false } }
         }
-        .sheet(item: $app.artworkSelection) { selection in
+        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: app.showPanel)
+        .sheet(item: $app.selectedGame) { game in Group {
+            GameDetailView(gameID: game.id)
+        }.texelEnvironment() }
+        .sheet(item: $app.artworkSelection) { selection in Group {
             if let game = library.games.first(where: { $0.id == selection.id }) {
                 CoverPickerSheet(game: game, initialSlot: selection.slot)
             }
-        }
-        .sheet(isPresented: $app.showSettings) { SettingsView() }
-        .sheet(isPresented: $app.showAddApp) { AddAppSheet() }
-        .sheet(isPresented: $app.showPaywall) { PaywallView() }
-        .sheet(isPresented: $app.showSkins) { NavigationStack { SkinPickerView() } }
-        .sheet(isPresented: $app.showMapping) {
+        }.texelEnvironment() }
+        .sheet(isPresented: $app.showSettings) { Group { SettingsView() }.texelEnvironment() }
+        .sheet(isPresented: $app.showAddApp) { Group { AddAppSheet() }.texelEnvironment() }
+        .sheet(isPresented: $app.showPaywall) { Group { PaywallView() }.texelEnvironment() }
+        .sheet(isPresented: $app.showSkins) { Group { NavigationStack { SkinPickerView() } }.texelEnvironment() }
+        .sheet(isPresented: $app.showMapping) { Group {
             NavigationStack {
                 // Test hook: `-showMapping -mapping3D <system>` opens that console's first profile in the 3D view.
                 if let at = ProcessInfo.processInfo.arguments.firstIndex(of: "-mapping3D"),
@@ -73,14 +109,14 @@ struct RootView: View {
                     MappingListView()
                 }
             }
-        }
-        .fullScreenCover(isPresented: $app.showAddGames) { AddGamesView() }
-        .sheet(isPresented: $showWhatsNew) { WhatsNewSheet() }
-        .fullScreenCover(isPresented: $showOnboarding) {
+        }.texelEnvironment() }
+        .fullScreenCover(isPresented: $app.showAddGames) { Group { AddGamesView() }.texelEnvironment() }
+        .sheet(isPresented: $showWhatsNew) { Group { WhatsNewSheet() }.texelEnvironment() }
+        .fullScreenCover(isPresented: $showOnboarding) { Group {
             OnboardingView { addGames in
                 if addGames { DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { app.showAddGames = true } }
             }
-        }
+        }.texelEnvironment() }
         .onOpenURL { url in
             switch music.handleSpotifyCallback(url) {
             case .restored:
@@ -110,6 +146,12 @@ struct RootView: View {
         }
         .task {
             CrashReporter.shared.launch()
+            // Build the hidden layout once the first screen has settled, so even the first switch is a plain cross-fade.
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                builtHome = true
+                builtGrid = true
+            }
             // Once per version, after an update: what changed (WhatsNewSheet).
             var screenshots = false
             #if DEBUG
@@ -117,6 +159,9 @@ struct RootView: View {
             #endif
             // First launch of a fresh install: the welcome tour (OnboardingView). Asked before What's New, which records
             // the version silently on a fresh install.
+            // Players who had Texel before higher resolution became Pro keep it (HighResolution). Decided before What's
+            // New records this version, which is how an existing install is told apart from a new one.
+            HighResolution.markExistingInstall(hasGames: !library.games.isEmpty)
             let onboarding = !screenshots && Onboarding.shouldShow(hasGames: !library.games.isEmpty)
             if !screenshots, WhatsNew.shouldShow(hasGames: !library.games.isEmpty), !onboarding { showWhatsNew = true }
             if onboarding { showOnboarding = true }
@@ -137,6 +182,46 @@ struct RootView: View {
                 var report = [CChar](repeating: 0, count: 1024)
                 texel_jit_probe(&report, report.count)
                 NSLog("texel-jit %@", String(cString: report))
+            }
+            // Test hook: `-launchSnaps`: a picture of the window every 100 ms for the first 2.5 s, in Documents/layout-snaps.
+            if ProcessInfo.processInfo.arguments.contains("-launchSnaps") {
+                Task { @MainActor in
+                    for tenth in 0..<25 {
+                        LayoutFrameProbe.snapshot(name: String(format: "launch-%04d", tenth * 100))
+                        try? await Task.sleep(for: .milliseconds(100))
+                    }
+                }
+            }
+            // Test hook: `-cycleLayout <count>` switches between the grid and the regular layout every 3 seconds, the same
+            // change the layout buttons make, then puts the player's own setting back.
+            if let at = ProcessInfo.processInfo.arguments.firstIndex(of: "-cycleLayout") {
+                let args = ProcessInfo.processInfo.arguments
+                let count = at + 1 < args.count ? Int(args[at + 1]) ?? 8 : 8
+                let original = UserDefaults.standard.string(forKey: "layoutMode")
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(4))
+                    let probe = LayoutFrameProbe()
+                    for step in 0..<count {
+                        let label = "\(step) \(usesGrid ? "grid→touch" : "touch→grid")"
+                        probe.begin(label)
+                        app.layoutMode = usesGrid ? .touch : .grid
+                        if args.contains("-layoutSnaps") {
+                            // `-layoutSnaps`: a picture of the window every 100 ms for 1.5 s after the switch, in
+                            // Documents/layout-snaps, to see what the screen shows while the layouts change.
+                            for tenth in 0..<15 {
+                                LayoutFrameProbe.snapshot(name: String(format: "%02d-%@-%04d", step,
+                                                                       usesGrid ? "grid" : "touch", tenth * 100))
+                                try? await Task.sleep(for: .milliseconds(100))
+                            }
+                        } else {
+                            try? await Task.sleep(for: .seconds(1.5))
+                        }
+                        probe.end()
+                        try? await Task.sleep(for: .seconds(1.5))
+                    }
+                    if let original { UserDefaults.standard.set(original, forKey: "layoutMode") }
+                    else { UserDefaults.standard.removeObject(forKey: "layoutMode") }
+                }
             }
             // Test hook: `-importPath <file>` imports a file at launch without going through the Files picker.
             let arguments = ProcessInfo.processInfo.arguments
@@ -297,3 +382,59 @@ struct RootView: View {
         }
     }
 }
+
+#if DEBUG
+/// Test aid for `-cycleLayout`: logs how long each screen frame took while the layout changes, so a stutter or a
+/// stalled frame during the switch shows up as numbers in the device console.
+@MainActor
+final class LayoutFrameProbe: NSObject {
+    private var link: CADisplayLink?
+    private var label = ""
+    private var last: CFTimeInterval = 0
+    private var start: CFTimeInterval = 0
+    private var frames: [Double] = []
+
+    func begin(_ label: String) {
+        self.label = label
+        frames.removeAll()
+        last = 0
+        start = CACurrentMediaTime()
+        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        if last > 0 { frames.append((link.timestamp - last) * 1000) }
+        last = link.timestamp
+    }
+
+    /// Saves what the key window shows now as a small JPEG in Documents/layout-snaps.
+    static func snapshot(name: String) {
+        guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .flatMap(\.windows).first(where: \.isKeyWindow) else { return }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: false)
+        }
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("layout-snaps", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? image.jpegData(compressionQuality: 0.6)?.write(to: dir.appendingPathComponent(name + ".jpg"))
+    }
+
+    func end() {
+        link?.invalidate()
+        link = nil
+        // The screen idles at 60 Hz here; a frame over 1.5 of those is a visible hitch.
+        let budget = 1000.0 / 60
+        let slow = frames.filter { $0 > budget * 1.5 }
+        let worst = frames.max() ?? 0
+        let missed = frames.reduce(0) { $0 + max(0, Int(($1 / budget).rounded()) - 1) }
+        let list = frames.prefix(40).map { String(format: "%.0f", $0) }.joined(separator: " ")
+        NSLog("texel-layout %@: %d frames, %d slow, %d missed, worst %.0f ms, first frames: %@",
+              label, frames.count, slow.count, missed, worst, list)
+    }
+}
+#endif

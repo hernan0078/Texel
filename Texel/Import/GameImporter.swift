@@ -77,6 +77,8 @@ final class ImportSession {
     private(set) var isCommitting = false
     /// What the last commit couldn't install (3DS updates and DLC), for the caller to show.
     private(set) var commitProblems: [String] = []
+    /// Things the player should know after a commit that worked, such as an update whose game isn't in the library.
+    private(set) var commitNotes: [String] = []
     /// The source names (files or archives) of what the last commit added, so a caller can tidy them away.
     private(set) var committedSources: Set<String> = []
 
@@ -552,6 +554,14 @@ final class ImportSession {
         let chosen = staged.filter { $0.include && !$0.isDuplicate }
         let gamesDirectory = library.gamesDirectory
 
+        // Switch updates and DLC whose game is neither in the library nor among the games being added now.
+        let switchGameFiles = library.games.filter { $0.system == .nintendoSwitch }.map { library.fileURL(for: $0) }
+            + chosen.filter { $0.system == .nintendoSwitch && $0.switchUpdateFor == nil && $0.switchAddOn == nil }.map(\.primary)
+        let withoutGame = chosen.filter { item in
+            guard let base = item.switchUpdateFor ?? item.switchAddOn?.base else { return false }
+            return SwitchPackage.libraryHasGame(base, switchGameFiles: switchGameFiles) == false
+        }.map { (title: $0.title, source: $0.source) }
+
         let updates = chosen.filter { $0.switchUpdateFor != nil }
         let installed = await Task.detached(priority: .userInitiated) { () -> [String] in
             updates.compactMap { item in
@@ -586,6 +596,10 @@ final class ImportSession {
         }.value
         let installedPackages = packageResults.filter { $0.1 == nil }.map(\.0) + addOnResults.filter { $0.1 == nil }.map(\.0)
         commitProblems = (addOnResults + packageResults).compactMap(\.1)
+        let installedNow = Set(installed + installedPackages)
+        commitNotes = withoutGame.filter { installedNow.contains($0.source) }.map {
+            String(format: "%@ is installed, but its game isn’t in your library yet. Add the game and it will use it.".localized, $0.title)
+        }
         let games = chosen.filter { $0.switchUpdateFor == nil && $0.switchAddOn == nil && $0.n3dsPackageFor == nil }
         let moved = await Task.detached(priority: .userInitiated) { () -> [(Game, Data?, String)] in
             let fm = FileManager.default

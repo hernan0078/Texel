@@ -1,0 +1,109 @@
+diff --git a/src/Ryujinx.HLE/HOS/Services/SurfaceFlinger/BufferQueueCore.cs b/src/Ryujinx.HLE/HOS/Services/SurfaceFlinger/BufferQueueCore.cs
+index 8399c6d..b5cd614 100644
+--- a/src/Ryujinx.HLE/HOS/Services/SurfaceFlinger/BufferQueueCore.cs
++++ b/src/Ryujinx.HLE/HOS/Services/SurfaceFlinger/BufferQueueCore.cs
+@@ -47,8 +47,87 @@ namespace Ryujinx.HLE.HOS.Services.SurfaceFlinger
+ 
+         public event Action BufferQueued;
+ 
++        // Texel: TMNT: Shredder's Revenge (0100FE701475A000) uses its graphics device from two threads, with nothing to
++        // keep them apart but timing. Each frame its main thread presents, runs the game's update, and at its first
++        // draw call asks for the next window texture. When a level starts loading, the update starts a loading thread
++        // whose first act is to set a render target, clear it and unset it; if the main thread has no window texture
++        // at that moment, the loading thread asks for one too. Here the main thread's request waited 9-14 ms of every
++        // frame for the display (its window has two textures and the game queues a frame ahead), so the loading thread
++        // nearly always found it waiting; its own request then waited one or two frames more with the render target
++        // still set, and the main thread's next Present threw "Cannot call Present when a render target is active",
++        // which ends the game. For this title the wait for the display is taken when a frame is queued (inside
++        // Present, while the game still holds its texture) instead of at the next request, so that request returns at
++        // once and the loading thread finds the texture already there. The frame rate and its pacing are unchanged.
++        // TEXEL_SWITCH_PRESENT_WAITS=1 turns this on for every game, =0 off for every game.
++        private const ulong TmntShreddersRevenge = 0x0100FE701475A000;
++        private static readonly string _presentWaitsSwitch = Environment.GetEnvironmentVariable("TEXEL_SWITCH_PRESENT_WAITS");
++        private readonly Switch _device;
++        private int _presentWaits = -1;
++
++        public bool PresentWaitsForDisplay
++        {
++            get
++            {
++                if (_presentWaits < 0)
++                {
++                    ulong program = 0;
++                    try
++                    {
++                        program = _device.Processes.ActiveApplication.ProgramId;
++                    }
++                    catch (Exception)
++                    {
++                        // No application is running yet.
++                    }
++                    _presentWaits = _presentWaitsSwitch switch
++                    {
++                        "1" => 1,
++                        "0" => 0,
++                        _ => program == TmntShreddersRevenge ? 1 : 0,
++                    };
++                }
++
++                return _presentWaits == 1;
++            }
++        }
++
++        /// <summary>
++        /// Texel (see PresentWaitsForDisplay): called after a frame was queued; returns once the display has given a
++        /// buffer back, or after 50 ms (a display that is not running must not hold the game).
++        /// </summary>
++        public void WaitForFreeBuffer()
++        {
++            long end = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency / 20;
++
++            lock (Lock)
++            {
++                while (Active && !IsAbandoned)
++                {
++                    int maxBufferCount = GetMaxBufferCountLocked(false);
++
++                    for (int slot = 0; slot < maxBufferCount; slot++)
++                    {
++                        if (Slots[slot].BufferState == BufferState.Free)
++                        {
++                            return;
++                        }
++                    }
++
++                    long left = (end - System.Diagnostics.Stopwatch.GetTimestamp()) * 1000 / System.Diagnostics.Stopwatch.Frequency;
++
++                    if (left <= 0)
++                    {
++                        return;
++                    }
++
++                    Monitor.Wait(Lock, (int)left);
++                }
++            }
++        }
++
+         public BufferQueueCore(Switch device, ulong pid)
+         {
++            _device = device;
+             Slots = new BufferSlotArray();
+             IsAbandoned = false;
+             OverrideMaxBufferCount = 0;
+diff --git a/src/Ryujinx.HLE/HOS/Services/SurfaceFlinger/BufferQueueProducer.cs b/src/Ryujinx.HLE/HOS/Services/SurfaceFlinger/BufferQueueProducer.cs
+index 9afb26c..8841ea2 100644
+--- a/src/Ryujinx.HLE/HOS/Services/SurfaceFlinger/BufferQueueProducer.cs
++++ b/src/Ryujinx.HLE/HOS/Services/SurfaceFlinger/BufferQueueProducer.cs
+@@ -494,6 +494,12 @@ namespace Ryujinx.HLE.HOS.Services.SurfaceFlinger
+ 
+             Core.SignalQueueEvent();
+ 
++            // Texel, one title: wait for the display here rather than at the next DequeueBuffer.
++            if (Core.PresentWaitsForDisplay)
++            {
++                Core.WaitForFreeBuffer();
++            }
++
+             return Status.Success;
+         }
+ 

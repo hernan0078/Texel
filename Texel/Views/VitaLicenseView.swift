@@ -31,7 +31,7 @@ struct VitaLicenseView: View {
                     .glassCard(cornerRadius: 18)
                 }
                 .buttonStyle(.plain)
-                .sheet(isPresented: $managing, onDismiss: { code = ""; problem = nil }) {
+                .sheet(isPresented: $managing, onDismiss: { code = ""; problem = nil }) { Group {
                     NavigationStack {
                         Form {
                             Section {
@@ -76,7 +76,7 @@ struct VitaLicenseView: View {
                         }
                     }
                     .interactiveDismissDisabled(saving)
-                }
+                }.texelEnvironment() }
             }
             if showLaunchMessage {
                 Text(VitaContent.launchMessage(for: file, license: source))

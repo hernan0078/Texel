@@ -120,7 +120,7 @@ struct InGameControls: ViewModifier {
             #endif
             .sheet(isPresented: $presented, onDismiss: {
                 if editAfterDismiss { editAfterDismiss = false; editing = true }
-            }) {
+            }) { Group {
                 NavigationStack {
                     AdaptiveForm {
                         Section(game.system.name) {
@@ -201,9 +201,9 @@ struct InGameControls: ViewModifier {
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar { Button("Done") { presented = false } }
                 }
-                .sheet(isPresented: $showPaywall) { PaywallView(highlight: .skins) }
-            }
-            .fullScreenCover(isPresented: $editing) { OverlayLayoutEditor(game: game) }
+                .sheet(isPresented: $showPaywall) { PaywallView(highlight: .skins).texelEnvironment() }
+            }.texelEnvironment() }
+            .fullScreenCover(isPresented: $editing) { Group { OverlayLayoutEditor(game: game) }.texelEnvironment() }
     }
 
     private func select(_ value: String) {
@@ -294,7 +294,7 @@ struct OverlayLayoutEditor: View {
                 }
             }
             .onChange(of: wide) { _, _ in selection = activeScreen }
-            .sheet(isPresented: Binding(get: { optionsControlID != nil }, set: { if !$0 { optionsControlID = nil } })) {
+            .sheet(isPresented: Binding(get: { optionsControlID != nil }, set: { if !$0 { optionsControlID = nil } })) { Group {
                 if let controlID = optionsControlID {
                     OverlayButtonOptionsSheet(
                         controlID: controlID,
@@ -326,14 +326,14 @@ struct OverlayLayoutEditor: View {
                         }
                     )
                 }
-            }
-            .sheet(isPresented: $showAddButton) {
+            }.texelEnvironment() }
+            .sheet(isPresented: $showAddButton) { Group {
                 OverlayAddButtonSheet(system: game.system) { button in
                     draft.addCustomButton(button)
                     selection = button.id
                     showAddButton = false
                 }
-            }
+            }.texelEnvironment() }
         }
         .onAppear {
             draft = store.layout(for: game, isPro: false, overlay: true)
