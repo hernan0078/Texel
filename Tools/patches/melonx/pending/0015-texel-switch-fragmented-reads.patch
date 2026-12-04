@@ -1,0 +1,419 @@
+Texel: read fragmented guest ranges for the GPU without allocating a new array each time.
+
+Ported from RewindBox (github.com/TarbleFR/RewindBox, GPL-3.0), build-utils/melonx/adapt_fragmented_reads.py, adapted to
+Texel's software page table memory manager. Rewritten here as a plain edit.
+
+VirtualMemoryManagerBase.GetSpan borrows a range only when it is contiguous in host memory; otherwise it returns a new
+byte[] copy (often large-object-heap sized), and the GPU's MemoryManager and PhysicalMemory then copy again. Now:
+- IVirtualMemoryManager.TryGetContiguousSpan borrows like GetSpan (its default is GetSpan, so other managers are
+  unchanged); the software page table MemoryManager answers false for a fragmented range instead of allocating, after
+  GetSpan's tracking signal.
+- PhysicalMemory.GetReadRegion / MemoryManager.GetReadRegion borrow or read into a cleared pooled array the caller
+  disposes (GuestReadRegion); ReadInto copies into the caller's span. Bytes a handled invalid access leaves unread are
+  zero, as before.
+- Buffer uploads, buffer-to-buffer copies, the GPU memory manager's page-by-page reads, multi-range reads, command
+  prefetch and the copy engine's source and destination reads use them. Every consumer copies synchronously.
+TEXEL_SWITCH_READS=copy restores the old copies; TEXEL_SWITCH_STATS counts pooled reads next to the remaining copies.
+
+diff --git a/src/Ryujinx.Cpu/Jit/MemoryManager.cs b/src/Ryujinx.Cpu/Jit/MemoryManager.cs
+index b20a1fb..5e0ed7c 100644
+--- a/src/Ryujinx.Cpu/Jit/MemoryManager.cs
++++ b/src/Ryujinx.Cpu/Jit/MemoryManager.cs
+@@ -555,6 +555,10 @@ namespace Ryujinx.Cpu.Jit
+             _pageTable.Dispose();
+         }
+ 
++        /// <inheritdoc/>
++        public bool TryGetContiguousSpan(ulong va, int size, bool tracked, out ReadOnlySpan<byte> span)
++            => TryGetContiguousSpanCore(va, size, tracked, out span);
++
+         protected override Memory<byte> GetPhysicalAddressMemory(nuint pa, int size)
+             => _backingMemory.GetMemory(pa, size);
+ 
+diff --git a/src/Ryujinx.Graphics.Gpu/Engine/Dma/DmaClass.cs b/src/Ryujinx.Graphics.Gpu/Engine/Dma/DmaClass.cs
+index f0c6f71..8ba5358 100644
+--- a/src/Ryujinx.Graphics.Gpu/Engine/Dma/DmaClass.cs
++++ b/src/Ryujinx.Graphics.Gpu/Engine/Dma/DmaClass.cs
+@@ -333,7 +333,8 @@ namespace Ryujinx.Graphics.Gpu.Engine.Dma
+                     }
+                 }
+ 
+-                ReadOnlySpan<byte> srcSpan = memoryManager.GetSpan(srcGpuVa + (ulong)srcBaseOffset, srcSize, true);
++                using GuestReadRegion srcRegion = memoryManager.GetReadRegion(srcGpuVa + (ulong)srcBaseOffset, srcSize, true);
++                ReadOnlySpan<byte> srcSpan = srcRegion.Span;
+ 
+                 // Try to set the texture data directly,
+                 // but only if we are doing a complete copy,
+@@ -403,7 +404,8 @@ namespace Ryujinx.Graphics.Gpu.Engine.Dma
+                 // OPT: This allocates a (potentially) huge temporary array and then copies an existing
+                 // region of memory into it, data that might get overwritten entirely anyways. Ideally this should
+                 // all be rewritten to use pooled arrays, but that gets complicated with packed data and strides
+-                Span<byte> dstSpan = memoryManager.GetSpan(dstGpuVa + (ulong)dstBaseOffset, dstSize).ToArray();
++                Span<byte> dstSpan = new byte[dstSize];
++                memoryManager.ReadInto(dstGpuVa + (ulong)dstBaseOffset, dstSpan);
+ 
+                 TextureParams srcParams = new(srcRegionX, srcRegionY, srcBaseOffset, srcBpp, srcLinear, srcCalculator);
+                 TextureParams dstParams = new(dstRegionX, dstRegionY, dstBaseOffset, dstBpp, dstLinear, dstCalculator);
+diff --git a/src/Ryujinx.Graphics.Gpu/Engine/GPFifo/GPFifoDevice.cs b/src/Ryujinx.Graphics.Gpu/Engine/GPFifo/GPFifoDevice.cs
+index 7d0f026..d94e2f4 100644
+--- a/src/Ryujinx.Graphics.Gpu/Engine/GPFifo/GPFifoDevice.cs
++++ b/src/Ryujinx.Graphics.Gpu/Engine/GPFifo/GPFifoDevice.cs
+@@ -68,7 +68,9 @@ namespace Ryujinx.Graphics.Gpu.Engine.GPFifo
+             /// <param name="memoryManager">The memory manager used to fetch the data</param>
+             public void Prefetch(MemoryManager memoryManager)
+             {
+-                Words = GetWords(memoryManager, true).ToArray();
++                int[] words = new int[EntryCount];
++                memoryManager.ReadInto(EntryAddress, MemoryMarshal.AsBytes(words.AsSpan()), true);
++                Words = words;
+             }
+ 
+             /// <summary>
+diff --git a/src/Ryujinx.Graphics.Gpu/Memory/Buffer.cs b/src/Ryujinx.Graphics.Gpu/Memory/Buffer.cs
+index 4041806..45c913d 100644
+--- a/src/Ryujinx.Graphics.Gpu/Memory/Buffer.cs
++++ b/src/Ryujinx.Graphics.Gpu/Memory/Buffer.cs
+@@ -310,7 +310,10 @@ namespace Ryujinx.Graphics.Gpu.Memory
+                     else
+                     {
+                         BackingState.RecordSet();
+-                        _context.Renderer.SetBufferData(Handle, 0, _physicalMemory.GetSpan(Address, (int)Size));
++                        using (GuestReadRegion region = _physicalMemory.GetReadRegion(Address, (int)Size))
++                        {
++                            _context.Renderer.SetBufferData(Handle, 0, region.Span);
++                        }
+                         CopyToDependantVirtualBuffers();
+                     }
+ 
+@@ -635,7 +638,10 @@ namespace Ryujinx.Graphics.Gpu.Memory
+ 
+             int offset = (int)(mAddress - Address);
+ 
+-            _context.Renderer.SetBufferData(Handle, offset, _physicalMemory.GetSpan(mAddress, (int)mSize));
++            using (GuestReadRegion region = _physicalMemory.GetReadRegion(mAddress, (int)mSize))
++            {
++                _context.Renderer.SetBufferData(Handle, offset, region.Span);
++            }
+ 
+             CopyToDependantVirtualBuffers(mAddress, mSize);
+         }
+diff --git a/src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs b/src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs
+index c267a55..9c0bdb1 100644
+--- a/src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs
++++ b/src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs
+@@ -1005,7 +1005,10 @@ namespace Ryujinx.Graphics.Gpu.Memory
+                 // Optimization: If the data being copied is already in memory, then copy it directly instead of flushing from GPU.
+ 
+                 dstBuffer.ClearModified(dstAddress, size);
+-                memoryManager.Physical.WriteTrackedResource(dstAddress, memoryManager.Physical.GetSpan(srcAddress, (int)size), ResourceKind.Buffer);
++                using (GuestReadRegion source = memoryManager.Physical.GetReadRegion(srcAddress, (int)size))
++                {
++                    memoryManager.Physical.WriteTrackedResource(dstAddress, source.Span, ResourceKind.Buffer);
++                }
+             }
+ 
+             dstBuffer.CopyToDependantVirtualBuffers(dstAddress, size);
+diff --git a/src/Ryujinx.Graphics.Gpu/Memory/GuestReadRegion.cs b/src/Ryujinx.Graphics.Gpu/Memory/GuestReadRegion.cs
+new file mode 100644
+index 0000000..7613a4a
+--- /dev/null
++++ b/src/Ryujinx.Graphics.Gpu/Memory/GuestReadRegion.cs
+@@ -0,0 +1,24 @@
++using Ryujinx.Common.Memory;
++using System;
++
++namespace Ryujinx.Graphics.Gpu.Memory
++{
++    /// <summary>
++    /// Guest data read for the GPU: borrowed from guest memory when the range is contiguous, otherwise a cleared pooled
++    /// copy that this region owns. The span must not be used after the region is disposed.
++    /// </summary>
++    internal readonly ref struct GuestReadRegion
++    {
++        private readonly MemoryOwner<byte> _owner;
++
++        public ReadOnlySpan<byte> Span { get; }
++
++        public GuestReadRegion(ReadOnlySpan<byte> span, MemoryOwner<byte> owner = null)
++        {
++            Span = span;
++            _owner = owner;
++        }
++
++        public void Dispose() => _owner?.Dispose();
++    }
++}
+diff --git a/src/Ryujinx.Graphics.Gpu/Memory/MemoryManager.cs b/src/Ryujinx.Graphics.Gpu/Memory/MemoryManager.cs
+index 2192a48..afd4dae 100644
+--- a/src/Ryujinx.Graphics.Gpu/Memory/MemoryManager.cs
++++ b/src/Ryujinx.Graphics.Gpu/Memory/MemoryManager.cs
+@@ -268,6 +268,58 @@ namespace Ryujinx.Graphics.Gpu.Memory
+             return physicalMemory.IsMapped(address);
+         }
+ 
++        /// <summary>
++        /// Borrows GPU mapped memory like GetSpan, or reads a fragmented range into a cleared pooled copy that the region
++        /// owns until it is disposed.
++        /// </summary>
++        internal GuestReadRegion GetReadRegion(ulong va, int size, bool tracked = false)
++        {
++            if (IsContiguous(va, size))
++            {
++                (PhysicalMemory physicalMemory, ulong address) = TranslateWithPhysicalMemory(va);
++
++                return physicalMemory.GetReadRegion(address, size, tracked);
++            }
++
++            Ryujinx.Memory.TexelReadStats.CountPooled(size);
++            MemoryOwner<byte> owner = MemoryOwner<byte>.RentCleared(size);
++
++            try
++            {
++                ReadImpl(va, owner.Span, tracked);
++
++                return new GuestReadRegion(owner.Span, owner);
++            }
++            catch
++            {
++                owner.Dispose();
++                throw;
++            }
++        }
++
++        /// <summary>
++        /// Copies GPU mapped memory into <paramref name="data"/> without an intermediate array: the same pages, tracking
++        /// and bytes as GetSpan followed by a copy.
++        /// </summary>
++        internal void ReadInto(ulong va, Span<byte> data, bool tracked = false)
++        {
++            if (data.Length == 0)
++            {
++                return;
++            }
++
++            if (IsContiguous(va, data.Length))
++            {
++                (PhysicalMemory physicalMemory, ulong address) = TranslateWithPhysicalMemory(va);
++
++                physicalMemory.ReadInto(address, data, tracked);
++            }
++            else
++            {
++                ReadImpl(va, data, tracked);
++            }
++        }
++
+         /// <summary>
+         /// Reads data from a possibly non-contiguous region of GPU mapped memory.
+         /// </summary>
+@@ -289,7 +341,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
+ 
+                 size = Math.Min(data.Length, (int)PageSize - (int)(va & PageMask));
+ 
+-                physicalMemory.GetSpan(pa, size, tracked).CopyTo(data[..size]);
++                physicalMemory.ReadInto(pa, data[..size], tracked);
+ 
+                 offset += size;
+             }
+@@ -300,7 +352,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
+ 
+                 size = Math.Min(data.Length - offset, (int)PageSize);
+ 
+-                physicalMemory.GetSpan(pa, size, tracked).CopyTo(data.Slice(offset, size));
++                physicalMemory.ReadInto(pa, data.Slice(offset, size), tracked);
+             }
+         }
+ 
+diff --git a/src/Ryujinx.Graphics.Gpu/Memory/PhysicalMemory.cs b/src/Ryujinx.Graphics.Gpu/Memory/PhysicalMemory.cs
+index 08dd7bf..4f10316 100644
+--- a/src/Ryujinx.Graphics.Gpu/Memory/PhysicalMemory.cs
++++ b/src/Ryujinx.Graphics.Gpu/Memory/PhysicalMemory.cs
+@@ -128,6 +128,50 @@ namespace Ryujinx.Graphics.Gpu.Memory
+             return _cpuMemory.GetSpan(address, size, tracked);
+         }
+ 
++        /// <summary>
++        /// Borrows contiguous guest data like GetSpan, or reads a fragmented range into a cleared pooled copy that the
++        /// region owns (the bytes GetSpan would have copied into a new array). Dispose the region after use.
++        /// </summary>
++        internal GuestReadRegion GetReadRegion(ulong address, int size, bool tracked = false)
++        {
++            if (_cpuMemory.TryGetContiguousSpan(address, size, tracked, out ReadOnlySpan<byte> borrowed))
++            {
++                return new GuestReadRegion(borrowed);
++            }
++
++            TexelReadStats.CountPooled(size);
++            MemoryOwner<byte> owner = MemoryOwner<byte>.RentCleared(size);
++
++            try
++            {
++                _cpuMemory.Read(address, owner.Span);
++
++                return new GuestReadRegion(owner.Span, owner);
++            }
++            catch
++            {
++                owner.Dispose();
++                throw;
++            }
++        }
++
++        /// <summary>
++        /// Copies guest data into <paramref name="destination"/> without an intermediate array. Bytes a handled invalid
++        /// access leaves unread are zero, as in the array GetSpan would have returned.
++        /// </summary>
++        internal void ReadInto(ulong address, Span<byte> destination, bool tracked = false)
++        {
++            if (_cpuMemory.TryGetContiguousSpan(address, destination.Length, tracked, out ReadOnlySpan<byte> borrowed))
++            {
++                borrowed.CopyTo(destination);
++                return;
++            }
++
++            TexelReadStats.CountPooled(destination.Length);
++            destination.Clear();
++            _cpuMemory.Read(address, destination);
++        }
++
+         /// <summary>
+         /// Gets a span of data from the application process.
+         /// </summary>
+@@ -156,7 +200,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
+                 int size = (int)currentRange.Size;
+                 if (currentRange.Address != MemoryManager.PteUnmapped)
+                 {
+-                    _cpuMemory.GetSpan(currentRange.Address, size, tracked).CopyTo(data.Slice(offset, size));
++                    ReadInto(currentRange.Address, data.Slice(offset, size), tracked);
+                 }
+ 
+                 offset += size;
+diff --git a/src/Ryujinx.Memory/IVirtualMemoryManager.cs b/src/Ryujinx.Memory/IVirtualMemoryManager.cs
+index a417ede..69dcb94 100644
+--- a/src/Ryujinx.Memory/IVirtualMemoryManager.cs
++++ b/src/Ryujinx.Memory/IVirtualMemoryManager.cs
+@@ -153,6 +153,17 @@ namespace Ryujinx.Memory
+         /// <exception cref="InvalidMemoryRegionException">Throw for unhandled invalid or unmapped memory accesses</exception>
+         ReadOnlySpan<byte> GetSpan(ulong va, int size, bool tracked = false);
+ 
++        /// <summary>
++        /// Borrows the range when the manager can do so without copying. A manager that cannot answers false without
++        /// allocating (after GetSpan's tracking signal), and the caller reads the range with Read.
++        /// The default keeps GetSpan's behaviour.
++        /// </summary>
++        bool TryGetContiguousSpan(ulong va, int size, bool tracked, out ReadOnlySpan<byte> span)
++        {
++            span = GetSpan(va, size, tracked);
++            return true;
++        }
++
+         /// <summary>
+         /// Gets a region of memory that can be written to.
+         /// </summary>
+diff --git a/src/Ryujinx.Memory/TexelReadStats.cs b/src/Ryujinx.Memory/TexelReadStats.cs
+index bab067e..32d6c84 100644
+--- a/src/Ryujinx.Memory/TexelReadStats.cs
++++ b/src/Ryujinx.Memory/TexelReadStats.cs
+@@ -13,6 +13,14 @@ namespace Ryujinx.Memory
+         public static long Copies;
+         public static long CopyBytes;
+         public static long LargeCopies;
++        public static long PooledReads;
++        public static long PooledReadBytes;
++
++        public static void CountPooled(long size)
++        {
++            Interlocked.Increment(ref PooledReads);
++            Interlocked.Add(ref PooledReadBytes, size);
++        }
+ 
+         public static void CountCopy(long size)
+         {
+diff --git a/src/Ryujinx.Memory/VirtualMemoryManagerBase.cs b/src/Ryujinx.Memory/VirtualMemoryManagerBase.cs
+index e723a87..a1acb74 100644
+--- a/src/Ryujinx.Memory/VirtualMemoryManagerBase.cs
++++ b/src/Ryujinx.Memory/VirtualMemoryManagerBase.cs
+@@ -111,6 +111,43 @@ namespace Ryujinx.Memory
+             }
+         }
+ 
++        // TEXEL_SWITCH_READS=copy restores a new array for every fragmented GPU read, for comparisons.
++        private static readonly bool _copyFragmentedReads = Environment.GetEnvironmentVariable("TEXEL_SWITCH_READS") == "copy";
++
++        /// <summary>
++        /// GetSpan's own order (size 0, the tracking signal, then the borrow), but a range that is not contiguous in host
++        /// memory answers false instead of being copied into a new array; the caller then reads it with Read. Only for
++        /// managers that use this class's GetSpan (the software page table manager exposes it).
++        /// </summary>
++        protected bool TryGetContiguousSpanCore(ulong va, int size, bool tracked, out ReadOnlySpan<byte> span)
++        {
++            if (_copyFragmentedReads)
++            {
++                span = GetSpan(va, size, tracked);
++                return true;
++            }
++
++            if (size == 0)
++            {
++                span = ReadOnlySpan<byte>.Empty;
++                return true;
++            }
++
++            if (tracked)
++            {
++                SignalMemoryTracking(va, (ulong)size, false);
++            }
++
++            if (IsContiguousAndMapped(va, size))
++            {
++                span = GetPhysicalAddressSpan(TranslateVirtualAddressUnchecked(va), size);
++                return true;
++            }
++
++            span = default;
++            return false;
++        }
++
+         public virtual WritableRegion GetWritableRegion(ulong va, int size, bool tracked = false)
+         {
+             if (size == 0)
+diff --git a/src/Texel.Switch/SessionStats.cs b/src/Texel.Switch/SessionStats.cs
+index 0adebba..74d35e7 100644
+--- a/src/Texel.Switch/SessionStats.cs
++++ b/src/Texel.Switch/SessionStats.cs
+@@ -78,6 +78,8 @@ namespace Texel.SwitchCore
+             long lastCopies = Interlocked.Read(ref TexelReadStats.Copies);
+             long lastCopyBytes = Interlocked.Read(ref TexelReadStats.CopyBytes);
+             long lastLarge = Interlocked.Read(ref TexelReadStats.LargeCopies);
++            long lastPooled = Interlocked.Read(ref TexelReadStats.PooledReads);
++            long lastPooledBytes = Interlocked.Read(ref TexelReadStats.PooledReadBytes);
+             int lastG0 = GC.CollectionCount(0), lastG1 = GC.CollectionCount(1), lastG2 = GC.CollectionCount(2);
+             TimeSpan lastPause = GC.GetTotalPauseDuration();
+             long lastAllocated = GC.GetTotalAllocatedBytes();
+@@ -129,6 +131,8 @@ namespace Texel.SwitchCore
+                 long copies = Interlocked.Read(ref TexelReadStats.Copies);
+                 long copyBytes = Interlocked.Read(ref TexelReadStats.CopyBytes);
+                 long large = Interlocked.Read(ref TexelReadStats.LargeCopies);
++                long pooled = Interlocked.Read(ref TexelReadStats.PooledReads);
++                long pooledBytes = Interlocked.Read(ref TexelReadStats.PooledReadBytes);
+                 int g0 = GC.CollectionCount(0), g1 = GC.CollectionCount(1), g2 = GC.CollectionCount(2);
+                 TimeSpan pause = GC.GetTotalPauseDuration();
+                 long allocated = GC.GetTotalAllocatedBytes();
+@@ -153,7 +157,7 @@ namespace Texel.SwitchCore
+                     $"render thread {processMs / per:F2} ms process + {presentMs / per:F2} ms present per presentation " +
+                     $"({(processMs + presentMs) / (elapsed * 10):F0}% busy), longest {longestMs:F1} ms, over 50 ms {stalls}; " +
+                     $"exceptions {exceptions}; read copies {copies - lastCopies} ({(copyBytes - lastCopyBytes) / 1048576.0:F1} MiB, " +
+-                    $"{large - lastLarge} large); gc {g0 - lastG0}/{g1 - lastG1}/{g2 - lastG2} (background {background}, " +
++                    $"{large - lastLarge} large), pooled reads {pooled - lastPooled} ({(pooledBytes - lastPooledBytes) / 1048576.0:F1} MiB); gc {g0 - lastG0}/{g1 - lastG1}/{g2 - lastG2} (background {background}, " +
+                     $"blocking gen2 {blockingGen2} max {blockingMaxMs:F0} ms, {blockingSinceBackground:F0} s after a background one; " +
+                     $"session blocking gen2 {sessionBlocking}), pause {(pause - lastPause).TotalMilliseconds:F0} ms, " +
+                     $"allocated {(allocated - lastAllocated) / 1048576.0:F0} MiB, heap {info.HeapSizeBytes / 1048576.0:F0} MiB, " +
+@@ -164,6 +168,8 @@ namespace Texel.SwitchCore
+                 lastCopies = copies;
+                 lastCopyBytes = copyBytes;
+                 lastLarge = large;
++                lastPooled = pooled;
++                lastPooledBytes = pooledBytes;
+                 lastG0 = g0; lastG1 = g1; lastG2 = g2;
+                 lastPause = pause;
+                 lastAllocated = allocated;

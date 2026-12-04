@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Rear indigo tile</title>
+  <defs>
+    <linearGradient id="body-colour" gradientUnits="userSpaceOnUse" x1="512.000" y1="587.000" x2="727.000" y2="415.000">
+      <stop stop-color="#303F87" offset="0.0" />
+      <stop stop-color="#202A68" offset="1.0" />
+    </linearGradient>
+    <linearGradient id="left-wall-colour" gradientUnits="userSpaceOnUse" x1="297.000" y1="415.000" x2="512.000" y2="587.000">
+      <stop stop-color="#312C75" offset="0.0" />
+      <stop stop-color="#39488D" offset="1.0" />
+    </linearGradient>
+    <linearGradient id="top-colour" gradientUnits="userSpaceOnUse" x1="372.250" y1="334.750" x2="559.300" y2="523.160">
+      <stop stop-color="#4557AD" offset="0.0" />
+      <stop stop-color="#34418D" offset="0.5" />
+      <stop stop-color="#27346D" offset="1.0" />
+    </linearGradient>
+  </defs>
+  <path id="body" fill="url(#body-colour)" d="M301.377,389.236 Q301.377,385.845 305.923,382.567 L503.077,240.433 Q507.539,237.216 512.000,237.216 Q516.461,237.216 520.923,240.433 L718.077,382.567 Q722.623,385.845 722.623,389.236 L722.623,441.236 Q722.623,444.501 718.410,447.872 L520.590,606.128 Q516.295,609.564 512.000,609.564 Q507.705,609.564 503.410,606.128 L305.590,447.872 Q301.377,444.501 301.377,441.236 Z" />
+  <path id="left-wall" fill="url(#left-wall-colour)" d="M512.000,557.564 L512.000,609.564 Q507.705,609.564 503.410,606.128 L305.590,447.872 Q301.377,444.501 301.377,441.236 L301.377,389.236 L512.000,397.500 Z" />
+  <path id="top" fill="url(#top-colour)" d="M512.000,237.216 Q516.461,237.216 520.923,240.433 L718.077,382.567 Q722.623,385.845 722.623,389.236 Q722.623,392.501 718.410,395.872 L520.590,554.128 Q516.295,557.564 512.000,557.564 Q507.705,557.564 503.410,554.128 L305.590,395.872 Q301.377,392.501 301.377,389.236 Q301.377,385.845 305.923,382.567 L503.077,240.433 Q507.539,237.216 512.000,237.216 Z" />
+</svg>

@@ -1,0 +1,357 @@
+Texel: opt-in Switch session statistics for device measurements (all off by default).
+
+- TEXEL_SWITCH_STATS=1 logs one line every 5 s: presentations per second, the render thread's time per presentation
+  (guest command processing and presentation, waits excluded), its longest step and steps over 50 ms, first-chance
+  exceptions by type, guest reads copied into new arrays because the range was not contiguous (count, MiB, and how
+  many were large-object-heap sized), garbage collections per generation with background and blocking gen2s, GC pause
+  time, allocation rate, managed heap and the process footprint (TASK_VM_INFO phys_footprint).
+- TEXEL_SWITCH_VOLUME=<0..1> sets the game volume (device tests run muted; Texel's game volume does not reach this core).
+- TEXEL_SWITCH_FRAME_IMAGES=0 presents every title through Metal (=1 through Core Animation frame images).
+The read-copy counter (Ryujinx.Memory.TexelReadStats) is one atomic add on the copy path only.
+
+diff --git a/src/Ryujinx.Graphics.Gpu/Memory/MemoryManager.cs b/src/Ryujinx.Graphics.Gpu/Memory/MemoryManager.cs
+index 8015cb1..62bb87b 100644
+--- a/src/Ryujinx.Graphics.Gpu/Memory/MemoryManager.cs
++++ b/src/Ryujinx.Graphics.Gpu/Memory/MemoryManager.cs
+@@ -172,6 +172,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
+             }
+             else
+             {
++                Ryujinx.Memory.TexelReadStats.CountCopy(size);
+                 Span<byte> data = new byte[size];
+ 
+                 ReadImpl(va, data, tracked);
+@@ -241,6 +242,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
+             }
+             else
+             {
++                Ryujinx.Memory.TexelReadStats.CountCopy(mappedSize);
+                 Span<byte> data = new byte[mappedSize];
+ 
+                 ReadImpl(va, data, tracked);
+diff --git a/src/Ryujinx.Graphics.Gpu/Memory/PhysicalMemory.cs b/src/Ryujinx.Graphics.Gpu/Memory/PhysicalMemory.cs
+index 0b1424b..08dd7bf 100644
+--- a/src/Ryujinx.Graphics.Gpu/Memory/PhysicalMemory.cs
++++ b/src/Ryujinx.Graphics.Gpu/Memory/PhysicalMemory.cs
+@@ -145,6 +145,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
+                 }
+             }
+ 
++            Ryujinx.Memory.TexelReadStats.CountCopy((long)range.GetSize());
+             Span<byte> data = new byte[range.GetSize()];
+ 
+             int offset = 0;
+diff --git a/src/Ryujinx.Memory/TexelReadStats.cs b/src/Ryujinx.Memory/TexelReadStats.cs
+new file mode 100644
+index 0000000..bab067e
+--- /dev/null
++++ b/src/Ryujinx.Memory/TexelReadStats.cs
+@@ -0,0 +1,27 @@
++using System.Threading;
++
++namespace Ryujinx.Memory
++{
++    /// <summary>
++    /// Texel diagnostics: guest reads that had to be copied into a new array because the range was not contiguous in
++    /// host memory. Read by the TEXEL_SWITCH_STATS line; the counters cost one atomic add on the copy path only.
++    /// </summary>
++    public static class TexelReadStats
++    {
++        public const int LargeObjectBytes = 85_000;
++
++        public static long Copies;
++        public static long CopyBytes;
++        public static long LargeCopies;
++
++        public static void CountCopy(long size)
++        {
++            Interlocked.Increment(ref Copies);
++            Interlocked.Add(ref CopyBytes, size);
++            if (size >= LargeObjectBytes)
++            {
++                Interlocked.Increment(ref LargeCopies);
++            }
++        }
++    }
++}
+diff --git a/src/Ryujinx.Memory/VirtualMemoryManagerBase.cs b/src/Ryujinx.Memory/VirtualMemoryManagerBase.cs
+index cd50b41..e723a87 100644
+--- a/src/Ryujinx.Memory/VirtualMemoryManagerBase.cs
++++ b/src/Ryujinx.Memory/VirtualMemoryManagerBase.cs
+@@ -102,6 +102,7 @@ namespace Ryujinx.Memory
+             }
+             else
+             {
++                TexelReadStats.CountCopy(size);
+                 Span<byte> data = new byte[size];
+ 
+                 Read(va, data);
+diff --git a/src/Texel.Switch/Core.cs b/src/Texel.Switch/Core.cs
+index c54e376..f60d0e4 100644
+--- a/src/Texel.Switch/Core.cs
++++ b/src/Texel.Switch/Core.cs
+@@ -1,4 +1,5 @@
+ using System;
++using System.Diagnostics;
+ using System.IO;
+ using System.Runtime.CompilerServices;
+ using System.Runtime.InteropServices;
+@@ -144,6 +145,10 @@ namespace Texel.SwitchCore
+                 using var borrowedRam = ram != 0 ? new MemoryBlock(ram, ramSize)
+                     : MemoryBlock.CreateDarwinGuestRam(4UL << 30);
+                 var device = new Ryujinx.HLE.Switch(config, borrowedRam);
++                // Device tests: TEXEL_SWITCH_VOLUME=0 mutes the game (Texel's game volume doesn't reach this core).
++                if (float.TryParse(System.Environment.GetEnvironmentVariable("TEXEL_SWITCH_VOLUME"),
++                        System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float volume))
++                    device.SetVolume(volume);
+                 Exception guestFault = null;
+                 device.GuestFaulted += ex =>
+                 {
+@@ -164,6 +169,10 @@ namespace Texel.SwitchCore
+                     if (!loaded) throw new InvalidOperationException("Could not load this Switch program. Check the game and its required keys.");
+                     ulong applicationPid = device.Processes.ActiveApplication.ProcessId;
+                     bool useFrameImages = showFrame != null && (device.Processes.ActiveApplication.PreferFrameImages || (device.Processes.ActiveApplication.ProgramId == 0x0100633007d48000UL && System.Environment.GetEnvironmentVariable("TEXEL_HOLLOW_LAYER") != "0"));
++                    // Device tests: TEXEL_SWITCH_FRAME_IMAGES=0 presents every title through Metal, =1 through frame images.
++                    string frameImages = System.Environment.GetEnvironmentVariable("TEXEL_SWITCH_FRAME_IMAGES");
++                    if (frameImages == "0") useFrameImages = false;
++                    else if (frameImages == "1" && showFrame != null) useFrameImages = true;
+                     if (useFrameImages) Logger.Info?.Print(LogClass.Gpu, "Using Core Animation frame images for Shovel Knight v3.00");
+                     renderer.SynchronousFrameCapture = (pixels, width, height, isBgra, flipX, flipY) =>
+                     {
+@@ -181,6 +190,8 @@ namespace Texel.SwitchCore
+                     device.Gpu.SetGpuThread();
+                     device.Gpu.InitializeShaderCache(CancellationToken.None);
+                     bool paused = false;
++                    bool stats = SessionStats.Enabled;
++                    SessionStats.Start(() => Interlocked.Read(ref _frames));
+                     GamepadInput[] samples = new GamepadInput[1];
+                     while (!_stop && !device.ApplicationExited(applicationPid))
+                     {
+@@ -190,12 +201,19 @@ namespace Texel.SwitchCore
+                         if (paused) { Thread.Sleep(8); continue; }
+                         samples[0].Buttons |= device.Hid.UpdateStickButtons(samples[0].LStick, samples[0].RStick);
+                         device.Hid.Npads.Update(samples);
+-                        if (device.WaitFifo()) device.ProcessFrame();
++                        if (device.WaitFifo())
++                        {
++                            long begin = stats ? Stopwatch.GetTimestamp() : 0;
++                            device.ProcessFrame();
++                            if (stats) SessionStats.AddProcess(Stopwatch.GetTimestamp() - begin);
++                        }
+                         while (!_stop && device.ConsumeFrameAvailable())
+                         {
++                            long begin = stats ? Stopwatch.GetTimestamp() : 0;
+                             if (useFrameImages || Volatile.Read(ref _capture) != 0) renderer.Screenshot();
+                             device.PresentFrame(() => {});
+                             Interlocked.Increment(ref _frames);
++                            if (stats) SessionStats.AddPresent(Stopwatch.GetTimestamp() - begin);
+                         }
+                     }
+                     if (paused) device.System.TogglePauseEmulation(false);
+@@ -203,6 +221,7 @@ namespace Texel.SwitchCore
+                 }
+                 finally
+                 {
++                    SessionStats.Stop();
+                     // Kernel services can still submit GPU work until their threads have joined.
+                     try { device.Dispose(); }
+                     finally { device.DisposeGpu(); }
+diff --git a/src/Texel.Switch/SessionStats.cs b/src/Texel.Switch/SessionStats.cs
+new file mode 100644
+index 0000000..0adebba
+--- /dev/null
++++ b/src/Texel.Switch/SessionStats.cs
+@@ -0,0 +1,193 @@
++using System;
++using System.Collections.Generic;
++using System.Diagnostics;
++using System.Runtime.InteropServices;
++using System.Threading;
++using Ryujinx.Common.Logging;
++using Ryujinx.Memory;
++
++namespace Texel.SwitchCore
++{
++    // TEXEL_SWITCH_STATS=1 logs one line every 5 s for device measurements: presentations, the GPU thread's busy time
++    // per presentation, first-chance exceptions, guest reads copied into new arrays, garbage collections (blocking gen2s
++    // included) and the process footprint. Off by default; when off nothing is installed or timed.
++    internal static unsafe class SessionStats
++    {
++        public static readonly bool Enabled = Environment.GetEnvironmentVariable("TEXEL_SWITCH_STATS") == "1";
++
++        private const int WindowMs = 5000;
++        private const int PollMs = 250;
++
++        private static readonly object Sync = new();
++        private static readonly Dictionary<string, long> Exceptions = new();
++        private static Thread _thread;
++        private static volatile bool _stop;
++
++        // Written by the render loop only.
++        private static long _processTicks, _presentTicks, _longestTicks, _longStalls;
++
++        public static void AddProcess(long ticks)
++        {
++            Interlocked.Add(ref _processTicks, ticks);
++            AddStep(ticks);
++        }
++
++        public static void AddPresent(long ticks)
++        {
++            Interlocked.Add(ref _presentTicks, ticks);
++            AddStep(ticks);
++        }
++
++        // One step of the render thread (a guest frame's commands or one presentation; waits excluded): the longest
++        // per window and the count over 50 ms.
++        private static void AddStep(long ticks)
++        {
++            if (ticks > Volatile.Read(ref _longestTicks)) Volatile.Write(ref _longestTicks, ticks);
++            if (ticks > Stopwatch.Frequency / 20) Interlocked.Increment(ref _longStalls);
++        }
++
++        public static void Start(Func<long> frames)
++        {
++            if (!Enabled) return;
++            _stop = false;
++            AppDomain.CurrentDomain.FirstChanceException += OnException;
++            _thread = new Thread(() => Loop(frames)) { IsBackground = true, Name = "Texel.SessionStats" };
++            _thread.Start();
++        }
++
++        public static void Stop()
++        {
++            if (!Enabled || _thread == null) return;
++            _stop = true;
++            AppDomain.CurrentDomain.FirstChanceException -= OnException;
++            _thread.Join();
++            _thread = null;
++        }
++
++        private static void OnException(object sender, System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs e)
++        {
++            string name = e.Exception.GetType().Name;
++            lock (Sync) Exceptions[name] = Exceptions.TryGetValue(name, out long count) ? count + 1 : 1;
++        }
++
++        private static void Loop(Func<long> frames)
++        {
++            long start = Stopwatch.GetTimestamp();
++            long windowStart = start;
++            long lastFrames = frames();
++            long lastCopies = Interlocked.Read(ref TexelReadStats.Copies);
++            long lastCopyBytes = Interlocked.Read(ref TexelReadStats.CopyBytes);
++            long lastLarge = Interlocked.Read(ref TexelReadStats.LargeCopies);
++            int lastG0 = GC.CollectionCount(0), lastG1 = GC.CollectionCount(1), lastG2 = GC.CollectionCount(2);
++            TimeSpan lastPause = GC.GetTotalPauseDuration();
++            long lastAllocated = GC.GetTotalAllocatedBytes();
++            long blockingIndex = GC.GetGCMemoryInfo(GCKind.FullBlocking).Index;
++            long backgroundIndex = GC.GetGCMemoryInfo(GCKind.Background).Index;
++            long lastBackgroundTicks = -1;
++            int blockingGen2 = 0, background = 0;
++            double blockingMaxMs = 0, blockingSinceBackground = 0;
++            long sessionBlocking = 0;
++
++            while (!_stop)
++            {
++                Thread.Sleep(PollMs);
++                long now = Stopwatch.GetTimestamp();
++
++                GCMemoryInfo full = GC.GetGCMemoryInfo(GCKind.FullBlocking);
++                if (full.Index != blockingIndex && full.Index != 0)
++                {
++                    blockingIndex = full.Index;
++                    if (full.Generation == 2)
++                    {
++                        blockingGen2++;
++                        sessionBlocking++;
++                        double ms = full.PauseDurations.Length > 0 ? full.PauseDurations[0].TotalMilliseconds : 0;
++                        blockingMaxMs = Math.Max(blockingMaxMs, ms);
++                        if (lastBackgroundTicks >= 0)
++                            blockingSinceBackground = Math.Max(blockingSinceBackground,
++                                (now - lastBackgroundTicks) / (double)Stopwatch.Frequency);
++                    }
++                }
++                GCMemoryInfo bg = GC.GetGCMemoryInfo(GCKind.Background);
++                if (bg.Index != backgroundIndex && bg.Index != 0)
++                {
++                    backgroundIndex = bg.Index;
++                    background++;
++                    lastBackgroundTicks = now;
++                }
++
++                double elapsed = (now - windowStart) / (double)Stopwatch.Frequency;
++                if (elapsed * 1000 < WindowMs) continue;
++
++                long f = frames();
++                long presented = f - lastFrames;
++                double per = presented > 0 ? presented : 1;
++                double processMs = Interlocked.Exchange(ref _processTicks, 0) * 1000.0 / Stopwatch.Frequency;
++                double presentMs = Interlocked.Exchange(ref _presentTicks, 0) * 1000.0 / Stopwatch.Frequency;
++                double longestMs = Interlocked.Exchange(ref _longestTicks, 0) * 1000.0 / Stopwatch.Frequency;
++                long stalls = Interlocked.Exchange(ref _longStalls, 0);
++                long copies = Interlocked.Read(ref TexelReadStats.Copies);
++                long copyBytes = Interlocked.Read(ref TexelReadStats.CopyBytes);
++                long large = Interlocked.Read(ref TexelReadStats.LargeCopies);
++                int g0 = GC.CollectionCount(0), g1 = GC.CollectionCount(1), g2 = GC.CollectionCount(2);
++                TimeSpan pause = GC.GetTotalPauseDuration();
++                long allocated = GC.GetTotalAllocatedBytes();
++                GCMemoryInfo info = GC.GetGCMemoryInfo();
++                string exceptions;
++                lock (Sync)
++                {
++                    long total = 0;
++                    string top = "";
++                    long topCount = 0;
++                    foreach (var pair in Exceptions)
++                    {
++                        total += pair.Value;
++                        if (pair.Value > topCount) { topCount = pair.Value; top = pair.Key; }
++                    }
++                    exceptions = total == 0 ? "0" : $"{total} ({top} {topCount})";
++                    Exceptions.Clear();
++                }
++
++                Logger.Info?.Print(LogClass.Application,
++                    $"Texel stats t={(now - start) / (double)Stopwatch.Frequency:F0}s: {presented / elapsed:F2} presentations/s; " +
++                    $"render thread {processMs / per:F2} ms process + {presentMs / per:F2} ms present per presentation " +
++                    $"({(processMs + presentMs) / (elapsed * 10):F0}% busy), longest {longestMs:F1} ms, over 50 ms {stalls}; " +
++                    $"exceptions {exceptions}; read copies {copies - lastCopies} ({(copyBytes - lastCopyBytes) / 1048576.0:F1} MiB, " +
++                    $"{large - lastLarge} large); gc {g0 - lastG0}/{g1 - lastG1}/{g2 - lastG2} (background {background}, " +
++                    $"blocking gen2 {blockingGen2} max {blockingMaxMs:F0} ms, {blockingSinceBackground:F0} s after a background one; " +
++                    $"session blocking gen2 {sessionBlocking}), pause {(pause - lastPause).TotalMilliseconds:F0} ms, " +
++                    $"allocated {(allocated - lastAllocated) / 1048576.0:F0} MiB, heap {info.HeapSizeBytes / 1048576.0:F0} MiB, " +
++                    $"footprint {Footprint() / 1048576.0:F0} MiB");
++
++                windowStart = now;
++                lastFrames = f;
++                lastCopies = copies;
++                lastCopyBytes = copyBytes;
++                lastLarge = large;
++                lastG0 = g0; lastG1 = g1; lastG2 = g2;
++                lastPause = pause;
++                lastAllocated = allocated;
++                blockingGen2 = 0; background = 0;
++                blockingMaxMs = 0; blockingSinceBackground = 0;
++            }
++        }
++
++        [DllImport("/usr/lib/libSystem.dylib")]
++        private static extern int task_info(uint task, int flavor, int* info, ref int count);
++
++        // TASK_VM_INFO's phys_footprint (byte offset 144), the figure iOS's memory limit applies to.
++        private static long Footprint()
++        {
++            try
++            {
++                int* buffer = stackalloc int[128];
++                int count = 128;
++                // mach_task_self() is a macro over this global.
++                uint task = *(uint*)NativeLibrary.GetExport(NativeLibrary.Load("/usr/lib/libSystem.dylib"), "mach_task_self_");
++                if (task_info(task, 22, buffer, ref count) != 0 || count < 38) return 0;
++                return *(long*)((byte*)buffer + 144);
++            }
++            catch { return 0; }
++        }
++    }
++}

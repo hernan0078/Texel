@@ -1,0 +1,132 @@
+diff --git a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
+index c1fd36a..5ff4def 100644
+--- a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
++++ b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
+@@ -27,6 +27,7 @@ namespace Ryujinx.Audio.Backends.Apple
+ 
+         private nint _engine;
+         private nint _playerNode;
++        private nint _timePitch;
+         private nint _format;
+         private nint _completionBlock;
+ 
+@@ -48,6 +49,14 @@ namespace Ryujinx.Audio.Backends.Apple
+             int.TryParse(Environment.GetEnvironmentVariable("TEXEL_SWITCH_AUDIO_CUSHION_MS"), out int ms) && ms >= 0 ? ms : 60;
+         private int _underruns;
+         private long _statsStart;
++        // When the game can't produce audio in real time (the emulated CPU runs slow), the queue drains and the speaker
++        // runs dry many times a second. Instead the audio is played a little slower, keeping its pitch, so it stays
++        // continuous and in step with a slowed game: full speed with 40 ms or more queued, down to 60% when empty.
++        // TEXEL_SWITCH_AUDIO_STRETCH=0 turns this off.
++        private static readonly bool s_stretch = Environment.GetEnvironmentVariable("TEXEL_SWITCH_AUDIO_STRETCH") != "0";
++        private const float MinimumRate = 0.6f;
++        private float _rate = 1f;
++        private float _appliedRate = 1f;
+         private bool _started;
+         private bool _disposed;
+         private float _volume;
+@@ -101,7 +110,22 @@ namespace Ryujinx.Audio.Backends.Apple
+                 }
+ 
+                 AVFoundation.AttachNode(_engine, _playerNode);
+-                AVFoundation.Connect(_engine, _playerNode, AVFoundation.MainMixerNode(_engine), _format);
++
++                if (s_stretch)
++                {
++                    _timePitch = AVFoundation.Init(AVFoundation.Alloc("AVAudioUnitTimePitch"));
++                }
++
++                if (_timePitch != nint.Zero)
++                {
++                    AVFoundation.AttachNode(_engine, _timePitch);
++                    AVFoundation.Connect(_engine, _playerNode, _timePitch, _format);
++                    AVFoundation.Connect(_engine, _timePitch, AVFoundation.MainMixerNode(_engine), _format);
++                }
++                else
++                {
++                    AVFoundation.Connect(_engine, _playerNode, AVFoundation.MainMixerNode(_engine), _format);
++                }
+                 AVFoundation.Prepare(_engine);
+ 
+                 if (!AVFoundation.Start(_engine, out nint error))
+@@ -144,6 +168,11 @@ namespace Ryujinx.Audio.Backends.Apple
+ 
+                 AVFoundation.Release(buffer.NativeBuffer);
+ 
++                if (_timePitch != nint.Zero)
++                {
++                    UpdateRate();
++                }
++
+                 if (s_logStats)
+                 {
+                     LogStats();
+@@ -153,6 +182,28 @@ namespace Ryujinx.Audio.Backends.Apple
+             }
+         }
+ 
++        /// <summary>Slows playback as the queue drains and returns to full speed as it refills; smoothed so it doesn't wobble.</summary>
++        private void UpdateRate()
++        {
++            ulong queued = Interlocked.Read(ref _scheduledSampleCount) - Interlocked.Read(ref _playedSampleCount);
++            float fill = Math.Min(1f, queued / (RequestedSampleRate * 0.040f));
++            float target = MinimumRate + (1f - MinimumRate) * fill;
++
++            _rate += (target - _rate) * 0.15f;
++
++            if (Math.Abs(_rate - _appliedRate) >= 0.01f || (target == 1f && _appliedRate != 1f && _rate > 0.995f))
++            {
++                _appliedRate = _rate > 0.995f ? 1f : _rate;
++
++                // No lock: shutdown holds it while stopping the player, which can deliver these callbacks.
++                nint timePitch = _timePitch;
++                if (!Volatile.Read(ref _disposed) && timePitch != nint.Zero)
++                {
++                    AVFoundation.SetRate(timePitch, _appliedRate);
++                }
++            }
++        }
++
+         private void LogStats()
+         {
+             if (_queuedBuffers.IsEmpty)
+@@ -174,7 +225,7 @@ namespace Ryujinx.Audio.Backends.Apple
+             {
+                 ulong queued = Interlocked.Read(ref _scheduledSampleCount) - Interlocked.Read(ref _playedSampleCount);
+                 Logger.Info?.Print(LogClass.Audio,
+-                    $"Texel audio: {_underruns} underruns in {seconds:F1} s, {queued * 1000 / RequestedSampleRate} ms queued, cushion {s_cushionMs} ms");
++                    $"Texel audio: {_underruns} underruns in {seconds:F1} s, {queued * 1000 / RequestedSampleRate} ms queued, cushion {s_cushionMs} ms, rate {_appliedRate:F2}");
+                 _underruns = 0;
+                 _statsStart = now;
+             }
+@@ -359,11 +410,13 @@ namespace Ryujinx.Audio.Backends.Apple
+                 ReleaseQueuedBuffers();
+ 
+                 AVFoundation.Release(_format);
++                AVFoundation.Release(_timePitch);
+                 AVFoundation.Release(_playerNode);
+                 AVFoundation.Release(_engine);
+ 
+                 _format = nint.Zero;
+                 _playerNode = nint.Zero;
++                _timePitch = nint.Zero;
+                 _engine = nint.Zero;
+             }
+ 
+diff --git a/src/Ryujinx.Audio.Backends.Apple/Native/AVFoundation.cs b/src/Ryujinx.Audio.Backends.Apple/Native/AVFoundation.cs
+index 5034051..b3085d6 100644
+--- a/src/Ryujinx.Audio.Backends.Apple/Native/AVFoundation.cs
++++ b/src/Ryujinx.Audio.Backends.Apple/Native/AVFoundation.cs
+@@ -229,6 +229,12 @@ namespace Ryujinx.Audio.Backends.Apple.Native
+             void_objc_msgSend_float(playerNode, GetSelector("setVolume:"), volume);
+         }
+ 
++        /// <summary>Playback rate of an AVAudioUnitTimePitch: below 1 stretches the audio without changing its pitch.</summary>
++        internal static void SetRate(nint timePitch, float rate)
++        {
++            void_objc_msgSend_float(timePitch, GetSelector("setRate:"), rate);
++        }
++
+         internal static void SetFrameLength(nint pcmBuffer, uint frameLength)
+         {
+             void_objc_msgSend_uint(pcmBuffer, GetSelector("setFrameLength:"), frameLength);

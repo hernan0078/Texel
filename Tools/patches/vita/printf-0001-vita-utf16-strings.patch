@@ -1,0 +1,66 @@
+diff --git a/printf.c b/printf.c
+index 4fa7f78..f5c3a23 100644
+--- a/printf.c
++++ b/printf.c
+@@ -730,6 +730,28 @@ static size_t _etoa(out_fct_type out, char* buffer, size_t idx, size_t maxlen, d
+ 
+ 
+ // internal vsnprintf
++// Vita guest wide strings consist of little-endian UTF-16 code units.
++static unsigned int _vita_utf8(const uint16_t** input, char bytes[4])
++{
++  uint32_t cp = *(*input)++;
++  if (cp >= 0xd800U && cp <= 0xdbffU) {
++    const uint32_t low = **input;
++    if (low < 0xdc00U || low > 0xdfffU) return 0U;
++    (*input)++;
++    cp = 0x10000U + ((cp - 0xd800U) << 10) + low - 0xdc00U;
++  } else if (cp >= 0xdc00U && cp <= 0xdfffU) {
++    return 0U;
++  }
++  const unsigned int n = cp < 0x80U ? 1U : cp < 0x800U ? 2U : cp < 0x10000U ? 3U : 4U;
++  for (unsigned int j = n - 1U; j > 0U; --j) {
++    bytes[j] = (char)(0x80U | (cp & 63U));
++    cp >>= 6;
++  }
++  const unsigned char prefix[] = {0U, 0U, 0xc0U, 0xe0U, 0xf0U};
++  bytes[0] = (char)(prefix[n] | cp);
++  return n;
++}
++
+ static int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen, const char* format, va_list va)
+ {
+   unsigned int flags, width, precision, n;
+@@ -972,6 +994,32 @@ static int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen, const
+       }
+ 
+       case 's' : {
++        if (flags & FLAGS_LONG) {
++          const uint16_t* text = va_arg(va, const uint16_t*);
++          static const uint16_t null_text[] = {'(','n','u','l','l',')',0};
++          if (!text) text = null_text;
++          const uint16_t* cursor = text;
++          const size_t limit = flags & FLAGS_PRECISION ? precision : (size_t)-1;
++          size_t len = 0;
++          char bytes[4];
++          while (len < limit && *cursor) {
++            unsigned int n = _vita_utf8(&cursor, bytes);
++            if (!n) return -1;
++            if (n > limit - len) break;
++            len += n;
++          }
++          size_t padding = width > len ? width - len : 0;
++          if (!(flags & FLAGS_LEFT)) for (size_t j = 0; j < padding; ++j) out(' ', buffer, idx++, maxlen);
++          cursor = text;
++          for (size_t used = 0; used < len;) {
++            unsigned int n = _vita_utf8(&cursor, bytes);
++            for (unsigned int j = 0; j < n; ++j) out(bytes[j], buffer, idx++, maxlen);
++            used += n;
++          }
++          if (flags & FLAGS_LEFT) for (size_t j = 0; j < padding; ++j) out(' ', buffer, idx++, maxlen);
++          format++;
++          break;
++        }
+         const char* p = va_arg(va, char*);
+         if (!p) {
+           // printing a NULL pointer is undefined behavior, print it like other implementations

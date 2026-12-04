@@ -1,0 +1,158 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 739c197..89d675a 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -101,6 +101,7 @@
+ #include "pcsx2/VMManager.h"
+ #include "pcsx2/VU1Pipeline.h"
+ #include "pcsx2/EECountedLoop.h"
++#include "pcsx2/IopIdleLoop.h"
+ 
+ #include "svnrev.h"
+ 
+@@ -430,6 +431,7 @@ void Host::OnVMStarted()
+ void Host::OnVMDestroyed()
+ {
+ 	EECountedLoop::SetGameEnabled(false);
++	IopIdleLoop::SetGameEnabled(false);
+ #if defined(__aarch64__)
+ 	VU1Pipeline::SetGameEnabled(false);
+ #endif
+@@ -448,6 +450,7 @@ void Host::OnGameChanged(const std::string& title, const std::string& elf_overri
+ {
+ 	const bool tested_disc = disc_serial == "SCUS-97399";
+ 	EECountedLoop::SetGameEnabled(tested_disc);
++	IopIdleLoop::SetGameEnabled(tested_disc);
+ #if defined(__aarch64__)
+ 	if (VU1Pipeline::SetGameEnabled(tested_disc) && !disc_serial.empty())
+ 		INFO_LOG("VU1 pipeline interpreter selected for {}", disc_serial);
+diff --git a/pcsx2/IopIdleLoop.h b/pcsx2/IopIdleLoop.h
+new file mode 100644
+index 0000000..4eb39d3
+--- /dev/null
++++ b/pcsx2/IopIdleLoop.h
+@@ -0,0 +1,7 @@
++// SPDX-License-Identifier: GPL-3.0+
++#pragma once
++
++namespace IopIdleLoop
++{
++	void SetGameEnabled(bool enabled);
++} // namespace IopIdleLoop
+diff --git a/pcsx2/R3000AInterpreter.cpp b/pcsx2/R3000AInterpreter.cpp
+index baa7d86..b0d6d26 100644
+--- a/pcsx2/R3000AInterpreter.cpp
++++ b/pcsx2/R3000AInterpreter.cpp
+@@ -11,6 +11,11 @@
+ #include "IopBios.h"
+ #include "IopHw.h"
+ #include "IopThread/EeBridge.h"
++#include "IopIdleLoop.h"
++#include <algorithm>
++#include <atomic>
++#include <cstdlib>
++#include <cstring>
+ 
+ using namespace R3000A;
+ 
+@@ -287,6 +292,90 @@ static void intReset() {
+ 	intAlloc();
+ }
+ 
++namespace IopIdleLoop
++{
++	static std::atomic_bool enabled{false};
++	void SetGameEnabled(bool tested_disc)
++	{
++		static const int override_mode = [] {
++			const char* value = std::getenv("TEXEL_IOP_IDLE_LOOPS");
++			if (value && std::strcmp(value, "off") == 0)
++				return 0;
++			if (value && std::strcmp(value, "experimental") == 0)
++				return 1;
++			return -1;
++		}();
++		enabled.store(override_mode < 0 ? tested_disc : override_mode != 0, std::memory_order_relaxed);
++	}
++
++	static u32 Iterations()
++	{
++		// The caller just finished a real branch and its full IOP event test.
++		// Leave both the next deadline and the last iteration of the EE slice
++		// to the ordinary interpreter. This path is only used in native PS2 mode.
++		const s64 event_room = static_cast<s64>(psxRegs.iopNextEventCycle - psxRegs.cycle);
++		if (psxRegs.iopCycleEE <= 16 || event_room <= 2 || !enabled.load(std::memory_order_relaxed) ||
++			IopThread::GetMode() != IopThreadMode::Off)
++			return 0;
++
++		const u32 pc = psxRegs.pc;
++		const u32 physical = pc & 0x1fffffff;
++		// Both words must be side-effect-free RAM in the same mapped page.
++		// The other entries perform IOP BIOS or debugger hooks.
++		if ((pc & 3) || physical >= Ps2MemSize::ExposedIopRam || (pc & 0xffff) > 0xfff8 ||
++			pc == 0 || pc == 0x890 || pc == 0x162c || pc == 0x1630)
++			return 0;
++		const u32* const words = iopVirtMemR<u32>(pc);
++		if (!words || words[1] != 0)
++			return 0;
++		const u32 branch = words[0];
++		const u32 major = branch >> 26;
++		if (major == 2)
++		{
++			const u32 target = ((pc + 4) & 0xf0000000) | ((branch & 0x03ffffff) << 2);
++			if (target != pc)
++				return 0;
++		}
++		else if (major == 4 || major == 5)
++		{
++			if (static_cast<s16>(branch) != -1)
++				return 0;
++			const bool equal = psxRegs.GPR.r[(branch >> 21) & 31] == psxRegs.GPR.r[(branch >> 16) & 31];
++			if (equal != (major == 4))
++				return 0;
++		}
++		else
++		{
++			return 0;
++		}
++
++		if ((psxRegs.CP0.n.Status & 0xfe01) >= 0x401 && psxHu32(HW_ICTRL) != 0 &&
++			(psxHu32(HW_ISTAT) & psxHu32(HW_IMASK)) != 0)
++			return 0;
++		return static_cast<u32>(std::min<s64>((psxRegs.iopCycleEE - 1) / 16, (event_room - 1) / 2));
++	}
++
++	static void Advance(u32 count)
++	{
++		// The branch and its NOP each consume one IOP cycle. At the final
++		// event check the current iteration has not yet been charged to the EE.
++		psxRegs.iopCycleEE -= static_cast<s32>((count - 1) * 16);
++		psxRegs.cycle += static_cast<u64>(count) * 2;
++		psxRegs.code = 0;
++		branchPC = psxRegs.pc;
++		branch2 = true;
++		iopIsDelaySlot = false;
++		iopEventTest();
++		psxRegs.iopCycleEE -= 16;
++	}
++
++	static void Run()
++	{
++		if (const u32 count = Iterations())
++			Advance(count);
++	}
++}
++
+ static s32 intExecuteBlock( s32 eeCycles )
+ {
+ 	psxRegs.iopBreak = 0;
+@@ -319,6 +408,9 @@ static s32 intExecuteBlock( s32 eeCycles )
+ 		{ 
+ 			//default ps2 mode value
+ 			psxRegs.iopCycleEE -= (psxRegs.cycle - lastIOPCycle) * 8;
++#if !defined(PCSX2_DEVBUILD) && !defined(EXTRA_DEBUG)
++			IopIdleLoop::Run();
++#endif
+ 		}
+ 	}
+ 

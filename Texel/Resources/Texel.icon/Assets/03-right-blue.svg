@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Right blue tile</title>
+  <defs>
+    <linearGradient id="body-colour" gradientUnits="userSpaceOnUse" x1="716.000" y1="725.000" x2="923.000" y2="556.000">
+      <stop stop-color="#2867CA" offset="0.0" />
+      <stop stop-color="#314CB3" offset="1.0" />
+    </linearGradient>
+    <linearGradient id="left-wall-colour" gradientUnits="userSpaceOnUse" x1="512.000" y1="587.000" x2="716.000" y2="725.000">
+      <stop stop-color="#374DAD" offset="0.0" />
+      <stop stop-color="#4362C6" offset="1.0" />
+    </linearGradient>
+    <linearGradient id="top-colour" gradientUnits="userSpaceOnUse" x1="587.250" y1="500.800" x2="761.540" y2="661.820">
+      <stop stop-color="#4F7DF0" offset="0.0" />
+      <stop stop-color="#3F6DE5" offset="0.5" />
+      <stop stop-color="#375FDC" offset="1.0" />
+    </linearGradient>
+  </defs>
+  <path id="body" fill="url(#body-colour)" d="M516.823,560.597 Q516.823,557.141 521.370,553.504 L717.630,396.496 Q722.473,392.622 727.415,392.622 Q732.035,392.622 736.741,396.008 L913.259,522.992 Q918.243,526.578 918.243,530.316 L918.243,582.316 Q918.243,585.883 913.705,589.589 L725.295,743.411 Q720.367,747.435 715.257,747.435 Q710.730,747.435 706.061,744.276 L521.939,619.724 Q516.823,616.263 516.823,612.597 Z" />
+  <path id="left-wall" fill="url(#left-wall-colour)" d="M715.257,695.435 L715.257,747.435 Q710.730,747.435 706.061,744.276 L521.939,619.724 Q516.823,616.263 516.823,612.597 L516.823,560.597 L721.500,544.000 Z" />
+  <path id="top" fill="url(#top-colour)" d="M727.415,392.622 Q732.035,392.622 736.741,396.008 L913.259,522.992 Q918.243,526.578 918.243,530.316 Q918.243,533.883 913.705,537.589 L725.295,691.411 Q720.367,695.435 715.257,695.435 Q710.730,695.435 706.061,692.276 L521.939,567.724 Q516.823,564.263 516.823,560.597 Q516.823,557.141 521.370,553.504 L717.630,396.496 Q722.473,392.622 727.415,392.622 Z" />
+</svg>

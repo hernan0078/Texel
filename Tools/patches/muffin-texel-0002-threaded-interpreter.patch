@@ -1,0 +1,1345 @@
+diff --git a/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterImpl.cpp b/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterImpl.cpp
+index ea09c327..b5bfd542 100644
+--- a/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterImpl.cpp
++++ b/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterImpl.cpp
+@@ -1616,9 +1616,33 @@ public:
+ #undef PPC_PRIMARY_DEFAULT
+ #undef PPC_DISPATCH_NEXT
+ 
++#include "PPCInterpreterThreaded.hpp"
++
++#if PPC_THREADED_INTERPRETER
++// Texel: TEXEL_CEMU_INTERP=classic selects the classic block cache instead of the threaded one.
++// Read once, on the first time slice.
++static bool PPCInterpreter_useClassicBlockCache()
++{
++    static const bool s_classic = []() {
++        const char* v = getenv("TEXEL_CEMU_INTERP");
++        const bool classic = v && strcmp(v, "classic") == 0;
++        cemuLog_log(LogType::Force, "PPC interpreter: {}", classic ? "classic block cache (TEXEL_CEMU_INTERP=classic)" : "threaded block cache");
++        return classic;
++    }();
++    return s_classic;
++}
++#endif
++
+ void PPCInterpreterSlim_executeTimeslice(PPCInterpreter_t* hCPU)
+ {
+-#if PPC_INTERPRETER_BLOCK_CACHE
++#if PPC_THREADED_INTERPRETER
++    if (!PPCInterpreter_useClassicBlockCache())
++    {
++        PPCThreaded::executeTimeslice(hCPU);
++        return;
++    }
++    PPCInterpreterContainer<PPCItpCafeOSUsermode>::executeTimesliceCached(hCPU);
++#elif PPC_INTERPRETER_BLOCK_CACHE
+     PPCInterpreterContainer<PPCItpCafeOSUsermode>::executeTimesliceCached(hCPU);
+ #else
+     PPCInterpreterContainer<PPCItpCafeOSUsermode>::executeInstruction<true>(hCPU);
+diff --git a/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterThreaded.hpp b/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterThreaded.hpp
+new file mode 100644
+index 00000000..b791a083
+--- /dev/null
++++ b/src/Cafe/HW/Espresso/Interpreter/PPCInterpreterThreaded.hpp
+@@ -0,0 +1,1300 @@
++// Texel: threaded block interpreter for the Cafe OS user mode PPC interpreter.
++//
++// Included at the end of PPCInterpreterImpl.cpp, after PPCInterpreterContainer. Everything stays an
++// interpreter: blocks are decoded into arrays of plain data records (handler pointer + operands
++// extracted at decode time) that live in ordinary read/write memory. No code is generated.
++//
++// Same guest behaviour as executeTimesliceCached (the classic block cache), which stays available
++// with TEXEL_CEMU_INTERP=classic:
++//  - blocks start and end at the same addresses (decodeEntry() of the classic cache classifies every
++//    instruction, so the same instructions end blocks and the same ones go to the generic path),
++//  - remainingCycles is charged per block, with the whole block's length, before the block runs, and
++//    a new block only starts while remainingCycles > 0,
++//  - instructions this file does not specialise run the original handler, with instructionPointer
++//    set to the instruction's address first,
++//  - HLE calls (opcode 1), sc, tw, rfi, isync, mtmsr, icbi and unknown opcodes end the block and run
++//    the original handler; the dispatcher then picks up whatever instructionPointer they left.
++//
++// What is faster:
++//  - each record carries its operands (registers, immediate, mask, branch target) decoded once,
++//  - the hottest instructions have their own handlers (no field extraction, no switch, no
++//    instructionPointer update per instruction),
++//  - handlers jump to the next record with a guaranteed tail call ([[clang::musttail]]), so a block
++//    runs as a chain of indirect branches with no call/return and no loop,
++//  - a block's exits remember the block they lead to (block linking), so going from block to block
++//    needs no hash lookup while the time slice lasts,
++//  - guest memory is reached through the memory base held in a register.
++//
++// instructionPointer is only valid at block boundaries and inside the generic/original handlers
++// (which is everything that can look at it: HLE calls, exceptions, the scheduler).
++
++#if PPC_INTERPRETER_BLOCK_CACHE && defined(__clang__) && defined(__has_cpp_attribute)
++#if __has_cpp_attribute(clang::musttail)
++#define PPC_THREADED_INTERPRETER 1
++#endif
++#endif
++
++#ifndef PPC_THREADED_INTERPRETER
++#define PPC_THREADED_INTERPRETER 0
++#endif
++
++#if PPC_THREADED_INTERPRETER
++
++#include <cstdlib>
++
++namespace PPCThreaded
++{
++	using Classic = PPCInterpreterContainer<PPCItpCafeOSUsermode>;
++
++	struct TOp;
++	struct TCtx;
++	using TFn = void (*)(PPCInterpreter_t* hCPU, const TOp* op, uint8* mem, TCtx* ctx);
++	using TOrigFn = void (*)(PPCInterpreter_t* hCPU, uint32 opcode);
++
++	// One decoded instruction. 32 bytes, so two fit in a cache line.
++	struct alignas(32) TOp
++	{
++		TFn fn;
++		TOrigFn orig; // original handler (fallback records), unused otherwise
++		uint32 ip; // guest address of this instruction (for a block's final fall-through record: the next address)
++		uint32 opcode;
++		uint8 d, a, b, c; // decoded register fields (meaning depends on the handler)
++		uint32 imm; // decoded immediate / mask / branch target
++	};
++	static_assert(sizeof(TOp) == 32);
++
++	// The record after a block's last instruction: where its exits lead.
++	struct TLinks
++	{
++		const TOp* next[2]; // [0] taken branch / fall-through, [1] not taken
++		const TOp* indNext; // one remembered target of an indirect branch (blr, bctr)
++		uint32 indAddr;
++		uint32 _pad;
++	};
++	static_assert(sizeof(TLinks) <= sizeof(TOp));
++
++	// The record before a block's first instruction.
++	struct TBlockHeader
++	{
++		uint32 startAddr;
++		uint32 count; // instructions in the block, what the block costs in cycles
++		uint8 _pad[24];
++	};
++	static_assert(sizeof(TBlockHeader) == sizeof(TOp));
++
++	class TCache;
++
++	// Per time slice state, on the dispatcher's stack.
++	struct TCtx
++	{
++		TCache* cache;
++		const TOp** pendingLink; // an exit that found no block yet; the dispatcher fills it in
++		uint32* pendingIndAddr; // set when pendingLink is an indirect slot
++		uint32 pendingClears;
++		uint32 gen;
++	};
++
++	static inline uint32 blockCount(const TOp* firstOp)
++	{
++		return reinterpret_cast<const TBlockHeader*>(firstOp - 1)->count;
++	}
++
++	static inline const TLinks* linksOf(const TOp* termOp)
++	{
++		return reinterpret_cast<const TLinks*>(termOp + 1);
++	}
++
++	class TCache
++	{
++	public:
++		static constexpr uint32 TABLE_BITS = 18;
++		static constexpr uint32 TABLE_SIZE = 1u << TABLE_BITS;
++		static constexpr uint32 TABLE_MAX_USED = TABLE_SIZE * 3 / 4;
++		static constexpr uint32 MAX_BLOCK_LENGTH = PPCBlockCache::MAX_BLOCK_LENGTH;
++		static constexpr size_t POOL_SLOTS = 1024 * 1024; // 32 MiB of address space, used on demand
++
++		struct Entry
++		{
++			uint32 addr;
++			uint32 _pad;
++			const TOp* ops; // nullptr: empty slot
++		};
++
++		TCache()
++		{
++			m_table = new Entry[TABLE_SIZE];
++			m_pool = static_cast<TOp*>(std::aligned_alloc(64, POOL_SLOTS * sizeof(TOp)));
++			cemu_assert(m_table && m_pool);
++			clear("init");
++		}
++
++		static uint32 hashSlot(uint32 addr)
++		{
++			return ((addr >> 2) * 0x9E3779B1u) >> (32 - TABLE_BITS);
++		}
++
++		const TOp* lookup(uint32 addr) const
++		{
++			uint32 i = hashSlot(addr);
++			for (;;)
++			{
++				const Entry& e = m_table[i];
++				if (e.ops == nullptr)
++					return nullptr;
++				if (e.addr == addr)
++					return e.ops;
++				i = (i + 1) & (TABLE_SIZE - 1);
++			}
++		}
++
++		void clear(const char* reason)
++		{
++			std::memset(m_table, 0, sizeof(Entry) * TABLE_SIZE);
++			m_poolUsed = 0;
++			m_tableUsed = 0;
++			m_clears++;
++			if (m_clears <= 16 || (m_clears & 0xFF) == 0)
++				cemuLog_log(LogType::Force, "PPC threaded block cache: clear #{} ({}), {} blocks decoded since start", m_clears, reason, m_decodes);
++		}
++
++		const TOp* decode(PPCInterpreter_t* hCPU, uint32 startAddr);
++
++		Entry* m_table = nullptr;
++		TOp* m_pool = nullptr;
++		size_t m_poolUsed = 0;
++		uint32 m_tableUsed = 0;
++		uint32 m_clears = 0;
++		uint32 m_generation = 0;
++		uint64 m_decodes = 0;
++	};
++
++	static thread_local TCache* t_cache = nullptr;
++
++	TLS_WORKAROUND_NOINLINE static TCache* getCacheForCurrentThread()
++	{
++		if (!t_cache)
++			t_cache = new TCache();
++		return t_cache;
++	}
++
++#define TH(name) static void name(PPCInterpreter_t* hCPU, const TOp* op, uint8* mem, TCtx* ctx)
++#define TH_T(name, ...) template<__VA_ARGS__> TH(name)
++#define TNEXT() [[clang::musttail]] return op[1].fn(hCPU, op + 1, mem, ctx)
++#define GPR (hCPU->gpr)
++#define FPR (hCPU->fpr)
++
++	// guest memory: flat, big endian
++	static inline uint32 rd32(uint8* mem, uint32 ea) { uint32 v; std::memcpy(&v, mem + ea, 4); return __builtin_bswap32(v); }
++	static inline uint16 rd16(uint8* mem, uint32 ea) { uint16 v; std::memcpy(&v, mem + ea, 2); return __builtin_bswap16(v); }
++	static inline uint8 rd8(uint8* mem, uint32 ea) { return mem[ea]; }
++	static inline uint64 rd64(uint8* mem, uint32 ea) { uint64 v; std::memcpy(&v, mem + ea, 8); return __builtin_bswap64(v); }
++	static inline void wr32(uint8* mem, uint32 ea, uint32 v) { v = __builtin_bswap32(v); std::memcpy(mem + ea, &v, 4); }
++	static inline void wr16(uint8* mem, uint32 ea, uint16 v) { v = __builtin_bswap16(v); std::memcpy(mem + ea, &v, 2); }
++	static inline void wr8(uint8* mem, uint32 ea, uint8 v) { mem[ea] = v; }
++	static inline void wr64(uint8* mem, uint32 ea, uint64 v) { v = __builtin_bswap64(v); std::memcpy(mem + ea, &v, 8); }
++
++	static inline void setCRField(PPCInterpreter_t* hCPU, uint32 shift, uint32 value)
++	{
++		hCPU->cr = (hCPU->cr & ~(0xFu << shift)) | ((value & 0xF) << shift);
++	}
++
++	template<bool rc>
++	static inline void maybeCR0(PPCInterpreter_t* hCPU, uint32 r)
++	{
++		if constexpr (rc)
++			ppc_update_cr0(hCPU, r);
++	}
++
++	// ---------------------------------------------------------------- fallbacks
++
++	// An instruction without its own handler: the original one, with instructionPointer set for it.
++	TH(tCallOrig)
++	{
++		hCPU->instructionPointer = op->ip;
++		op->orig(hCPU, op->opcode);
++		TNEXT();
++	}
++
++	TH(tNop)
++	{
++		TNEXT();
++	}
++
++	// ---------------------------------------------------------------- integer, immediate forms
++	// d = rD/rS, a = rA, imm = immediate (already sign extended or shifted)
++
++	TH(tLI) { GPR[op->d] = op->imm; TNEXT(); } // addi/addis rD, 0, imm
++	TH(tADDI) { GPR[op->d] = GPR[op->a] + op->imm; TNEXT(); } // addi, addis with rA != 0
++	TH_T(tADDIC, bool rc)
++	{
++		const uint32 a = GPR[op->a];
++		const uint32 r = a + op->imm;
++		GPR[op->d] = r;
++		hCPU->xer_ca = r < a ? 1 : 0;
++		maybeCR0<rc>(hCPU, r);
++		TNEXT();
++	}
++	TH(tSUBFIC)
++	{
++		const uint32 a = GPR[op->a];
++		GPR[op->d] = ~a + op->imm + 1;
++		hCPU->xer_ca = ppc_carry_3(~a, op->imm, 1) ? 1 : 0;
++		TNEXT();
++	}
++	TH(tMULLI) { GPR[op->d] = GPR[op->a] * op->imm; TNEXT(); }
++	TH(tORI) { GPR[op->a] = GPR[op->d] | op->imm; TNEXT(); }
++	TH(tXORI) { GPR[op->a] = GPR[op->d] ^ op->imm; TNEXT(); }
++	TH(tANDI_)
++	{
++		const uint32 r = GPR[op->d] & op->imm;
++		GPR[op->a] = r;
++		ppc_update_cr0(hCPU, r);
++		TNEXT();
++	}
++	// c = shift of the CR field (28 - 4 * crfD)
++	TH(tCMPI)
++	{
++		const sint32 a = (sint32)GPR[op->a];
++		const sint32 b = (sint32)op->imm;
++		const uint32 f = hCPU->xer_so | (a < b ? 8u : (a > b ? 4u : 2u));
++		setCRField(hCPU, op->c, f);
++		TNEXT();
++	}
++	TH(tCMPLI)
++	{
++		const uint32 a = GPR[op->a];
++		const uint32 b = op->imm;
++		const uint32 f = hCPU->xer_so | (a < b ? 8u : (a > b ? 4u : 2u));
++		setCRField(hCPU, op->c, f);
++		TNEXT();
++	}
++	TH(tCMP)
++	{
++		const sint32 a = (sint32)GPR[op->a];
++		const sint32 b = (sint32)GPR[op->b];
++		const uint32 f = hCPU->xer_so | (a < b ? 8u : (a > b ? 4u : 2u));
++		setCRField(hCPU, op->c, f);
++		TNEXT();
++	}
++	TH(tCMPL)
++	{
++		const uint32 a = GPR[op->a];
++		const uint32 b = GPR[op->b];
++		const uint32 f = hCPU->xer_so | (a < b ? 8u : (a > b ? 4u : 2u));
++		setCRField(hCPU, op->c, f);
++		TNEXT();
++	}
++
++	// ---------------------------------------------------------------- rotate
++	// d = rS, a = rA, b = SH (or rB for rlwnm), imm = mask
++
++	TH_T(tRLWINM, bool rc)
++	{
++		const uint32 r = std::rotl<uint32>(GPR[op->d], op->b) & op->imm;
++		GPR[op->a] = r;
++		maybeCR0<rc>(hCPU, r);
++		TNEXT();
++	}
++	TH_T(tRLWIMI, bool rc)
++	{
++		const uint32 v = std::rotl<uint32>(GPR[op->d], op->b);
++		const uint32 r = (v & op->imm) | (GPR[op->a] & ~op->imm);
++		GPR[op->a] = r;
++		maybeCR0<rc>(hCPU, r);
++		TNEXT();
++	}
++	TH_T(tRLWNM, bool rc)
++	{
++		const uint32 r = std::rotl<uint32>(GPR[op->d], GPR[op->b] & 0x1F) & op->imm;
++		GPR[op->a] = r;
++		maybeCR0<rc>(hCPU, r);
++		TNEXT();
++	}
++
++	// ---------------------------------------------------------------- integer, register forms
++	// d = rD/rS, a = rA, b = rB
++
++	enum class LogicOp { OR, AND, XOR, ANDC, NOR, NAND, ORC, EQV, SLW, SRW, EXTSB, EXTSH, CNTLZW, MR };
++
++	TH_T(tLogic, LogicOp kind, bool rc)
++	{
++		const uint32 s = GPR[op->d];
++		uint32 r;
++		if constexpr (kind == LogicOp::MR) r = s;
++		else if constexpr (kind == LogicOp::OR) r = s | GPR[op->b];
++		else if constexpr (kind == LogicOp::AND) r = s & GPR[op->b];
++		else if constexpr (kind == LogicOp::XOR) r = s ^ GPR[op->b];
++		else if constexpr (kind == LogicOp::ANDC) r = s & ~GPR[op->b];
++		else if constexpr (kind == LogicOp::NOR) r = ~(s | GPR[op->b]);
++		else if constexpr (kind == LogicOp::NAND) r = ~(s & GPR[op->b]);
++		else if constexpr (kind == LogicOp::ORC) r = s | ~GPR[op->b];
++		else if constexpr (kind == LogicOp::EQV) r = ~(s ^ GPR[op->b]);
++		else if constexpr (kind == LogicOp::SLW)
++		{
++			const uint32 sh = GPR[op->b] & 0x3f;
++			r = sh > 31 ? 0 : (s << sh);
++		}
++		else if constexpr (kind == LogicOp::SRW)
++		{
++			const uint32 sh = GPR[op->b] & 0x3f;
++			r = sh > 31 ? 0 : (s >> sh);
++		}
++		else if constexpr (kind == LogicOp::EXTSB) r = (uint32)(sint32)(sint8)s;
++		else if constexpr (kind == LogicOp::EXTSH) r = (uint32)(sint32)(sint16)s;
++		else if constexpr (kind == LogicOp::CNTLZW) r = (uint32)std::countl_zero(s);
++		GPR[op->a] = r;
++		maybeCR0<rc>(hCPU, r);
++		TNEXT();
++	}
++
++	enum class ArithOp { ADD, SUBF, NEG, MULLW, MULHW, MULHWU, DIVW, DIVWU };
++
++	TH_T(tArith, ArithOp kind, bool rc)
++	{
++		const uint32 a = GPR[op->a];
++		uint32 r;
++		if constexpr (kind == ArithOp::ADD) r = a + GPR[op->b];
++		else if constexpr (kind == ArithOp::SUBF) r = ~a + GPR[op->b] + 1;
++		else if constexpr (kind == ArithOp::NEG) r = (uint32)-((sint32)a);
++		else if constexpr (kind == ArithOp::MULLW) r = (uint32)((sint64)a * (sint64)GPR[op->b]);
++		else if constexpr (kind == ArithOp::MULHW) r = (uint32)(((uint64)((sint64)(sint32)a * (sint64)(sint32)GPR[op->b])) >> 32);
++		else if constexpr (kind == ArithOp::MULHWU) r = (uint32)(((uint64)a * (uint64)GPR[op->b]) >> 32);
++		else if constexpr (kind == ArithOp::DIVW)
++		{
++			const sint32 sa = (sint32)a;
++			const sint32 sb = (sint32)GPR[op->b];
++			if (sb == 0)
++				r = sa < 0 ? 0xFFFFFFFF : 0;
++			else if (a == 0x80000000 && (uint32)sb == 0xFFFFFFFF)
++				r = 0xFFFFFFFF;
++			else
++				r = (uint32)(sa / sb);
++		}
++		else if constexpr (kind == ArithOp::DIVWU)
++		{
++			const uint32 b = GPR[op->b];
++			if (b == 0)
++				r = 0;
++			else if (a == 0x80000000 && b == 0xFFFFFFFF)
++				r = 0;
++			else
++				r = a / b;
++		}
++		GPR[op->d] = r;
++		maybeCR0<rc>(hCPU, r);
++		TNEXT();
++	}
++
++	enum class CarryOp { ADDC, ADDE, ADDZE, ADDME, SUBFC, SUBFE, SUBFZE };
++
++	TH_T(tCarry, CarryOp kind, bool rc)
++	{
++		const uint32 a = GPR[op->a];
++		uint32 r, ca;
++		if constexpr (kind == CarryOp::ADDC)
++		{
++			r = a + GPR[op->b];
++			ca = r < a ? 1 : 0;
++		}
++		else if constexpr (kind == CarryOp::ADDE)
++		{
++			const uint32 b = GPR[op->b];
++			const uint32 c = hCPU->xer_ca;
++			r = a + b + c;
++			ca = ppc_carry_3(a, b, c) ? 1 : 0;
++		}
++		else if constexpr (kind == CarryOp::ADDZE)
++		{
++			const uint32 c = hCPU->xer_ca;
++			r = a + c;
++			ca = ((a == 0xffffffff) && c) ? 1 : 0;
++		}
++		else if constexpr (kind == CarryOp::ADDME)
++		{
++			const uint32 c = hCPU->xer_ca;
++			r = a + c + 0xffffffff;
++			ca = (a || c) ? 1 : 0;
++		}
++		else if constexpr (kind == CarryOp::SUBFC)
++		{
++			const uint32 b = GPR[op->b];
++			r = ~a + b + 1;
++			ca = ppc_carry_3(~a, b, 1) ? 1 : 0;
++		}
++		else if constexpr (kind == CarryOp::SUBFE)
++		{
++			const uint32 b = GPR[op->b];
++			const uint32 c = hCPU->xer_ca;
++			r = ~a + b + c;
++			ca = ppc_carry_3(~a, b, c) ? 1 : 0;
++		}
++		else if constexpr (kind == CarryOp::SUBFZE)
++		{
++			const uint32 c = hCPU->xer_ca;
++			r = ~a + c;
++			ca = (a == 0 && c) ? 1 : 0;
++		}
++		GPR[op->d] = r;
++		hCPU->xer_ca = (uint8)ca;
++		maybeCR0<rc>(hCPU, r);
++		TNEXT();
++	}
++
++	// rS in d, rA in a, b = SH
++	TH_T(tSRAWI, bool rc)
++	{
++		const uint32 s = GPR[op->d];
++		const uint32 sh = op->b;
++		uint32 r;
++		uint8 ca = 0;
++		if (s & 0x80000000)
++		{
++			r = (uint32)((sint32)s >> sh);
++			if (sh != 0 && (s & ((1u << sh) - 1)) != 0)
++				ca = 1;
++		}
++		else
++			r = s >> sh;
++		GPR[op->a] = r;
++		hCPU->xer_ca = ca;
++		maybeCR0<rc>(hCPU, r);
++		TNEXT();
++	}
++
++	TH_T(tSRAW, bool rc)
++	{
++		const uint32 s = GPR[op->d];
++		const uint32 sh = GPR[op->b] & 0x3f;
++		uint32 r;
++		if (sh > 31)
++		{
++			hCPU->xer_ca = (s >> 31) & 1;
++			r = (uint32)((sint32)s >> 31);
++		}
++		else
++		{
++			uint8 caBit = (s >> 31) & 1;
++			const uint32 shiftedBits = s & ~(0xFFFFFFFF << sh);
++			caBit &= (shiftedBits != 0 ? 1 : 0);
++			hCPU->xer_ca = caBit;
++			r = (uint32)((sint32)s >> sh);
++		}
++		GPR[op->a] = r;
++		maybeCR0<rc>(hCPU, r);
++		TNEXT();
++	}
++
++	// ---------------------------------------------------------------- CR / SPR moves
++
++	TH(tMFCR) { GPR[op->d] = hCPU->cr; TNEXT(); }
++	TH(tMTCRF) { hCPU->cr = (hCPU->cr & ~op->imm) | (GPR[op->d] & op->imm); TNEXT(); }
++	TH(tMFLR) { GPR[op->d] = hCPU->spr.LR; TNEXT(); }
++	TH(tMFCTR) { GPR[op->d] = hCPU->spr.CTR; TNEXT(); }
++	TH(tMTLR) { hCPU->spr.LR = GPR[op->d]; TNEXT(); }
++	TH(tMTCTR) { hCPU->spr.CTR = GPR[op->d]; TNEXT(); }
++
++	// CR bit logic: d = crbD, a = crbA, b = crbB (bit indices, 0 = CR0.LT)
++	enum class CrOp { AND, ANDC, EQV, NAND, NOR, OR, ORC, XOR };
++	TH_T(tCrLogic, CrOp kind)
++	{
++		const uint32 cr = hCPU->cr;
++		const uint32 x = (cr >> (31 - op->a)) & 1;
++		const uint32 y = (cr >> (31 - op->b)) & 1;
++		uint32 r;
++		if constexpr (kind == CrOp::AND) r = x & y;
++		else if constexpr (kind == CrOp::ANDC) r = x & (y ^ 1);
++		else if constexpr (kind == CrOp::EQV) r = x ^ y ^ 1;
++		else if constexpr (kind == CrOp::NAND) r = (x & y) ^ 1;
++		else if constexpr (kind == CrOp::NOR) r = (x | y) ^ 1;
++		else if constexpr (kind == CrOp::OR) r = x | y;
++		else if constexpr (kind == CrOp::ORC) r = x | (y ^ 1);
++		else if constexpr (kind == CrOp::XOR) r = x ^ y;
++		const uint32 mask = 1u << (31 - op->d);
++		hCPU->cr = (cr & ~mask) | (r ? mask : 0);
++		TNEXT();
++	}
++
++	// ---------------------------------------------------------------- integer loads and stores
++	// d = rD/rS, a = rA, b = rB, imm = displacement
++
++	enum class Mem { W, H, HA, B };
++
++	template<Mem m>
++	static inline uint32 loadT(uint8* mem, uint32 ea)
++	{
++		if constexpr (m == Mem::W) return rd32(mem, ea);
++		else if constexpr (m == Mem::H) return rd16(mem, ea);
++		else if constexpr (m == Mem::HA) return (uint32)(sint32)(sint16)rd16(mem, ea);
++		else return rd8(mem, ea);
++	}
++
++	template<Mem m>
++	static inline void storeT(uint8* mem, uint32 ea, uint32 v)
++	{
++		if constexpr (m == Mem::W) wr32(mem, ea, v);
++		else if constexpr (m == Mem::H) wr16(mem, ea, (uint16)v);
++		else wr8(mem, ea, (uint8)v);
++	}
++
++	// lwz/lhz/lha/lbz rD, imm(rA), rA != 0
++	TH_T(tLoadD, Mem m) { GPR[op->d] = loadT<m>(mem, GPR[op->a] + op->imm); TNEXT(); }
++	// rA == 0: absolute address
++	TH_T(tLoadAbs, Mem m) { GPR[op->d] = loadT<m>(mem, op->imm); TNEXT(); }
++	// lwzx/lhzx/lhax/lbzx rD, rA, rB, rA != 0
++	TH_T(tLoadX, Mem m) { GPR[op->d] = loadT<m>(mem, GPR[op->a] + GPR[op->b]); TNEXT(); }
++
++	// lwzu: rA is updated first, then the load (rD wins if rD == rA)
++	TH(tLWZU)
++	{
++		const uint32 ea = GPR[op->a] + op->imm;
++		GPR[op->a] = ea;
++		GPR[op->d] = rd32(mem, ea);
++		TNEXT();
++	}
++	// lbzu: same order as the original
++	TH(tLBZU)
++	{
++		const uint32 ea = GPR[op->a] + op->imm;
++		GPR[op->a] = ea;
++		GPR[op->d] = rd8(mem, ea);
++		TNEXT();
++	}
++	// lhzu: load first, then rA += imm (the original's order, which matters when rD == rA)
++	TH(tLHZU)
++	{
++		GPR[op->d] = rd16(mem, GPR[op->a] + op->imm);
++		GPR[op->a] += op->imm;
++		TNEXT();
++	}
++
++	// stw/sth/stb rS, imm(rA), rA != 0
++	TH_T(tStoreD, Mem m) { storeT<m>(mem, GPR[op->a] + op->imm, GPR[op->d]); TNEXT(); }
++	// sth/stb with rA == 0 (stw with rA == 0 stores nothing in the original)
++	TH_T(tStoreAbs, Mem m) { storeT<m>(mem, op->imm, GPR[op->d]); TNEXT(); }
++	TH_T(tStoreX, Mem m) { storeT<m>(mem, GPR[op->a] + GPR[op->b], GPR[op->d]); TNEXT(); }
++	// stwu/stbu: no rA check in the original; store, then rA += imm
++	TH_T(tStoreU, Mem m)
++	{
++		const uint32 ea = GPR[op->a] + op->imm;
++		storeT<m>(mem, ea, GPR[op->d]);
++		GPR[op->a] += op->imm;
++		TNEXT();
++	}
++
++	// ---------------------------------------------------------------- floating point loads and stores
++	// d = frD/frS, a = rA, b = rB, imm = displacement
++
++	static inline void setFromSingle(PPCInterpreter_t* hCPU, uint32 fr, uint32 bits)
++	{
++		const uint64 v = ConvertToDoubleNoFTZ(bits);
++		hCPU->fpr[fr].fp0int = hCPU->fpr[fr].fp1int = v;
++	}
++
++	TH(tLFS) { setFromSingle(hCPU, op->d, rd32(mem, GPR[op->a] + op->imm)); TNEXT(); }
++	TH(tLFSAbs) { setFromSingle(hCPU, op->d, rd32(mem, op->imm)); TNEXT(); }
++	TH(tLFSX) { setFromSingle(hCPU, op->d, rd32(mem, GPR[op->a] + GPR[op->b])); TNEXT(); }
++	TH(tLFSU)
++	{
++		const uint32 ea = GPR[op->a] + op->imm;
++		setFromSingle(hCPU, op->d, rd32(mem, ea));
++		GPR[op->a] += op->imm;
++		TNEXT();
++	}
++	TH(tLFD) { FPR[op->d].fp0int = rd64(mem, GPR[op->a] + op->imm); TNEXT(); }
++	TH(tLFDAbs) { FPR[op->d].fp0int = rd64(mem, op->imm); TNEXT(); }
++	TH(tLFDX) { FPR[op->d].fp0int = rd64(mem, GPR[op->a] + GPR[op->b]); TNEXT(); }
++	TH(tLFDU)
++	{
++		const uint32 ea = GPR[op->a] + op->imm;
++		FPR[op->d].fp0int = rd64(mem, ea);
++		GPR[op->a] += op->imm;
++		TNEXT();
++	}
++
++	TH(tSTFS) { wr32(mem, GPR[op->a] + op->imm, ConvertToSingleNoFTZ(FPR[op->d].fp0int)); TNEXT(); }
++	TH(tSTFSAbs) { wr32(mem, op->imm, ConvertToSingleNoFTZ(FPR[op->d].fp0int)); TNEXT(); }
++	TH(tSTFSX) { wr32(mem, GPR[op->a] + GPR[op->b], ConvertToSingleNoFTZ(FPR[op->d].fp0int)); TNEXT(); }
++	TH(tSTFSU)
++	{
++		wr32(mem, GPR[op->a] + op->imm, ConvertToSingleNoFTZ(FPR[op->d].fp0int));
++		GPR[op->a] += op->imm;
++		TNEXT();
++	}
++	TH(tSTFD) { wr64(mem, GPR[op->a] + op->imm, FPR[op->d].fp0int); TNEXT(); }
++	TH(tSTFDAbs) { wr64(mem, op->imm, FPR[op->d].fp0int); TNEXT(); }
++	TH(tSTFDX) { wr64(mem, GPR[op->a] + GPR[op->b], FPR[op->d].fp0int); TNEXT(); }
++	// stfdu, rA != 0: rA += imm first, then the store to the new rA
++	TH(tSTFDU)
++	{
++		GPR[op->a] += op->imm;
++		wr64(mem, GPR[op->a], FPR[op->d].fp0int);
++		TNEXT();
++	}
++
++	// psq_l / psq_st frD, imm(rA), W, I: d = frD, a = rA, b = I, c = W, imm = 12-bit displacement
++	TH(tPSQ_L)
++	{
++		uint32 ea = op->imm;
++		if (op->a)
++			ea += GPR[op->a];
++		const uint32 gqr = hCPU->spr.UGQR[op->b];
++		const sint32 type = (gqr >> 16) & 7;
++		const uint8 scale = (uint8)((gqr >> 24) & 0x3f);
++		Classic::PPCInterpreter_psqTransfer<false>(hCPU, ea, op->d, type, scale, op->c != 0);
++		TNEXT();
++	}
++	TH(tPSQ_ST)
++	{
++		uint32 ea = op->imm;
++		if (op->a)
++			ea += GPR[op->a];
++		const uint32 gqr = hCPU->spr.UGQR[op->b];
++		const sint32 type = gqr & 7;
++		const uint8 scale = (uint8)((gqr >> 8) & 0x3f);
++		Classic::PPCInterpreter_psqTransfer<true>(hCPU, ea, op->d, type, scale, op->c != 0);
++		TNEXT();
++	}
++
++	// ---------------------------------------------------------------- floating point arithmetic
++	// d = frD, a = frA, b = frB, c = frC. The expressions are the original handlers' (PPCInterpreterFPU.cpp).
++
++	TH(tFMR) { FPR[op->d].fpr = FPR[op->b].fpr; TNEXT(); }
++	TH(tFNEG) { FPR[op->d].guint = FPR[op->b].guint ^ (1ULL << 63); TNEXT(); }
++	TH(tFABS) { FPR[op->d].guint = FPR[op->b].guint & ~0x8000000000000000; TNEXT(); }
++	TH(tFNABS) { FPR[op->d].guint = FPR[op->b].guint | 0x8000000000000000; TNEXT(); }
++	TH(tFADD) { FPR[op->d].fpr = FPR[op->a].fpr + FPR[op->b].fpr; TNEXT(); }
++	TH(tFSUB) { FPR[op->d].fpr = FPR[op->a].fpr - FPR[op->b].fpr; TNEXT(); }
++	TH(tFMUL) { FPR[op->d].fpr = FPR[op->a].fpr * FPR[op->c].fpr; TNEXT(); }
++	TH(tFDIV) { FPR[op->d].fpr = FPR[op->a].fpr / FPR[op->b].fpr; TNEXT(); }
++	TH(tFMADD) { FPR[op->d].fpr = FPR[op->a].fpr * FPR[op->c].fpr + FPR[op->b].fpr; TNEXT(); }
++	TH(tFMSUB) { FPR[op->d].fpr = (FPR[op->a].fpr * FPR[op->c].fpr - FPR[op->b].fpr); TNEXT(); }
++	TH(tFNMADD) { FPR[op->d].fpr = -(FPR[op->a].fpr * FPR[op->c].fpr + FPR[op->b].fpr); TNEXT(); }
++	TH(tFNMSUB) { FPR[op->d].fpr = -(FPR[op->a].fpr * FPR[op->c].fpr - FPR[op->b].fpr); TNEXT(); }
++	TH(tFADDS)
++	{
++		FPR[op->d].fpr = (float)(FPR[op->a].fpr + FPR[op->b].fpr);
++		FPR[op->d].fp1 = FPR[op->d].fp0;
++		TNEXT();
++	}
++	TH(tFSUBS)
++	{
++		FPR[op->d].fpr = (float)(FPR[op->a].fpr - FPR[op->b].fpr);
++		FPR[op->d].fp1 = FPR[op->d].fp0;
++		TNEXT();
++	}
++	TH(tFDIVS)
++	{
++		FPR[op->d].fpr = (float)(FPR[op->a].fpr / FPR[op->b].fpr);
++		FPR[op->d].fp1 = FPR[op->d].fp0;
++		TNEXT();
++	}
++	TH(tFMULS)
++	{
++		FPR[op->d].fpr = (float)(FPR[op->a].fpr * roundTo25BitAccuracy(FPR[op->c].fpr));
++		FPR[op->d].fp1 = FPR[op->d].fp0;
++		TNEXT();
++	}
++	TH(tFMADDS)
++	{
++		FPR[op->d].fpr = (float)(FPR[op->a].fpr * roundTo25BitAccuracy(FPR[op->c].fpr) + FPR[op->b].fpr);
++		FPR[op->d].fp1 = FPR[op->d].fp0;
++		TNEXT();
++	}
++	TH(tFNMADDS)
++	{
++		FPR[op->d].fpr = (float)-(FPR[op->a].fpr * roundTo25BitAccuracy(FPR[op->c].fpr) + FPR[op->b].fpr);
++		FPR[op->d].fp1 = FPR[op->d].fp0;
++		TNEXT();
++	}
++	TH(tFMSUBS)
++	{
++		FPR[op->d].fp0 = (float)(FPR[op->a].fp0 * roundTo25BitAccuracy(FPR[op->c].fp0) - FPR[op->b].fp0);
++		FPR[op->d].fp1 = FPR[op->d].fp0;
++		TNEXT();
++	}
++	TH(tFNMSUBS)
++	{
++		FPR[op->d].fp0 = (float)-(FPR[op->a].fp0 * roundTo25BitAccuracy(FPR[op->c].fp0) - FPR[op->b].fp0);
++		FPR[op->d].fp1 = FPR[op->d].fp0;
++		TNEXT();
++	}
++	TH(tFRSP)
++	{
++		FPR[op->d].fp0 = (float)FPR[op->b].fpr;
++		FPR[op->d].fp1 = FPR[op->d].fp0;
++		TNEXT();
++	}
++	TH(tFSEL)
++	{
++		if (FPR[op->a].fp0 >= -0.0f)
++			FPR[op->d] = FPR[op->c];
++		else
++			FPR[op->d] = FPR[op->b];
++		TNEXT();
++	}
++	// d = crfD field (0..7) * 4, as the original passes it
++	TH(tFCMPU)
++	{
++		fcmpu_espresso(hCPU, op->d, FPR[op->a].fp0, FPR[op->b].fp0);
++		TNEXT();
++	}
++
++	// ---------------------------------------------------------------- block exits
++
++	// Charges the next block and jumps into it, or returns to the dispatcher. Same rule as the
++	// classic loop: the next block starts only while remainingCycles > 0.
++	static inline const TOp* tryLookup(TCtx* ctx, uint32 target)
++	{
++		return ctx->cache->lookup(target);
++	}
++
++#define T_EXIT_STATIC(slotIndex, targetExpr) do { \
++		const uint32 _target = (targetExpr); \
++		hCPU->instructionPointer = _target; \
++		if (hCPU->remainingCycles <= 0) \
++			return; \
++		const TLinks* _links = linksOf(op); \
++		const TOp* _next = _links->next[slotIndex]; \
++		if (s_blockCacheGeneration.load(std::memory_order_relaxed) != ctx->gen) [[unlikely]] \
++			return; \
++		if (_next == nullptr) [[unlikely]] \
++		{ \
++			_next = tryLookup(ctx, _target); \
++			if (_next == nullptr) \
++			{ \
++				ctx->pendingLink = const_cast<const TOp**>(&_links->next[slotIndex]); \
++				ctx->pendingIndAddr = nullptr; \
++				return; \
++			} \
++			const_cast<TLinks*>(_links)->next[slotIndex] = _next; \
++		} \
++		hCPU->remainingCycles -= (sint32)blockCount(_next); \
++		[[clang::musttail]] return _next->fn(hCPU, _next, mem, ctx); \
++	} while (false)
++
++#define T_EXIT_INDIRECT(targetExpr) do { \
++		const uint32 _target = (targetExpr); \
++		hCPU->instructionPointer = _target; \
++		if (hCPU->remainingCycles <= 0) \
++			return; \
++		TLinks* _links = const_cast<TLinks*>(linksOf(op)); \
++		if (s_blockCacheGeneration.load(std::memory_order_relaxed) != ctx->gen) [[unlikely]] \
++			return; \
++		const TOp* _next = _links->indNext; \
++		if (_links->indAddr != _target || _next == nullptr) \
++		{ \
++			_next = tryLookup(ctx, _target); \
++			if (_next == nullptr) \
++			{ \
++				ctx->pendingLink = &_links->indNext; \
++				ctx->pendingIndAddr = &_links->indAddr; \
++				return; \
++			} \
++			_links->indAddr = _target; \
++			_links->indNext = _next; \
++		} \
++		hCPU->remainingCycles -= (sint32)blockCount(_next); \
++		[[clang::musttail]] return _next->fn(hCPU, _next, mem, ctx); \
++	} while (false)
++
++	// block reached the length cap: ip is the next address
++	TH(tEndFall)
++	{
++		T_EXIT_STATIC(0, op->ip);
++	}
++
++	// b / bl: imm = target
++	TH_T(tB, bool lk)
++	{
++		if constexpr (lk)
++			hCPU->spr.LR = op->ip + 4;
++		T_EXIT_STATIC(0, op->imm);
++	}
++
++	// bc with BO & 4 set (CTR untouched): d = BO, a = BI, imm = target (relative form only)
++	TH_T(tBCcr, bool lk)
++	{
++		const uint32 BO = op->d;
++		const bool cr = ((hCPU->cr >> (31 - op->a)) & 1) != 0;
++		const bool bo8 = (BO & 8) != 0;
++		if ((BO & 16) || (!(cr ^ bo8)))
++		{
++			if constexpr (lk)
++				hCPU->spr.LR = op->ip + 4;
++			T_EXIT_STATIC(0, op->imm);
++		}
++		T_EXIT_STATIC(1, op->ip + 4);
++	}
++
++	// bc, any BO: blockTermBCX
++	TH_T(tBC, bool lk)
++	{
++		const uint32 BO = op->d;
++		if (!(BO & 4))
++			hCPU->spr.CTR--;
++		const bool bo2 = (BO & 2) != 0;
++		const bool bo8 = (BO & 8) != 0;
++		const bool cr = ((hCPU->cr >> (31 - op->a)) & 1) != 0;
++		if (((BO & 4) || ((hCPU->spr.CTR != 0) ^ bo2)) && ((BO & 16) || (!(cr ^ bo8))))
++		{
++			if constexpr (lk)
++				hCPU->spr.LR = op->ip + 4;
++			T_EXIT_STATIC(0, op->imm);
++		}
++		T_EXIT_STATIC(1, op->ip + 4);
++	}
++
++	// blr (BO = 20): target = LR & ~3
++	TH_T(tBLR, bool lk)
++	{
++		const uint32 target = hCPU->spr.LR & 0xfffffffc;
++		if constexpr (lk)
++			hCPU->spr.LR = op->ip + 4;
++		T_EXIT_INDIRECT(target);
++	}
++
++	// bclr, any BO: blockTermBCLRX
++	TH(tBCLR)
++	{
++		const uint32 BO = op->d;
++		if (!(BO & 4))
++			hCPU->spr.CTR--;
++		const bool bo2 = (BO & 2) != 0;
++		const bool bo8 = (BO & 8) != 0;
++		const bool cr = ((hCPU->cr >> (31 - op->a)) & 1) != 0;
++		if (((BO & 4) || ((hCPU->spr.CTR != 0) ^ bo2)) && ((BO & 16) || (!(cr ^ bo8))))
++		{
++			const uint32 target = hCPU->spr.LR & 0xfffffffc;
++			if (op->opcode & PPC_OPC_LK)
++				hCPU->spr.LR = op->ip + 4;
++			T_EXIT_INDIRECT(target);
++		}
++		T_EXIT_STATIC(1, op->ip + 4);
++	}
++
++	// bcctr, any BO: blockTermBCCTR
++	TH(tBCCTR)
++	{
++		const uint32 BO = op->d;
++		const bool bo8 = (BO & 8) != 0;
++		const bool cr = ((hCPU->cr >> (31 - op->a)) & 1) != 0;
++		if ((BO & 16) || (!(cr ^ bo8)))
++		{
++			if (op->opcode & PPC_OPC_LK)
++				hCPU->spr.LR = op->ip + 4;
++			T_EXIT_INDIRECT(hCPU->spr.CTR & 0xfffffffc);
++		}
++		T_EXIT_STATIC(1, op->ip + 4);
++	}
++
++	// Block exits with no handler of their own (bc with AA set): the classic code for them, then
++	// back to the dispatcher.
++	TH(tTermClassic)
++	{
++		hCPU->instructionPointer = op->ip;
++		op->orig(hCPU, op->opcode);
++	}
++
++	// HLE calls, sc, tw, rfi, isync, mtmsr, icbi, unknown instructions: the original handler, then
++	// back to the dispatcher. Nothing in this block (or the cache) may be touched after the call: it
++	// can switch guest threads, invalidate code, or both.
++	TH(tGeneric)
++	{
++		hCPU->instructionPointer = op->ip;
++		op->orig(hCPU, op->opcode);
++	}
++
++	static void classicTermBX(PPCInterpreter_t* hCPU, uint32 opcode) { Classic::blockTermBX(hCPU, opcode); }
++	static void classicTermBCX(PPCInterpreter_t* hCPU, uint32 opcode) { Classic::blockTermBCX(hCPU, opcode); }
++	static void classicTermBCLRX(PPCInterpreter_t* hCPU, uint32 opcode) { Classic::blockTermBCLRX(hCPU, opcode); }
++	static void classicTermBCCTR(PPCInterpreter_t* hCPU, uint32 opcode) { Classic::blockTermBCCTR(hCPU, opcode); }
++
++#undef T_EXIT_STATIC
++#undef T_EXIT_INDIRECT
++
++	// ---------------------------------------------------------------- decoding
++
++	static inline uint32 simm16(uint32 opcode) { return (uint32)(sint32)(sint16)(opcode & 0xFFFF); }
++
++#define T_RC(handler, ...) ((opcode & PPC_OPC_RC) ? (TFn)handler<__VA_ARGS__, true> : (TFn)handler<__VA_ARGS__, false>)
++#define T_RC0(handler) ((opcode & PPC_OPC_RC) ? (TFn)handler<true> : (TFn)handler<false>)
++
++	// A straight-line instruction: its own handler if it has one, the original otherwise.
++	static void decodeStraight(TOp& op, uint32 opcode, PPCBlockHandler orig)
++	{
++		const uint8 rD = (opcode >> 21) & 0x1F;
++		const uint8 rA = (opcode >> 16) & 0x1F;
++		const uint8 rB = (opcode >> 11) & 0x1F;
++		const uint8 rC = (opcode >> 6) & 0x1F;
++		op.d = rD;
++		op.a = rA;
++		op.b = rB;
++		op.c = rC;
++		op.imm = 0;
++		op.fn = nullptr;
++
++		using C = Classic;
++		const PPCBlockHandler f = orig;
++		TFn fn = nullptr;
++
++		// immediate integer forms
++		if (f == C::PPCInterpreter_ADDI || f == C::PPCInterpreter_ADDIS)
++		{
++			op.imm = (f == C::PPCInterpreter_ADDI) ? simm16(opcode) : (opcode << 16);
++			fn = rA ? (TFn)tADDI : (TFn)tLI;
++		}
++		else if (f == C::PPCInterpreter_ADDIC) { op.imm = simm16(opcode); fn = tADDIC<false>; }
++		else if (f == C::PPCInterpreter_ADDIC_) { op.imm = simm16(opcode); fn = tADDIC<true>; }
++		else if (f == C::PPCInterpreter_SUBFIC) { op.imm = simm16(opcode); fn = tSUBFIC; }
++		else if (f == C::PPCInterpreter_MULLI) { op.imm = simm16(opcode); fn = tMULLI; }
++		else if (f == C::PPCInterpreter_ORI || f == C::PPCInterpreter_ORIS || f == C::PPCInterpreter_XORI || f == C::PPCInterpreter_XORIS)
++		{
++			const bool shifted = (f == C::PPCInterpreter_ORIS || f == C::PPCInterpreter_XORIS);
++			op.imm = shifted ? (opcode << 16) : (opcode & 0xFFFF);
++			if (op.imm == 0 && rD == rA)
++				fn = tNop; // ori r0,r0,0 (nop) and friends
++			else if (f == C::PPCInterpreter_ORI || f == C::PPCInterpreter_ORIS)
++				fn = tORI;
++			else
++				fn = tXORI;
++		}
++		else if (f == C::PPCInterpreter_ANDI_) { op.imm = opcode & 0xFFFF; fn = tANDI_; }
++		else if (f == C::PPCInterpreter_ANDIS_) { op.imm = opcode << 16; fn = tANDI_; }
++		else if (f == C::PPCInterpreter_CMPI) { op.imm = simm16(opcode); op.c = 28 - (rD >> 2) * 4; fn = tCMPI; }
++		else if (f == C::PPCInterpreter_CMPLI) { op.imm = opcode & 0xFFFF; op.c = 28 - (rD >> 2) * 4; fn = tCMPLI; }
++		else if (f == C::PPCInterpreter_CMP) { op.c = 28 - (rD >> 2) * 4; fn = tCMP; }
++		else if (f == C::PPCInterpreter_CMPL) { op.c = 28 - (rD >> 2) * 4; fn = tCMPL; }
++		// rotates: b = SH, imm = mask
++		else if (f == C::PPCInterpreter_RLWINM || f == C::PPCInterpreter_RLWIMI || f == C::PPCInterpreter_RLWNM)
++		{
++			const int MB = (opcode >> 6) & 0x1f;
++			const int ME = (opcode >> 1) & 0x1f;
++			op.imm = ppc_mask(MB, ME);
++			if (f == C::PPCInterpreter_RLWINM) fn = T_RC0(tRLWINM);
++			else if (f == C::PPCInterpreter_RLWIMI) fn = T_RC0(tRLWIMI);
++			else fn = T_RC0(tRLWNM);
++		}
++		// register logic: d = rS, a = rA, b = rB
++		else if (f == C::PPCInterpreter_OR)
++		{
++			if (rD == rB)
++				fn = T_RC(tLogic, LogicOp::MR);
++			else
++				fn = T_RC(tLogic, LogicOp::OR);
++		}
++		else if (f == C::PPCInterpreter_ANDX) fn = T_RC(tLogic, LogicOp::AND);
++		else if (f == C::PPCInterpreter_XOR) fn = T_RC(tLogic, LogicOp::XOR);
++		else if (f == C::PPCInterpreter_ANDCX) fn = T_RC(tLogic, LogicOp::ANDC);
++		else if (f == C::PPCInterpreter_NORX) fn = T_RC(tLogic, LogicOp::NOR);
++		else if (f == C::PPCInterpreter_NANDX) fn = T_RC(tLogic, LogicOp::NAND);
++		else if (f == C::PPCInterpreter_ORC) fn = T_RC(tLogic, LogicOp::ORC);
++		else if (f == C::PPCInterpreter_EQV) fn = T_RC(tLogic, LogicOp::EQV);
++		else if (f == C::PPCInterpreter_SLWX) fn = T_RC(tLogic, LogicOp::SLW);
++		else if (f == C::PPCInterpreter_SRWX) fn = T_RC(tLogic, LogicOp::SRW);
++		else if (f == C::PPCInterpreter_EXTSB) fn = T_RC(tLogic, LogicOp::EXTSB);
++		else if (f == C::PPCInterpreter_EXTSH) fn = T_RC(tLogic, LogicOp::EXTSH);
++		else if (f == C::PPCInterpreter_CNTLZW) fn = T_RC(tLogic, LogicOp::CNTLZW);
++		else if (f == C::PPCInterpreter_SRAWI) fn = T_RC0(tSRAWI);
++		else if (f == C::PPCInterpreter_SRAW) fn = T_RC0(tSRAW);
++		// arithmetic: d = rD, a = rA, b = rB
++		else if (f == C::PPCInterpreter_ADD) fn = T_RC(tArith, ArithOp::ADD);
++		else if (f == C::PPCInterpreter_SUBF) fn = T_RC(tArith, ArithOp::SUBF);
++		else if (f == C::PPCInterpreter_NEG) fn = T_RC(tArith, ArithOp::NEG);
++		else if (f == C::PPCInterpreter_MULLW) fn = T_RC(tArith, ArithOp::MULLW);
++		else if (f == C::PPCInterpreter_MULHW_) fn = T_RC(tArith, ArithOp::MULHW);
++		else if (f == C::PPCInterpreter_MULHWU_) fn = T_RC(tArith, ArithOp::MULHWU);
++		else if (f == C::PPCInterpreter_DIVW) fn = T_RC(tArith, ArithOp::DIVW);
++		else if (f == C::PPCInterpreter_DIVWU) fn = T_RC(tArith, ArithOp::DIVWU);
++		else if (f == C::PPCInterpreter_ADDC) fn = T_RC(tCarry, CarryOp::ADDC);
++		else if (f == C::PPCInterpreter_ADDE) fn = T_RC(tCarry, CarryOp::ADDE);
++		else if (f == C::PPCInterpreter_ADDZE) fn = T_RC(tCarry, CarryOp::ADDZE);
++		else if (f == C::PPCInterpreter_ADDME) fn = T_RC(tCarry, CarryOp::ADDME);
++		else if (f == C::PPCInterpreter_SUBFC) fn = T_RC(tCarry, CarryOp::SUBFC);
++		else if (f == C::PPCInterpreter_SUBFE) fn = T_RC(tCarry, CarryOp::SUBFE);
++		else if (f == C::PPCInterpreter_SUBFZE) fn = T_RC(tCarry, CarryOp::SUBFZE);
++		// CR and SPR moves
++		else if (f == PPCInterpreter_MFCR) fn = tMFCR;
++		else if (f == PPCInterpreter_MTCRF) { op.imm = ppc_MTCRFMaskToPackedMask((opcode >> 12) & 0xff); fn = tMTCRF; }
++		else if (f == C::PPCInterpreter_MFSPR || f == C::PPCInterpreter_MTSPR)
++		{
++			const uint32 spr = rA | (rB << 5);
++			const bool from = (f == C::PPCInterpreter_MFSPR);
++			if (spr == SPR_LR) fn = from ? (TFn)tMFLR : (TFn)tMTLR;
++			else if (spr == SPR_CTR) fn = from ? (TFn)tMFCTR : (TFn)tMTCTR;
++		}
++		else if (f == C::PPCInterpreter_CRAND) fn = tCrLogic<CrOp::AND>;
++		else if (f == C::PPCInterpreter_CRANDC) fn = tCrLogic<CrOp::ANDC>;
++		else if (f == C::PPCInterpreter_CREQV) fn = tCrLogic<CrOp::EQV>;
++		else if (f == C::PPCInterpreter_CRNAND) fn = tCrLogic<CrOp::NAND>;
++		else if (f == C::PPCInterpreter_CRNOR) fn = tCrLogic<CrOp::NOR>;
++		else if (f == C::PPCInterpreter_CROR) fn = tCrLogic<CrOp::OR>;
++		else if (f == C::PPCInterpreter_CRORC) fn = tCrLogic<CrOp::ORC>;
++		else if (f == C::PPCInterpreter_CRXOR) fn = tCrLogic<CrOp::XOR>;
++		// integer loads/stores: d = rD/rS, a = rA, b = rB, imm = displacement
++		else if (f == C::PPCInterpreter_LWZ || f == C::PPCInterpreter_LHZ || f == C::PPCInterpreter_LHA || f == C::PPCInterpreter_LBZ)
++		{
++			op.imm = simm16(opcode);
++			if (f == C::PPCInterpreter_LWZ) fn = rA ? (TFn)tLoadD<Mem::W> : (TFn)tLoadAbs<Mem::W>;
++			else if (f == C::PPCInterpreter_LHZ) fn = rA ? (TFn)tLoadD<Mem::H> : (TFn)tLoadAbs<Mem::H>;
++			else if (f == C::PPCInterpreter_LHA) fn = rA ? (TFn)tLoadD<Mem::HA> : (TFn)tLoadAbs<Mem::HA>;
++			else fn = rA ? (TFn)tLoadD<Mem::B> : (TFn)tLoadAbs<Mem::B>;
++		}
++		else if (f == C::PPCInterpreter_LWZX || f == C::PPCInterpreter_LHZX || f == C::PPCInterpreter_LHAX || f == C::PPCInterpreter_LBZX)
++		{
++			if (rA != 0)
++			{
++				if (f == C::PPCInterpreter_LWZX) fn = tLoadX<Mem::W>;
++				else if (f == C::PPCInterpreter_LHZX) fn = tLoadX<Mem::H>;
++				else if (f == C::PPCInterpreter_LHAX) fn = tLoadX<Mem::HA>;
++				else fn = tLoadX<Mem::B>;
++			}
++		}
++		else if (f == C::PPCInterpreter_LWZU) { op.imm = simm16(opcode); fn = tLWZU; }
++		else if (f == C::PPCInterpreter_LBZU) { op.imm = simm16(opcode); fn = tLBZU; }
++		else if (f == C::PPCInterpreter_LHZU) { op.imm = simm16(opcode); fn = tLHZU; }
++		else if (f == C::PPCInterpreter_STW)
++		{
++			op.imm = simm16(opcode);
++			fn = rA ? (TFn)tStoreD<Mem::W> : (TFn)tNop; // the original stores nothing when rA == 0
++		}
++		else if (f == C::PPCInterpreter_STH || f == C::PPCInterpreter_STB)
++		{
++			op.imm = simm16(opcode);
++			if (f == C::PPCInterpreter_STH) fn = rA ? (TFn)tStoreD<Mem::H> : (TFn)tStoreAbs<Mem::H>;
++			else fn = rA ? (TFn)tStoreD<Mem::B> : (TFn)tStoreAbs<Mem::B>;
++		}
++		else if (f == C::PPCInterpreter_STWU) { op.imm = simm16(opcode); fn = tStoreU<Mem::W>; }
++		else if (f == C::PPCInterpreter_STBU) { op.imm = simm16(opcode); fn = tStoreU<Mem::B>; }
++		else if (f == C::PPCInterpreter_STWX || f == C::PPCInterpreter_STHX || f == C::PPCInterpreter_STBX)
++		{
++			if (rA != 0)
++			{
++				if (f == C::PPCInterpreter_STWX) fn = tStoreX<Mem::W>;
++				else if (f == C::PPCInterpreter_STHX) fn = tStoreX<Mem::H>;
++				else fn = tStoreX<Mem::B>;
++			}
++		}
++		// floating point loads/stores
++		else if (f == C::PPCInterpreter_LFS) { op.imm = simm16(opcode); fn = rA ? (TFn)tLFS : (TFn)tLFSAbs; }
++		else if (f == C::PPCInterpreter_LFSX) { if (rA) fn = tLFSX; }
++		else if (f == C::PPCInterpreter_LFSU) { op.imm = simm16(opcode); if (rA) fn = tLFSU; }
++		else if (f == C::PPCInterpreter_LFD) { op.imm = simm16(opcode); fn = rA ? (TFn)tLFD : (TFn)tLFDAbs; }
++		else if (f == C::PPCInterpreter_LFDX) { if (rA) fn = tLFDX; }
++		else if (f == C::PPCInterpreter_LFDU) { op.imm = simm16(opcode); if (rA) fn = tLFDU; }
++		else if (f == C::PPCInterpreter_STFS) { op.imm = simm16(opcode); fn = rA ? (TFn)tSTFS : (TFn)tSTFSAbs; }
++		else if (f == C::PPCInterpreter_STFSX) { if (rA) fn = tSTFSX; }
++		else if (f == C::PPCInterpreter_STFSU) { op.imm = simm16(opcode); if (rA) fn = tSTFSU; }
++		else if (f == C::PPCInterpreter_STFD) { op.imm = simm16(opcode); fn = rA ? (TFn)tSTFD : (TFn)tSTFDAbs; }
++		else if (f == C::PPCInterpreter_STFDX) { if (rA) fn = tSTFDX; }
++		else if (f == C::PPCInterpreter_STFDU) { op.imm = simm16(opcode); if (rA) fn = tSTFDU; }
++		else if (f == C::PPCInterpreter_PSQ_L || f == C::PPCInterpreter_PSQ_ST)
++		{
++			op.imm = (uint32)(((sint32)opcode << 20) >> 20); // low 12 bits, sign extended
++			op.b = (opcode >> 12) & 7; // I
++			op.c = (opcode & 0x8000) ? 1 : 0; // W
++			fn = (f == C::PPCInterpreter_PSQ_L) ? (TFn)tPSQ_L : (TFn)tPSQ_ST;
++		}
++		// floating point arithmetic
++		else if (f == PPCInterpreter_FMR) fn = tFMR;
++		else if (f == PPCInterpreter_FNEG) fn = tFNEG;
++		else if (f == PPCInterpreter_FABS) fn = tFABS;
++		else if (f == PPCInterpreter_FNABS) fn = tFNABS;
++		else if (f == PPCInterpreter_FADD) fn = tFADD;
++		else if (f == PPCInterpreter_FSUB) fn = tFSUB;
++		else if (f == PPCInterpreter_FMUL) fn = tFMUL;
++		else if (f == PPCInterpreter_FDIV) fn = tFDIV;
++		else if (f == PPCInterpreter_FMADD) fn = tFMADD;
++		else if (f == PPCInterpreter_FMSUB) fn = tFMSUB;
++		else if (f == PPCInterpreter_FNMADD) fn = tFNMADD;
++		else if (f == PPCInterpreter_FNMSUB) fn = tFNMSUB;
++		else if (f == PPCInterpreter_FADDS) fn = tFADDS;
++		else if (f == PPCInterpreter_FSUBS) fn = tFSUBS;
++		else if (f == PPCInterpreter_FDIVS) fn = tFDIVS;
++		else if (f == PPCInterpreter_FMULS) fn = tFMULS;
++		else if (f == PPCInterpreter_FMADDS) fn = tFMADDS;
++		else if (f == PPCInterpreter_FNMADDS) fn = tFNMADDS;
++		else if (f == PPCInterpreter_FMSUBS) fn = tFMSUBS;
++		else if (f == PPCInterpreter_FNMSUBS) fn = tFNMSUBS;
++		else if (f == PPCInterpreter_FRSP) fn = tFRSP;
++		else if (f == PPCInterpreter_FSEL) fn = tFSEL;
++		else if (f == PPCInterpreter_FCMPU) fn = tFCMPU;
++
++		if (fn == nullptr)
++		{
++			fn = tCallOrig;
++			op.orig = orig;
++		}
++		op.fn = fn;
++	}
++
++	// The instruction that ends a block.
++	static void decodeTerminator(TOp& op, uint32 opcode, uint32 addr, PPCBlockTerm term, PPCBlockHandler orig)
++	{
++		op.d = (opcode >> 21) & 0x1F; // BO
++		op.a = (opcode >> 16) & 0x1F; // BI
++		op.b = 0;
++		op.c = 0;
++		op.imm = 0;
++		op.orig = nullptr;
++		const bool lk = (opcode & PPC_OPC_LK) != 0;
++		switch (term)
++		{
++		case PPCBlockTerm::BX:
++		{
++			uint32 li;
++			PPC_OPC_TEMPL_I(opcode, li);
++			if ((opcode & PPC_OPC_AA) == 0)
++				li += addr;
++			op.imm = li;
++			op.fn = lk ? (TFn)tB<true> : (TFn)tB<false>;
++			break;
++		}
++		case PPCBlockTerm::BCX:
++		{
++			if (opcode & PPC_OPC_AA)
++			{
++				// absolute bc: rare, and the classic code asserts on it
++				op.fn = tTermClassic;
++				op.orig = classicTermBCX;
++				break;
++			}
++			const uint32 BO = op.d;
++			op.imm = (uint32)(sint32)(sint16)(opcode & 0xfffc) + addr;
++			if (BO & 4)
++				op.fn = lk ? (TFn)tBCcr<true> : (TFn)tBCcr<false>;
++			else
++				op.fn = lk ? (TFn)tBC<true> : (TFn)tBC<false>;
++			break;
++		}
++		case PPCBlockTerm::BCLRX:
++			if (op.d == 20)
++				op.fn = lk ? (TFn)tBLR<true> : (TFn)tBLR<false>;
++			else
++				op.fn = tBCLR;
++			break;
++		case PPCBlockTerm::BCCTR:
++			op.fn = tBCCTR;
++			break;
++		case PPCBlockTerm::Generic:
++		default:
++			op.fn = tGeneric;
++			op.orig = orig;
++			break;
++		}
++	}
++
++	const TOp* TCache::decode(PPCInterpreter_t* hCPU, uint32 startAddr)
++	{
++		if (m_tableUsed >= TABLE_MAX_USED) [[unlikely]]
++			clear("table full");
++		else if (m_poolUsed + MAX_BLOCK_LENGTH + 3 > POOL_SLOTS) [[unlikely]]
++			clear("pool full");
++		m_decodes++;
++
++		PPCBlockCache_markCodePage(startAddr);
++
++		TOp* const headerSlot = m_pool + m_poolUsed;
++		TOp* const ops = headerSlot + 1;
++		uint32 addr = startAddr;
++		uint32 count = 0;
++		PPCBlockTerm term = PPCBlockTerm::None;
++		while (count < MAX_BLOCK_LENGTH)
++		{
++			if ((addr & 0xFFF) == 0 && addr != startAddr)
++				PPCBlockCache_markCodePage(addr);
++			const uint32 opcode = PPCItpCafeOSUsermode::memory_readCodeU32(hCPU, addr);
++			const PPCBlockEntry e = Classic::decodeEntry(opcode, term);
++			TOp& op = ops[count];
++			op.ip = addr;
++			op.opcode = opcode;
++			if (term == PPCBlockTerm::None)
++				decodeStraight(op, opcode, e.fn);
++			else
++				decodeTerminator(op, opcode, addr, term, e.fn);
++			count++;
++			addr += 4;
++			if (term != PPCBlockTerm::None)
++				break;
++			if (addr == 0) // wrapped around the address space
++				break;
++		}
++		uint32 slots = count;
++		if (term == PPCBlockTerm::None)
++		{
++			// fell off the length cap: continue at the next address
++			TOp& op = ops[count];
++			op.fn = tEndFall;
++			op.orig = nullptr;
++			op.ip = addr;
++			op.opcode = 0;
++			op.d = op.a = op.b = op.c = 0;
++			op.imm = 0;
++			slots++;
++		}
++		TLinks* links = reinterpret_cast<TLinks*>(ops + slots);
++		std::memset(links, 0, sizeof(TOp));
++		links->indAddr = 1; // never a valid (4-byte aligned) address
++		slots++;
++
++		TBlockHeader* header = reinterpret_cast<TBlockHeader*>(headerSlot);
++		std::memset(header, 0, sizeof(TBlockHeader));
++		header->startAddr = startAddr;
++		header->count = count;
++		m_poolUsed += 1 + slots;
++
++		uint32 i = hashSlot(startAddr);
++		while (m_table[i].ops != nullptr)
++			i = (i + 1) & (TABLE_SIZE - 1);
++		m_table[i].addr = startAddr;
++		m_table[i].ops = ops;
++		m_tableUsed++;
++		return ops;
++	}
++
++	static void executeTimeslice(PPCInterpreter_t* hCPU)
++	{
++		uint8* const mem = memory_base;
++		TCtx ctx{};
++		while (hCPU->remainingCycles > 0)
++		{
++			TCache* cache = getCacheForCurrentThread();
++			const uint32 gen = s_blockCacheGeneration.load(std::memory_order_acquire);
++			if (gen != cache->m_generation) [[unlikely]]
++			{
++				cache->clear("code invalidated");
++				cache->m_generation = gen;
++			}
++
++			const uint32 ip = hCPU->instructionPointer;
++			const TOp* ops = cache->lookup(ip);
++			if (!ops) [[unlikely]]
++				ops = cache->decode(hCPU, ip);
++
++			// link the exit that brought us here, unless the cache was cleared since
++			if (ctx.pendingLink && ctx.cache == cache && ctx.pendingClears == cache->m_clears && ctx.gen == gen)
++			{
++				*ctx.pendingLink = ops;
++				if (ctx.pendingIndAddr)
++					*ctx.pendingIndAddr = ip;
++			}
++			ctx.pendingLink = nullptr;
++			ctx.pendingIndAddr = nullptr;
++			ctx.cache = cache;
++			ctx.pendingClears = cache->m_clears;
++			ctx.gen = gen;
++
++			hCPU->remainingCycles -= (sint32)blockCount(ops);
++			ops->fn(hCPU, ops, mem, &ctx);
++		}
++	}
++
++#undef TH
++#undef TH_T
++#undef TNEXT
++#undef GPR
++#undef FPR
++#undef T_RC
++#undef T_RC0
++}
++
++#endif // PPC_THREADED_INTERPRETER

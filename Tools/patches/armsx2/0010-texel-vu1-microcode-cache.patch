@@ -1,0 +1,185 @@
+diff --git a/pcsx2/VU1Pipeline.inl b/pcsx2/VU1Pipeline.inl
+index a0e205f..150097b 100644
+--- a/pcsx2/VU1Pipeline.inl
++++ b/pcsx2/VU1Pipeline.inl
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-3.0+
+ #include "arm64/vuaot/VuAotPipe.h"
++#include "common/ScopedGuard.h"
+ #include <arm_neon.h>
+ #include <array>
+ #include <memory>
+@@ -12,6 +13,14 @@ namespace VU1Pipeline
+ 	// Only the MTVU thread touches decoded blocks or packet data. Disc changes are
+ 	// announced by the EE thread and observed at the next interpreter entry.
+ 	static std::atomic<bool> gameEnabled{false};
++	static bool ImageReuseEnabled()
++	{
++		static const bool allowed = [] {
++			const char* value = std::getenv("TEXEL_VU1_IMAGE_REUSE");
++			return !value || std::strcmp(value, "off") != 0;
++		}();
++		return allowed && gameEnabled.load(std::memory_order_relaxed);
++	}
+ 	static bool Enabled()
+ 	{
+ 		if (!VU1Fast::s_enabled || !VU1Fast::s_flagHack || !VU1Fast::s_blocksOn || !VU1Fast::s_analysisOn)
+@@ -124,6 +133,57 @@ namespace VU1Pipeline
+ 		std::array<std::vector<std::unique_ptr<Block>>, VU1_PROGSIZE / 8> blocks;
+ 		bool supported = true;
+ 		bool flagHack;
++		const bool trackReads;
++		// A block's timing can depend on instructions beyond its final pair. Keep
++		// every word the analyzer inspected, including earlier blocks' lookahead.
++		std::array<u8, VU1_PROGSIZE / sizeof(u32)> readWords{};
++		bool reusable = true;
++		static bool IsBranchAt(const u8* text, u32 pc)
++		{
++			u32 words[2];
++			std::memcpy(words, text + (pc & VU1_PROGMASK), sizeof(words));
++			return !(words[1] & 0x80000000u) && DecodeLowerRef(words[0]).isBranch();
++		}
++		static bool SupportsImage(const u8* text)
++		{
++			bool previous = IsBranchAt(text, VU1_PROGSIZE - 8);
++			for (u32 pc = 0; pc < VU1_PROGSIZE; pc += 8)
++			{
++				const bool branch = IsBranchAt(text, pc);
++				if (previous && branch)
++					return false;
++				previous = branch;
++			}
++			return true;
++		}
++
++		bool CanKeepBlocks(const u8* next) const
++		{
++			if (!reusable || !supported || !trackReads || cachedPairs == 0)
++				return false;
++			// An adjacent-branch pair could only be new if one of its instructions changed.
++			constexpr u32 chunk = 256;
++			static_assert(VU1_PROGSIZE % chunk == 0);
++			for (u32 begin = 0; begin < VU1_PROGSIZE; begin += chunk)
++			{
++				if (!std::memcmp(image.data() + begin, next + begin, chunk))
++					continue;
++				for (u32 pc = begin; pc < begin + chunk; pc += 8)
++				{
++					u32 old[2], fresh[2];
++					std::memcpy(old, image.data() + pc, sizeof(old));
++					std::memcpy(fresh, next + pc, sizeof(fresh));
++					if (old[0] == fresh[0] && old[1] == fresh[1])
++						continue;
++					if ((old[0] != fresh[0] && readWords[pc / 4]) ||
++					    (old[1] != fresh[1] && readWords[pc / 4 + 1]))
++						return false;
++					if (IsBranchAt(next, pc) && (IsBranchAt(next, pc - 8) || IsBranchAt(next, pc + 8)))
++						return false;
++				}
++			}
++			return true;
++		}
+ 		size_t cachedPairs = 0;
+ 		bool full = false;
+ 		void ReclaimIfFull()
+@@ -136,27 +196,34 @@ namespace VU1Pipeline
+ 			full = false;
+ 		}
+ 
+-		Program(const u8* micro, bool flag)
+-			: flagHack(flag)
++		Program(const u8* micro, bool flag, bool track)
++			: flagHack(flag), trackReads(track)
+ 		{
+ 			std::memcpy(image.data(), micro, image.size());
+ 			PipeConfig cfg;
+ 			cfg.flagHack = flag;
+ 			analyzer = std::make_unique<PipeAnalyzer>(image.data(), cfg);
+-			bool previous = false, first = false;
+-			for (unsigned pc = 0; pc < VU1_PROGSIZE; pc += 8)
++			supported = SupportsImage(image.data());
++		}
++
++		BlockResult Analyze(u32 pc, const PipeState& state)
++		{
++			if (!trackReads)
++				return analyzer->Analyze(pc, state);
++			if (g_pipeReadMask)
+ 			{
+-				u32 words[2];
+-				std::memcpy(words, image.data() + pc, 8);
+-				const bool branch = !(words[1] & 0x80000000u) && DecodeLowerRef(words[0]).isBranch();
+-				if (!pc)
+-					first = branch;
+-				if (previous && branch)
+-					supported = false;
+-				previous = branch;
++				// Another observer owns the analyzer's read mask on this thread.
++				// Its footprint is unavailable to this cache.
++				reusable = false;
++				return analyzer->Analyze(pc, state);
+ 			}
+-			if (previous && first)
+-				supported = false;
++			g_pipeReadMask = readWords.data();
++			ScopedGuard clearMask([] { g_pipeReadMask = nullptr; });
++			BlockResult result = analyzer->Analyze(pc, state);
++			// The emission pass decodes these pairs directly from the image.
++			for (const auto& inst : result.insts)
++				readWords[inst.pc / 4] = readWords[inst.pc / 4 + 1] = 1;
++			return result;
+ 		}
+ 
+ 		Block* Lookup(u32 pc, const PipeState& state)
+@@ -170,7 +237,7 @@ namespace VU1Pipeline
+ 				full = true;
+ 				return nullptr;
+ 			}
+-			const BlockResult r = analyzer->Analyze(pc & VU1_PROGMASK, state);
++			const BlockResult r = Analyze(pc & VU1_PROGMASK, state);
+ 			auto made = std::make_unique<Block>();
+ 			Block& b = *made;
+ 			b.entry = state;
+@@ -316,11 +383,12 @@ namespace VU1Pipeline
+ 	static Program& GetProgram()
+ 	{
+ 		const bool flags = EmuConfig.Speedhacks.vuFlagHack;
+-		if (current && current->flagHack == flags)
++		const bool track = ImageReuseEnabled();
++		if (current && current->flagHack == flags && current->trackReads == track)
+ 			return *current;
+ 		for (auto it = programs.rbegin(); it != programs.rend(); ++it)
+ 		{
+-			if ((*it)->flagHack == flags && !std::memcmp((*it)->image.data(), VU1.Micro, VU1_PROGSIZE))
++			if ((*it)->flagHack == flags && (*it)->trackReads == track && !std::memcmp((*it)->image.data(), VU1.Micro, VU1_PROGSIZE))
+ 			{
+ 				Program& result = **it;
+ 				if (it != programs.rbegin())
+@@ -329,9 +397,26 @@ namespace VU1Pipeline
+ 				return result;
+ 			}
+ 		}
++		// A VIF upload can replace unrelated microcode. The analyzer owns a pointer
++		// to this stable image. Every cached block, link and bound remains valid
++		// when all consulted words and the whole-image branch restriction agree.
++		if (track)
++		{
++			for (auto it = programs.rbegin(); it != programs.rend(); ++it)
++			{
++				Program& old = **it;
++				if (old.flagHack != flags || !old.CanKeepBlocks(VU1.Micro))
++					continue;
++				std::memcpy(old.image.data(), VU1.Micro, old.image.size());
++				if (it != programs.rbegin())
++					std::rotate(it.base() - 1, it.base(), programs.end());
++				current = &old;
++				return old;
++			}
++		}
+ 		if (programs.size() >= 12)
+ 			programs.erase(programs.begin());
+-		current = programs.emplace_back(std::make_unique<Program>(VU1.Micro, flags)).get();
++		current = programs.emplace_back(std::make_unique<Program>(VU1.Micro, flags, track)).get();
+ 		return *current;
+ 	}
+ 	struct State

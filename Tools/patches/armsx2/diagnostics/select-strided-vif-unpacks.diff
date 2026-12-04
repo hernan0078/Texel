@@ -1,0 +1,141 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index b40664b..e345190 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -501,9 +501,12 @@ void Host::OnVMStarted()
+ {
+ }
+ 
++extern void TexelSelectStridedVif(bool tested_disc);
++
+ void Host::OnVMDestroyed()
+ {
+ 	NoJITImprovements::SetWordFetchGameEnabled(false);
++	TexelSelectStridedVif(false);
+ 	EECountedLoop::SetGameEnabled(false);
+ 	IopIdleLoop::SetGameEnabled(false);
+ #if defined(__aarch64__)
+@@ -524,6 +527,7 @@ void Host::OnGameChanged(const std::string& title, const std::string& elf_overri
+ {
+ 	const bool tested_disc = disc_serial == "SCUS-97399";
+ 	NoJITImprovements::SetWordFetchGameEnabled(tested_disc);
++	TexelSelectStridedVif(tested_disc);
+ 	EECountedLoop::SetGameEnabled(tested_disc);
+ 	IopIdleLoop::SetGameEnabled(tested_disc);
+ #if defined(__aarch64__)
+diff --git a/pcsx2/Vif_Unpack.cpp b/pcsx2/Vif_Unpack.cpp
+index 33a05e0..0434c61 100644
+--- a/pcsx2/Vif_Unpack.cpp
++++ b/pcsx2/Vif_Unpack.cpp
+@@ -452,6 +452,78 @@ static void setMasks(const vifStruct& vif, const VIFregisters& v)
+ //
+ 
+ // size - size of the packet fragment incoming from DMAC.
++#if defined(__clang__)
++namespace VifStride
++{
++	std::atomic_bool enabled{false};
++
++	template <typename Element, unsigned Components, bool AddRow>
++	static void Unpack(vifStruct& vif, VIFregisters& regs, const u8* input)
++	{
++		using Packed = Element __attribute__((ext_vector_type(4)));
++		using Words = u32 __attribute__((ext_vector_type(4)));
++		Words row{};
++		if constexpr (AddRow)
++			std::memcpy(&row, vif.MaskRow._u32, sizeof(row));
++		u8* const memory = getVUptr(1, 0);
++		u32 address = vif.tag.addr;
++		const u32 stride = regs.cycle.cl * 16u;
++		for (unsigned i = 0; i < regs.num; ++i)
++		{
++			Packed packed;
++			if constexpr (Components == 2)
++			{
++				using Pair = Element __attribute__((ext_vector_type(2)));
++				Pair pair;
++				std::memcpy(&pair, input, sizeof(pair));
++				packed = __builtin_shufflevector(pair, pair, 0, 1, 0, 1);
++			}
++			else
++			{
++				// The existing V3 unpack writes the following source element to W.
++				std::memcpy(&packed, input, sizeof(packed));
++			}
++			Words result = __builtin_convertvector(packed, Words);
++			if constexpr (AddRow)
++				result += row;
++			std::memcpy(memory + (address & 0x3ff0), &result, sizeof(result));
++			input += Components * sizeof(Element);
++			address += stride;
++		}
++		vif.tag.addr = address;
++		regs.num = 0;
++	}
++
++	template <bool AddRow>
++	static bool Try(vifStruct& vif, VIFregisters& regs, const u8* input)
++	{
++		if (vif.cl || !regs.num || regs.cycle.wl != 1 || !regs.cycle.cl)
++			return false;
++		switch (vif.cmd & 31)
++		{
++			case 5:
++				if (vif.usn) return false;
++				Unpack<s16, 2, AddRow>(vif, regs, input);
++				return true;
++			case 10:
++				if (vif.usn) return false;
++				Unpack<s8, 3, AddRow>(vif, regs, input);
++				return true;
++			case 13:
++				if (vif.usn) return false;
++				Unpack<s16, 4, AddRow>(vif, regs, input);
++				return true;
++			case 14:
++				if (!vif.usn) return false;
++				Unpack<u8, 4, AddRow>(vif, regs, input);
++				return true;
++			default:
++				return false;
++		}
++	}
++}
++#endif
++
+ template <int idx, bool doMode, bool isFill>
+ __ri void _nVifUnpackLoop(const u8* data)
+ {
+@@ -460,6 +532,14 @@ __ri void _nVifUnpackLoop(const u8* data)
+ 	VIFregisters& vifRegs = MTVU_VifXRegs;
+ 
+ 	// skipSize used for skipping writes only
++#if defined(__clang__)
++	if constexpr (idx == 1 && !isFill)
++	{
++		if (THREAD_VU1 && VifStride::enabled.load(std::memory_order_relaxed) &&
++			(!doMode || vifRegs.mode == 1) && !CanUseVifDynarec() && VifStride::Try<doMode>(vif, vifRegs, data))
++			return;
++	}
++#endif
+ 	const int skipSize = (vifRegs.cycle.cl - vifRegs.cycle.wl) * 16;
+ 
+ 	//DevCon.WriteLn("[%d][%d][%d][num=%d][upk=%d][cl=%d][bl=%d][skip=%d]", isFill, doMask, doMode, vifRegs.num, upkNum, vif.cl, blockSize, skipSize);
+@@ -524,6 +604,17 @@ __ri void _nVifUnpackLoop(const u8* data)
+ 	} while (vifRegs.num);
+ }
+ 
++void TexelSelectStridedVif(bool tested_disc)
++{
++#if defined(__clang__)
++	const char* choice = std::getenv("TEXEL_FIXED_VIF_STRIDE");
++	const bool use_stride = tested_disc && choice && std::strcmp(choice, "strided") == 0;
++	VifStride::enabled.store(use_stride, std::memory_order_relaxed);
++	if (tested_disc && choice)
++		std::fprintf(stderr, "texel-vif-stride selected=%u\n", static_cast<unsigned>(use_stride));
++#endif
++}
++
+ __fi void _nVifUnpack(int idx, const u8* data, uint mode, bool isFill)
+ {
+ 	UnpackLoopTable[idx][!!mode][isFill](data);

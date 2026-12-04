@@ -1,0 +1,132 @@
+diff --git a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceDriver.cs b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceDriver.cs
+index 067580e..9bfa40c 100644
+--- a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceDriver.cs
++++ b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceDriver.cs
+@@ -6,6 +6,8 @@ using System.Collections.Concurrent;
+ using System.Threading;
+ using System.Runtime.Versioning;
+ using Ryujinx.Audio.Backends.Apple.Native;
++using Ryujinx.Audio.Backends.Dummy;
++using Ryujinx.Common.Logging;
+ using static Ryujinx.Audio.Integration.IHardwareDeviceDriver;
+ 
+ namespace Ryujinx.Audio.Backends.Apple
+@@ -68,11 +70,17 @@ namespace Ryujinx.Audio.Backends.Apple
+                 throw new NotImplementedException("Input direction is currently not implemented on Apple backend!");
+             }
+ 
+-            AppleHardwareDeviceSession session = new(this, memoryManager, sampleFormat, sampleRate, channelCount);
+-
+-            _sessions.TryAdd(session, 0);
+-
+-            return session;
++            try
++            {
++                AppleHardwareDeviceSession session = new(this, memoryManager, sampleFormat, sampleRate, channelCount);
++                _sessions.TryAdd(session, 0);
++                return session;
++            }
++            catch (InvalidOperationException ex)
++            {
++                Logger.Warning?.Print(LogClass.Audio, $"Using silent output for this audio session. {ex.Message}");
++                return new DummyHardwareDeviceSessionOutput(this, memoryManager, sampleFormat, sampleRate, channelCount);
++            }
+         }
+ 
+         internal bool Unregister(AppleHardwareDeviceSession session)
+diff --git a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
+index 36a45cb..d64dd3b 100644
+--- a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
++++ b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
+@@ -53,7 +53,15 @@ namespace Ryujinx.Audio.Backends.Apple
+             _completionBlock = AVFoundation.CreateCompletionBlock(GCHandle.ToIntPtr(_gcHandle), _completionCallback, out _completionCallbackHandle);
+             _volume = 1f;
+ 
+-            SetupAudioEngine();
++            try
++            {
++                SetupAudioEngine();
++            }
++            catch
++            {
++                ReleaseResources();
++                throw;
++            }
+         }
+ 
+         private void SetupAudioEngine()
+@@ -79,9 +87,7 @@ namespace Ryujinx.Audio.Backends.Apple
+ 
+                 if (!AVFoundation.Start(_engine, out nint error))
+                 {
+-                    string errorMessage = error != nint.Zero ? $" Error object: 0x{error:x}." : string.Empty;
+-
+-                    throw new InvalidOperationException($"AVAudioEngine failed to start.{errorMessage}");
++                    throw new InvalidOperationException($"AVAudioEngine failed to start: {AVFoundation.ErrorDescription(error)}");
+                 }
+ 
+                 UpdateEffectiveVolume();
+@@ -274,18 +280,13 @@ namespace Ryujinx.Audio.Backends.Apple
+             }
+         }
+ 
+-        private void Dispose(bool disposing)
++        private void ReleaseResources()
+         {
+-            if (!disposing || !_driver.Unregister(this))
+-            {
+-                return;
+-            }
+-
+             lock (_lock)
+             {
+                 _disposed = true;
+ 
+-                if (_playerNode != nint.Zero)
++                if (_started && _playerNode != nint.Zero)
+                 {
+                     AVFoundation.Stop(_playerNode);
+                 }
+@@ -314,7 +315,10 @@ namespace Ryujinx.Audio.Backends.Apple
+ 
+         public override void Dispose()
+         {
+-            Dispose(true);
++            if (_driver.Unregister(this))
++            {
++                ReleaseResources();
++            }
+             GC.SuppressFinalize(this);
+         }
+     }
+diff --git a/src/Ryujinx.Audio.Backends.Apple/Native/AVFoundation.cs b/src/Ryujinx.Audio.Backends.Apple/Native/AVFoundation.cs
+index f8c57d7..5034051 100644
+--- a/src/Ryujinx.Audio.Backends.Apple/Native/AVFoundation.cs
++++ b/src/Ryujinx.Audio.Backends.Apple/Native/AVFoundation.cs
+@@ -202,6 +202,13 @@ namespace Ryujinx.Audio.Backends.Apple.Native
+             return bool_objc_msgSend_out_nint(engine, GetSelector("startAndReturnError:"), out error);
+         }
+ 
++        internal static string ErrorDescription(nint error)
++        {
++            nint description = nint_objc_msgSend(error, GetSelector("localizedDescription"));
++            nint utf8 = nint_objc_msgSend(description, GetSelector("UTF8String"));
++            return Marshal.PtrToStringUTF8(utf8) ?? "audio output unavailable";
++        }
++
+         internal static void Play(nint playerNode)
+         {
+             void_objc_msgSend(playerNode, GetSelector("play"));
+diff --git a/src/Ryujinx.Audio/Backends/Dummy/DummyHardwareDeviceSessionOutput.cs b/src/Ryujinx.Audio/Backends/Dummy/DummyHardwareDeviceSessionOutput.cs
+index 34cf653..b851e98 100644
+--- a/src/Ryujinx.Audio/Backends/Dummy/DummyHardwareDeviceSessionOutput.cs
++++ b/src/Ryujinx.Audio/Backends/Dummy/DummyHardwareDeviceSessionOutput.cs
+@@ -6,7 +6,7 @@ using System.Threading;
+ 
+ namespace Ryujinx.Audio.Backends.Dummy
+ {
+-    internal class DummyHardwareDeviceSessionOutput : HardwareDeviceSessionOutputBase
++    public class DummyHardwareDeviceSessionOutput : HardwareDeviceSessionOutputBase
+     {
+         private float _volume;
+         private readonly IHardwareDeviceDriver _manager;

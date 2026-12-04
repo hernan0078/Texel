@@ -1,0 +1,110 @@
+{
+  "features" : [
+    "refractivity",
+    "specular-location"
+  ],
+  "fill-specializations" : [
+    {
+      "value" : {
+        "linear-gradient" : [
+          "srgb:0.14118,0.08235,0.35294,1.00000",
+          "srgb:0.06275,0.04706,0.20392,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance" : "dark",
+      "value" : {
+        "linear-gradient" : [
+          "display-p3:0.03952,0.02865,0.12089,1.00000",
+          "srgb:0.03137,0.04314,0.16078,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance" : "tinted",
+      "value" : "automatic"
+    }
+  ],
+  "groups" : [
+    {
+      "blur-material" : 0,
+      "layers" : [
+        {
+          "blend-mode" : "normal",
+          "fill-specializations" : [
+            {
+              "appearance" : "dark",
+              "value" : "none"
+            }
+          ],
+          "glass" : true,
+          "image-name" : "05-floating-mint.svg",
+          "name" : "Floating texel · Mint"
+        }
+      ],
+      "lighting" : "individual",
+      "name" : "Lifted texel",
+      "refractivity" : {
+        "depth" : 0.22,
+        "enabled" : true,
+        "strength" : 0.25
+      },
+      "shadow" : {
+        "kind" : "layer-color",
+        "opacity" : 0.48
+      },
+      "specular" : "inside",
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.18
+      }
+    },
+    {
+      "blur-material" : 0,
+      "layers" : [
+        {
+          "glass" : true,
+          "image-name" : "04-front-aqua.svg",
+          "name" : "Front · Aqua"
+        },
+        {
+          "glass" : true,
+          "image-name" : "03-right-blue.svg",
+          "name" : "Right · Blue"
+        },
+        {
+          "glass" : true,
+          "image-name" : "02-left-violet.svg",
+          "name" : "Left · Violet"
+        },
+        {
+          "glass" : true,
+          "image-name" : "01-rear-indigo.svg",
+          "name" : "Rear · Indigo"
+        }
+      ],
+      "lighting" : "individual",
+      "name" : "Checkerboard",
+      "refractivity" : {
+        "depth" : 0.12,
+        "enabled" : true,
+        "strength" : 0.22
+      },
+      "shadow" : {
+        "kind" : "layer-color",
+        "opacity" : 0.18
+      },
+      "specular" : "inside",
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.055
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "squares" : [
+      "iOS"
+    ]
+  }
+}

@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.22)
+project(TexelVitaShader LANGUAGES CXX OBJC)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(vion "${TEXEL_ROOT}/Vendor/vita-vion/vita3k")
+set(deps "${TEXEL_ROOT}/Vendor/build-vita-tci")
+set(spv "${deps}/graphics/glslang/SPIRV")
+set(cross "${deps}/graphics/SPIRV-Cross")
+add_library(vita_gxp STATIC gxp_compiler.cpp ../metal/scene.m ../metal/textures.m)
+target_include_directories(vita_gxp PRIVATE "${TEXEL_ROOT}/Vendor/vita-unicorn/include")
+target_compile_options(vita_gxp PRIVATE $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+file(GLOB translator "${vion}/shader/src/*.cpp" "${vion}/shader/src/translator/*.cpp")
+target_sources(vita_gxp PRIVATE ${translator}
+    "${vion}/gxm/src/attributes.cpp" "${vion}/gxm/src/color.cpp" "${vion}/gxm/src/gxp.cpp" "${vion}/gxm/src/textures.cpp"
+    "${spv}/SpvBuilder.cpp" "${spv}/SpvPostProcess.cpp" "${spv}/doc.cpp" "${spv}/disassemble.cpp" "${spv}/InReadableOrder.cpp" "${spv}/Logger.cpp"
+    "${cross}/spirv_cross.cpp" "${cross}/spirv_cross_parsed_ir.cpp" "${cross}/spirv_parser.cpp" "${cross}/spirv_cfg.cpp" "${cross}/spirv_glsl.cpp" "${cross}/spirv_msl.cpp")
+foreach(lib IN ITEMS gxm shader mem features threads util)
+    target_include_directories(vita_gxp PUBLIC "${vion}/${lib}/include")
+endforeach()
+target_include_directories(vita_gxp PUBLIC "${deps}/headers/boost" "${deps}/headers/fmt/include" "${deps}/headers/spdlog/include" "${deps}/graphics/glslang" "${cross}")
+target_compile_definitions(vita_gxp PUBLIC SPDLOG_FMT_EXTERNAL FMT_HEADER_ONLY)

@@ -1,0 +1,196 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index b40664b..36ed14a 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -501,9 +501,12 @@ void Host::OnVMStarted()
+ {
+ }
+ 
++extern void TexelSelectPaddedStrip(bool tested_disc);
++
+ void Host::OnVMDestroyed()
+ {
+ 	NoJITImprovements::SetWordFetchGameEnabled(false);
++	TexelSelectPaddedStrip(false);
+ 	EECountedLoop::SetGameEnabled(false);
+ 	IopIdleLoop::SetGameEnabled(false);
+ #if defined(__aarch64__)
+@@ -524,6 +527,7 @@ void Host::OnGameChanged(const std::string& title, const std::string& elf_overri
+ {
+ 	const bool tested_disc = disc_serial == "SCUS-97399";
+ 	NoJITImprovements::SetWordFetchGameEnabled(tested_disc);
++	TexelSelectPaddedStrip(tested_disc);
+ 	EECountedLoop::SetGameEnabled(tested_disc);
+ 	IopIdleLoop::SetGameEnabled(tested_disc);
+ #if defined(__aarch64__)
+diff --git a/pcsx2/GS/GSRegs.h b/pcsx2/GS/GSRegs.h
+index ada1dde..08db591 100644
+--- a/pcsx2/GS/GSRegs.h
++++ b/pcsx2/GS/GSRegs.h
+@@ -78,7 +78,8 @@ enum GIF_REG_COMPLEX
+ 	GIF_REG_RGBAQXYZ2 = 0x05,
+ 	GIF_REG_UVRGBAQXYZF2 = 0x06,
+ 	GIF_REG_UVXYZF2 = 0x07,
+-	GIF_REG_COMPLEX_COUNT = 0x08,
++	GIF_REG_NOPSTQRGBAXYZ2 = 0x08,
++	GIF_REG_COMPLEX_COUNT = 0x09,
+ };
+ 
+ enum GIF_A_D_REG
+@@ -1172,6 +1173,7 @@ struct alignas(32) GIFPath
+ 		TYPE_UVRGBAQXYZF2,
+ 		// {UV, XYZF2}: Call of Duty 3's sprite stream. ST, colour and Q carried, as {UV, XYZ2}.
+ 		TYPE_UVXYZF2,
++		TYPE_NOPSTQRGBAXYZ2,
+ 	};
+ 
+ 	static_assert(TYPE_STQRGBAXYZF2 - TYPE_STQRGBAXYZF2 == GIF_REG_STQRGBAXYZF2);
+@@ -1182,6 +1184,7 @@ struct alignas(32) GIFPath
+ 	static_assert(TYPE_RGBAQXYZ2 - TYPE_STQRGBAXYZF2 == GIF_REG_RGBAQXYZ2);
+ 	static_assert(TYPE_UVRGBAQXYZF2 - TYPE_STQRGBAXYZF2 == GIF_REG_UVRGBAQXYZF2);
+ 	static_assert(TYPE_UVXYZF2 - TYPE_STQRGBAXYZF2 == GIF_REG_UVXYZF2);
++	static_assert(TYPE_NOPSTQRGBAXYZ2 - TYPE_STQRGBAXYZF2 == GIF_REG_NOPSTQRGBAXYZ2);
+ 
+ 	__forceinline void SetTag(const void* mem)
+ 	{
+diff --git a/pcsx2/GS/GSState.cpp b/pcsx2/GS/GSState.cpp
+index f9bdabe..88b89c6 100644
+--- a/pcsx2/GS/GSState.cpp
++++ b/pcsx2/GS/GSState.cpp
+@@ -18,6 +18,9 @@
+ #include "common/StringUtil.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <cstdlib>
++#include <cstring>
+ #include <cfloat>
+ #include <fstream>
+ #include <sstream>
+@@ -548,7 +551,9 @@ void GSState::SetPrimHandlers()
+ 	m_fpGIFPackedRegHandlerLayout[GIF_REG_UVRGBAQXYZF2 - 2][P] = \
+ 		LayoutHandlerOrNull<P, GSVertexKernels::PackedLayout::UvTripleXYZF2, auto_flush>(); \
+ 	m_fpGIFPackedRegHandlerLayout[GIF_REG_UVXYZF2 - 2][P] = \
+-		LayoutHandlerOrNull<P, GSVertexKernels::PackedLayout::PairUVXYZF2, auto_flush>();
++		LayoutHandlerOrNull<P, GSVertexKernels::PackedLayout::PairUVXYZF2, auto_flush>(); \
++	m_fpGIFPackedRegHandlerLayout[GIF_REG_NOPSTQRGBAXYZ2 - 2][P] = \
++		LayoutHandlerOrNull<P, GSVertexKernels::PackedLayout::NopTripleXYZ2, auto_flush>();
+ 
+ 	SetHandlerXYZ(GS_POINTLIST, true);
+ 	SetHandlerXYZ(GS_LINELIST, non_sprite_af);
+@@ -2076,6 +2081,24 @@ __inline void GSState::CheckFlushes()
+ }
+ 
+ // Deleting the NOPs from a tag's descriptor list, and recognising what is left.
++namespace
++{
++	std::atomic_bool texel_padded_strip{false};
++}
++
++void TexelSelectPaddedStrip(bool tested_disc)
++{
++#if defined(__APPLE__) && defined(ARCH_ARM64)
++	static const bool allowed = [] {
++		const char* value = std::getenv("TEXEL_GS_PADDED_STRIP");
++		return !value || std::strcmp(value, "off") != 0;
++	}();
++	texel_padded_strip.store(tested_disc && allowed, std::memory_order_relaxed);
++#else
++	(void)tested_disc;
++#endif
++}
++
+ // Declared in GSRegs.h beside GIFPath; defined here because it is out of line and
+ // SetTag is force-inlined into Transfer.
+ //
+@@ -2105,6 +2128,14 @@ __noinline bool GIFClassifyPaddedLayout(const GSVector4i& regs, u32 nreg, u32& t
+ 	// {UV, RGBAQ, XYZF2} with NOPs between is the same triple addressed by UV.
+ 	if (n == 3)
+ 	{
++		// God of War interleaves one NOP with STQ, color and an unfogged position.
++		if (nreg == 4 && desc[0] == GIF_REG_STQ && desc[1] == GIF_REG_RGBA && desc[2] == GIF_REG_XYZ2 &&
++			pos[0] == 0 && pos[1] == 2 && pos[2] == 3 && texel_padded_strip.load(std::memory_order_relaxed))
++		{
++			type = GIFPath::TYPE_NOPSTQRGBAXYZ2;
++			layout = {4, 0, 2, 3};
++			return true;
++		}
+ 		if (desc[1] != GIF_REG_RGBA || desc[2] != GIF_REG_XYZF2)
+ 			return false;
+ 		if (desc[0] == GIF_REG_STQ)
+diff --git a/pcsx2/GS/GSState.h b/pcsx2/GS/GSState.h
+index 9c49e3b..6217b82 100644
+--- a/pcsx2/GS/GSState.h
++++ b/pcsx2/GS/GSState.h
+@@ -495,7 +495,7 @@ protected:
+ 			// across the corpus; spiderman3's and stuntman's {RGBAQ, XYZ2},
+ 			// 13,560; and the UV triple, which is the whole triangle stream of
+ 			// both Baldur's Gate: Dark Alliance titles.
+-			return layout == GSVertexKernels::PackedLayout::NopTripleXYZF2 ||
++			return GSVertexKernels::LayoutIsPaddedTriple(layout) ||
+ 				   layout == GSVertexKernels::PackedLayout::PairRGBAQXYZ2 ||
+ 				   layout == GSVertexKernels::PackedLayout::UvTripleXYZF2;
+ 		}
+diff --git a/pcsx2/GS/GSVertexKick.h b/pcsx2/GS/GSVertexKick.h
+index 0547bca..888475e 100644
+--- a/pcsx2/GS/GSVertexKick.h
++++ b/pcsx2/GS/GSVertexKick.h
+@@ -200,6 +200,7 @@ namespace GSVertexKernels
+ 		PairRGBAQXYZ2,  // {RGBAQ, XYZ2}: ST carried, Q from the latch
+ 		UvTripleXYZF2,  // {UV, RGBAQ, XYZF2}, contiguous or NOP-padded: ST carried, Q from the latch
+ 		PairUVXYZF2,    // {UV, XYZF2}: ST, colour and Q carried, fog from the record
++		NopTripleXYZ2,  // {ST, NOP, RGBAQ, XYZ2}
+ 	};
+ 
+ 	constexpr bool LayoutIsXYZF2(PackedLayout l)
+@@ -207,6 +208,10 @@ namespace GSVertexKernels
+ 		return l == PackedLayout::TripleXYZF2 || l == PackedLayout::NopTripleXYZF2 ||
+ 			   l == PackedLayout::UvTripleXYZF2 || l == PackedLayout::PairUVXYZF2;
+ 	}
++	constexpr bool LayoutIsPaddedTriple(PackedLayout l)
++	{
++		return l == PackedLayout::NopTripleXYZF2 || l == PackedLayout::NopTripleXYZ2;
++	}
+ 	constexpr bool LayoutIsContiguousTriple(PackedLayout l)
+ 	{
+ 		return l == PackedLayout::TripleXYZF2 || l == PackedLayout::TripleXYZ2;
+@@ -214,7 +219,7 @@ namespace GSVertexKernels
+ 	// The {ST, RGBAQ, XYZ} triples: every field of m[0] comes from the record.
+ 	constexpr bool LayoutIsTriple(PackedLayout l)
+ 	{
+-		return LayoutIsContiguousTriple(l) || l == PackedLayout::NopTripleXYZF2;
++		return LayoutIsContiguousTriple(l) || LayoutIsPaddedTriple(l);
+ 	}
+ 	// Whether the record carries an RGBAQ descriptor beside its first one.
+ 	constexpr bool LayoutHasSeparateRgba(PackedLayout l)
+@@ -343,7 +348,7 @@ namespace GSVertexKernels
+ 
+ 			if constexpr (LayoutIsTriple(L))
+ 			{
+-				static_assert(L == PackedLayout::NopTripleXYZF2, "the contiguous triples took the branch above");
++				static_assert(LayoutIsPaddedTriple(L), "the contiguous triples took the branch above");
+ 
+ 				const GSVector4i st = GSVector4i::loadl(&rv[off_a].U64[0]);
+ 				GSVector4i q = GSVector4i::loadl(&rv[off_a].U64[1]);
+@@ -419,7 +424,7 @@ namespace GSVertexKernels
+ 			// m[0].
+ 			if constexpr (LayoutIsTriple(L))
+ 			{
+-				static_assert(L == PackedLayout::NopTripleXYZF2, "the contiguous triples took the branches above");
++				static_assert(LayoutIsPaddedTriple(L), "the contiguous triples took the branches above");
+ 
+ 				const uint8x16x2_t st_rgba = {vld1q_u8(reinterpret_cast<const u8*>(rv + off_a)),
+ 					vld1q_u8(reinterpret_cast<const u8*>(rv + LayoutOffRgba<L>(off)))};
+diff --git a/pcsx2/GS/GSVertexKickKernel.h b/pcsx2/GS/GSVertexKickKernel.h
+index a5852b6..ea8a78b 100644
+--- a/pcsx2/GS/GSVertexKickKernel.h
++++ b/pcsx2/GS/GSVertexKickKernel.h
+@@ -705,7 +705,7 @@ namespace GSVertexKickKernel
+ 				const uint8x16x2_t st_rgba = {ld(off_a), ld(off_c)};
+ 				uint32x4_t v0 = vreinterpretq_u32_u8(vqtbl2q_u8(st_rgba, pat_m0));
+ 				v0 = vbslq_u32(Unfolded(vceqzq_u32(v0)), q_min, v0);
+-				if constexpr (layout == PackedLayout::NopTripleXYZF2)
++				if constexpr (LayoutIsPaddedTriple(layout))
+ 				{
+ 					// FCMEQ of a lane with itself is false only for a NaN.
+ 					const float32x4_t f = vreinterpretq_f32_u32(v0);

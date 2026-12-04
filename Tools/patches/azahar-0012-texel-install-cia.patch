@@ -1,0 +1,44 @@
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -888,3 +888,34 @@
+     if (Core::System::GetInstance().IsPoweredOn())
+         Core::System::GetInstance().CheatEngine().AddCheat(slot);
+ }
++
++// Texel: install a decrypted .cia (game update or DLC) into the virtual SD card without loading a game, the same
++// way Azahar's own "Install CIA" menu does. `user_dir` is the folder the core uses as its user directory
++// (<system dir>/Azahar/). Returns Service::AM::InstallStatus as an int: 0 success, 1 can't open, 2 not found,
++// 3 aborted, 4 invalid, 5 encrypted. `progress` (may be null) gets bytes written and total bytes.
++#include "core/hle/service/am/am.h"
++extern "C" __attribute__((visibility("default"))) int texel_azahar_install_cia(
++    const char* user_dir, const char* cia_path, void (*progress)(void* context, uint64_t done, uint64_t total),
++    void* context) {
++    if (!user_dir || !cia_path)
++        return static_cast<int>(Service::AM::InstallStatus::ErrorFileNotFound);
++    std::string dir = user_dir;
++    if (!dir.ends_with("/"))
++        dir += "/";
++    FileUtil::CreateDir(dir);
++    FileUtil::SetUserPath(dir);
++    // SetUserPath only fills the sub-folders the first time it runs in a process (it emplaces them), so name the
++    // virtual SD card, NAND and sysdata folders explicitly.
++    for (const auto& [kind, name] : {std::pair{FileUtil::UserPath::SDMCDir, "sdmc"},
++                                     std::pair{FileUtil::UserPath::NANDDir, "nand"},
++                                     std::pair{FileUtil::UserPath::SysDataDir, "sysdata"}}) {
++        FileUtil::CreateFullPath(dir + name + "/");
++        FileUtil::UpdateUserPath(kind, dir + name);
++    }
++    std::function<Service::AM::ProgressCallback> callback;
++    if (progress)
++        callback = [progress, context](std::size_t done, std::size_t total) {
++            progress(context, static_cast<uint64_t>(done), static_cast<uint64_t>(total));
++        };
++    return static_cast<int>(Service::AM::InstallCIA(cia_path, std::move(callback)));
++}
+--- a/src/citra_libretro/libretro.osx.def
++++ b/src/citra_libretro/libretro.osx.def
+@@ -27,3 +27,4 @@
+ _retro_get_memory_size
+ _retro_texel_get_3ds_title_id
+ _retro_texel_get_3ds_screen_rects
++_texel_azahar_install_cia

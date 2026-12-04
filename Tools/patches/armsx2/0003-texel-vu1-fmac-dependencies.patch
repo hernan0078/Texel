@@ -1,0 +1,302 @@
+diff --git a/pcsx2/VU1microInterp.cpp b/pcsx2/VU1microInterp.cpp
+index e2868e5..673f4a4 100644
+--- a/pcsx2/VU1microInterp.cpp
++++ b/pcsx2/VU1microInterp.cpp
+@@ -16,12 +16,6 @@
+ #include <cstdlib>
+ #include <cstring>
+ 
+-#if defined(__aarch64__)
+-#include <arm_neon.h>
+-#else
+-#error "VU1Fast uses NEON"
+-#endif
+-
+ extern void _vuFlushAll(VURegs* VU);
+ extern void _vuXGKICKFlush(VURegs* VU);
+ 
+@@ -315,12 +309,9 @@ void vu1Exec(VURegs* VU)
+ //    the register reads that can stall, the pipeline writes, the I/E/D/T bits and the upper/lower
+ //    same-register write rules). A record is checked against the two instruction words before use,
+ //    so a new micro upload (MTVU_VU_WRITE_MICRO, VIF MPG, Clear) just decodes the pair again.
+-//  * The FMAC/IALU stall search over the pipeline rings is replaced by ready-time tables (the cycle
+-//    each VF component / VI register becomes readable), so a stall check is a handful of max().
+-//  * The ring buffers (fmac/fdiv/efu/ialu in VURegs) are still kept exactly as _vu1Exec keeps them:
+-//    they carry the delayed MAC/status/clip flags, Q and P, and stay valid for save states, the
+-//    end-of-program flush and the classic path. The ready-time tables are rebuilt from them on every
+-//    Execute, so nothing that touches the rings outside this loop can leave them stale.
++//  * A VF result takes four issue cycles. Cache the distance to the youngest matching writer in
++//    the three preceding pairs. A changed branch path or a micro upload changes the history key.
++//    The architectural rings still carry delayed MAC/status/clip, Q, P and VI into save states.
+ //
+ // TEXEL_VU1_INTERP=classic in the environment selects the original _vu1Exec path (and the scalar
+ // FMAC lane code in VUops.cpp) for comparison.
+@@ -346,6 +337,9 @@ namespace VU1Fast
+ 	struct Pair
+ 	{
+ 		u64 words;
++		u64 previousWrites; // Last three pairs' VF destinations when writerDistance was computed.
++		u32 writes;
++		u8 writerDistance;
+ 		FnPtr_VuVoid upper;
+ 		FnPtr_VuVoid lower;
+ 		u32 ucode;
+@@ -355,9 +349,9 @@ namespace VU1Fast
+ 		u16 viRead;       // VI 1..15 the lower op reads (an ILW in flight stalls it)
+ 		u16 viWrite;      // VI an ILW/ILWR writes
+ 		u8 lcycles;       // FDIV/EFU/IALU latency
+-		u8 nrd;           // number of VF reads in rdReg/rdMask (the rest are VF0 with no lanes)
++		u8 nrd;           // number of VF reads in rdReg/rdMask
+ 		u8 rdReg[4];      // VF reads that wait for an FMAC write: register
+-		u8 rdMask[4];     // and its lanes (bit c = component c of the ready table)
++		u8 rdMask[4];     // and the components it reads, in xyzw instruction order
+ 		u8 uw, uwm;       // upper FMAC write: register, xyzw
+ 		u8 lw, lwm;       // lower FMAC write
+ 		u8 discard;       // upper and lower write the same VF / the clip flag: the lower op is dropped
+@@ -367,24 +361,17 @@ namespace VU1Fast
+ 	};
+ 
+ 	static Pair s_pairs[VU1_PROGSIZE / 8];
+-	// Cycle each VF component can be read again, relative to s_base (the cycle count at Execute entry,
+-	// so a u32 is plenty for one Execute). Row 0 is never written (VF0 has no pending writes) and is
+-	// what unused read slots read; row kNoWrite is where a pair with no FMAC write stores, and is
+-	// never read. Keeping the two apart matters: a store to a row the next pair reads makes that read
+-	// wait for it, which chained every pair's stall check to the one before.
+-	static constexpr u32 kNoWrite = 32;
+-	alignas(16) static u32 s_vfReady[33][4];
+-	static u64 s_base;
+ 	static u64 s_viReady[16];
+ 	static u32 s_viPending;
+ 
+-	// Lane mask for a ready-table xyzw field: bit c selects lane c.
+-	alignas(16) static const u32 kCompMask[16][4] = {
+-		{0, 0, 0, 0}, {~0u, 0, 0, 0}, {0, ~0u, 0, 0}, {~0u, ~0u, 0, 0},
+-		{0, 0, ~0u, 0}, {~0u, 0, ~0u, 0}, {0, ~0u, ~0u, 0}, {~0u, ~0u, ~0u, 0},
+-		{0, 0, 0, ~0u}, {~0u, 0, 0, ~0u}, {0, ~0u, 0, ~0u}, {~0u, ~0u, 0, ~0u},
+-		{0, 0, ~0u, ~0u}, {~0u, 0, ~0u, ~0u}, {0, ~0u, ~0u, ~0u}, {~0u, ~0u, ~0u, ~0u},
+-	};
++	// One destination is five register bits and four component bits. Both halves can write.
++	static constexpr unsigned DestBits = 9, PairBits = 2 * DestBits;
++	static constexpr u64 HistoryMask = (u64{1} << (3 * PairBits)) - 1;
++
++	static __fi u32 PackWrites(u32 upper, u32 upperMask, u32 lower, u32 lowerMask)
++	{
++		return (upper << 4 | upperMask) | ((lower << 4 | lowerMask) << DestBits);
++	}
+ 
+ 	static bool InitEnabled()
+ 	{
+@@ -411,8 +398,6 @@ namespace VU1Fast
+ 		}
+ 
+ 		p = Pair{};
+-		p.uw = kNoWrite;
+-		p.lw = kNoWrite;
+ 		p.words = words;
+ 		p.ucode = upper;
+ 		p.lcode = lower;
+@@ -439,7 +424,7 @@ namespace VU1Fast
+ 			addRead(u.VFread0, u.VFr0xyzw);
+ 			addRead(u.VFread1, u.VFr1xyzw);
+ 			b |= kFmac;
+-			p.uw = u.VFwrite ? u.VFwrite : kNoWrite;
++			p.uw = u.VFwrite;
+ 			p.uwm = u.VFwrite ? (u.VFwxyzw & 0xF) : 0;
+ 			p.flagreg = u.VIwrite;
+ 		}
+@@ -454,7 +439,7 @@ namespace VU1Fast
+ 			if (l.pipe == VUPIPE_FMAC)
+ 			{
+ 				b |= kFmac;
+-				p.lw = l.VFwrite ? l.VFwrite : kNoWrite;
++				p.lw = l.VFwrite;
+ 				p.lwm = l.VFwrite ? (l.VFwxyzw & 0xF) : 0;
+ 				p.flagreg |= l.VIwrite;
+ 			}
+@@ -502,34 +487,73 @@ namespace VU1Fast
+ 		}
+ 
+ 		p.bits = b;
++		p.writes = PackWrites(p.uw, p.uwm, p.lw, p.lwm);
+ 		p.valid = true;
+ 	}
+ 
+-	static __fi void MarkVF(u32 reg, u32 xyzw, u64 ready)
++	// Matches only the components this particular pair reads. The newest match has the latest
++	// writeback, since every VF producer has the same four-cycle latency.
++	static __noinline void FindWriter(Pair& p, u64 history)
+ 	{
+-		if (reg == 0 || reg >= 32 || ready <= s_base)
+-			return;
+-		const u32 rel = (u32)std::min<u64>(ready - s_base, 0xFFFFFFFFu);
+-		u32* r = s_vfReady[reg];
+-		for (int c = 0; c < 4; c++)
+-			if ((xyzw & (1u << c)) && r[c] < rel)
+-				r[c] = rel;
++		p.previousWrites = history;
++		p.writerDistance = 0;
++		for (unsigned distance = 1; distance <= 3 && history; ++distance, history >>= PairBits)
++		{
++			const u32 upper = history & 0x1FF;
++			const u32 lower = (history >> DestBits) & 0x1FF;
++			for (unsigned i = 0; i < p.nrd; ++i)
++			{
++				if (((upper >> 4) == p.rdReg[i] && (upper & p.rdMask[i])) ||
++					((lower >> 4) == p.rdReg[i] && (lower & p.rdMask[i])))
++				{
++					p.writerDistance = distance;
++					return;
++				}
++			}
++		}
+ 	}
+ 
+-	// Rebuild the ready-time tables from the pipeline rings.
++	struct RecentWrites
++	{
++		u64 history = 0;
++		u64 ready[4] = {};
++		unsigned next = 0;
++
++		void Restore(const VURegs& VU)
++		{
++			// Treat idle cycles before Execute entry as pairs with no writes. The original rings
++			// provide all producers which could still cause a stall on the next issue.
++			for (u32 n = 0, i = VU.fmacreadpos; n < VU.fmaccount && n < 4; ++n, i = (i + 1) & 3)
++			{
++				const fmacPipe& f = VU.fmac[i];
++				const u64 age = VU.cycle - f.sCycle;
++				if (age >= 3)
++					continue;
++				history |= u64{PackWrites(f.regupper, f.xyzwupper, f.reglower, f.xyzwlower)} << (age * PairBits);
++				ready[3 - age] = f.sCycle + f.Cycle;
++			}
++		}
++
++		__fi u64 IssueCycle(Pair& p, u64 cycle) const
++		{
++			if (p.previousWrites != history) [[unlikely]]
++				FindWriter(p, history);
++			// Distance zero selects the slot from four instructions ago. It is already ready.
++			return std::max(cycle, ready[(next - p.writerDistance) & 3]);
++		}
++
++		__fi void Record(const Pair& p, u64 cycle)
++		{
++			history = ((history << PairBits) | p.writes) & HistoryMask;
++			ready[next] = cycle + 4;
++			next = (next + 1) & 3;
++		}
++	};
++
+ 	static void SyncFromPipes(VURegs& VU)
+ 	{
+-		s_base = VU.cycle;
+-		std::memset(s_vfReady, 0, sizeof(s_vfReady));
+ 		std::memset(s_viReady, 0, sizeof(s_viReady));
+ 		s_viPending = 0;
+-		for (u32 n = 0, i = VU.fmacreadpos; n < VU.fmaccount && n < 4; n++, i = (i + 1) & 3)
+-		{
+-			const fmacPipe& f = VU.fmac[i];
+-			const u64 ready = f.sCycle + f.Cycle;
+-			MarkVF(f.regupper, f.xyzwupper, ready);
+-			MarkVF(f.reglower, f.xyzwlower, ready);
+-		}
+ 		for (u32 n = 0, i = VU.ialureadpos; n < VU.ialucount && n < 4; n++, i = (i + 1) & 3)
+ 		{
+ 			const ialuPipe& a = VU.ialu[i];
+@@ -726,7 +750,7 @@ namespace VU1Fast
+ 	}
+ 
+ 	// One instruction pair, as _vu1Exec (h.cycle already counts this pair).
+-	static __fi void Step(VURegs& VU, Hot& h)
++	static __fi void Step(VURegs& VU, Hot& h, RecentWrites& recent)
+ 	{
+ 		const u32 pc = h.pc;
+ 		const u32* ptr = (const u32*)&VU.Micro[pc];
+@@ -747,17 +771,7 @@ namespace VU1Fast
+ 
+ 		// Stalls (_vuTestUpperStalls / _vuTestLowerStalls): every rule is "wait until X is ready", so
+ 		// the order does not matter.
+-		u64 c;
+-		{
+-			// Unused read slots are VF0 with no lanes, so all four are checked without branches.
+-			// The current cycle joins in the integer max, which keeps the vector part off the chain from one
+-			// pair's cycle count to the next.
+-			uint32x4_t m = vandq_u32(vld1q_u32(s_vfReady[p.rdReg[0]]), vld1q_u32(kCompMask[p.rdMask[0]]));
+-			for (u32 i = 1; i < 4; i++)
+-				m = vmaxq_u32(m, vandq_u32(vld1q_u32(s_vfReady[p.rdReg[i]]), vld1q_u32(kCompMask[p.rdMask[i]])));
+-			const u64 ready = s_base + vmaxvq_u32(m);
+-			c = ready > h.cycle ? ready : h.cycle;
+-		}
++		u64 c = recent.IssueCycle(p, h.cycle);
+ 		if (b & (kFdivWait | kEfuWait)) [[unlikely]]
+ 		{
+ 			if ((b & kFdivWait) && VU.fdiv.enable)
+@@ -819,9 +833,9 @@ namespace VU1Fast
+ 		if (b & kFmac)
+ 		{
+ 			fmacPipe& f = VU.fmac[h.fmacWrite];
+-			f.regupper = p.uw == kNoWrite ? 0 : p.uw;
++			f.regupper = p.uw;
+ 			f.xyzwupper = p.uwm;
+-			f.reglower = p.lw == kNoWrite ? 0 : p.lw;
++			f.reglower = p.lw;
+ 			f.xyzwlower = p.lwm;
+ 			f.flagreg = (int)p.flagreg;
+ 			f.sCycle = h.cycle;
+@@ -831,26 +845,8 @@ namespace VU1Fast
+ 			f.clipflag = VU.clipflag;
+ 			h.fmacCount++;
+ 			h.fmacWrite = (h.fmacWrite + 1) & 3;
+-			// A full xyzw write is a plain store; a partial one keeps the other lanes. A pair with no write
+-			// skips it, so no row is rewritten pair after pair (each rewrite would wait for the last).
+-			const uint32x4_t ready = vdupq_n_u32((u32)(h.cycle - s_base) + 4);
+-			if (p.uwm)
+-			{
+-				u32* ru = s_vfReady[p.uw];
+-				if (p.uwm == 0xF)
+-					vst1q_u32(ru, ready);
+-				else
+-					vst1q_u32(ru, vbslq_u32(vld1q_u32(kCompMask[p.uwm]), ready, vld1q_u32(ru)));
+-			}
+-			if (p.lwm)
+-			{
+-				u32* rl = s_vfReady[p.lw];
+-				if (p.lwm == 0xF)
+-					vst1q_u32(rl, ready);
+-				else
+-					vst1q_u32(rl, vbslq_u32(vld1q_u32(kCompMask[p.lwm]), ready, vld1q_u32(rl)));
+-			}
+ 		}
++		recent.Record(p, h.cycle);
+ 		if (b & (kFdivAdd | kEfuAdd | kIaluAdd)) [[unlikely]]
+ 		{
+ 			if (b & kFdivAdd)
+@@ -919,6 +915,8 @@ namespace VU1Fast
+ 	{
+ 		VURegs& VU = VU1;
+ 		SyncFromPipes(VU);
++		RecentWrites recent;
++		recent.Restore(VU);
+ 		Hot h;
+ 		h.Load(VU);
+ 		while ((h.cycle - startcycles) < cycles)
+@@ -935,7 +933,7 @@ namespace VU1Fast
+ 			h.pc &= VU1_PROGMASK;
+ 			h.cycle++;
+ 			// After a threaded end, s_mtvuRunning is clear and the check above stops the loop.
+-			Step(VU, h);
++			Step(VU, h, recent);
+ 		}
+ 		h.Store(VU);
+ 	}
+@@ -1002,7 +1000,7 @@ void InterpVU1::Execute(u32 cycles)
+ 		s_mtvuStopIsInterrupt = false;
+ 	}
+ 
+-	if (VU1Fast::s_enabled)
++	if (threaded && VU1Fast::s_enabled)
+ 	{
+ 		VU1Fast::Execute(cycles, startcycles, threaded);
+ 		VU1.VI[REG_TPC].UL >>= 3;

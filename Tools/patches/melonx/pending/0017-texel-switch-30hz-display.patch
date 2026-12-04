@@ -1,0 +1,33 @@
+From: Texel
+Subject: [PATCH] Texel Switch: optional 30 Hz display (TEXEL_SWITCH_FPS=30)
+
+On a fanless phone the game's main thread and its audio mixer each need a whole performance core; once the
+phone is hot Hollow Knight's King's Pass wanders between 26 and 32 fps. With TEXEL_SWITCH_FPS=30 the emulated
+display runs at 30 Hz (VSyncMode.Custom, interval 30). Games that time play from the clock (Unity, Hollow Knight)
+draw a steady 30 at normal speed for about half the work. Texel sets it per game; unset keeps 60 Hz.
+---
+diff --git a/src/Texel.Switch/Core.cs b/src/Texel.Switch/Core.cs
+index c54e376..f269eb1 100644
+--- a/src/Texel.Switch/Core.cs
++++ b/src/Texel.Switch/Core.cs
+@@ -131,14 +131,18 @@ namespace Texel.SwitchCore
+                 GraphicsConfig.EnableShaderCache = false;
+                 GraphicsConfig.EnableMacroHLE = true;
+                 GraphicsConfig.EnableMacroJit = false;
++                // Texel: TEXEL_SWITCH_FPS=30 runs the console's display at 30 Hz instead of 60. Games that time their
++                // play from the clock (most Unity games, Hollow Knight among them) then draw at a steady 30 at normal
++                // speed for about half the CPU work, which keeps a fanless phone cool. Any other value keeps 60.
++                bool halfRate = System.Environment.GetEnvironmentVariable("TEXEL_SWITCH_FPS") == "30";
+                 using var vk = new Vk(new DefaultNativeContext(vulkanLibrary));
+                 var renderer = new VulkanRenderer(vk, (instance, api) => CreateSurface(instance, api, layer),
+                     () => ["VK_KHR_surface", "VK_EXT_metal_surface"], string.Empty);
+                 var config = new HleConfiguration(MemoryConfiguration.MemoryConfiguration4GiB,
+-                    SystemLanguage.AmericanEnglish, RegionCode.USA, VSyncMode.Switch, false, false, 100, false,
++                    SystemLanguage.AmericanEnglish, RegionCode.USA, halfRate ? VSyncMode.Custom : VSyncMode.Switch, false, false, 100, false,
+                     IntegrityCheckLevel.ErrorOnInvalid, 0, 0, "UTC", MemoryManagerMode.SoftwarePageTable, false,
+                     AspectRatio.Fixed16x9, 1, false, string.Empty, MultiplayerMode.Disabled, true, string.Empty,
+-                    string.Empty, false, 0, false, 60)
++                    string.Empty, false, 0, false, halfRate ? 30 : 60)
+                     .Configure(_fs, _horizon, _content, _accounts, new UserChannelPersistence(),
+                                renderer, new AppleHardwareDeviceDriver(), null);
+                 using var borrowedRam = ram != 0 ? new MemoryBlock(ram, ramSize)

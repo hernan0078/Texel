@@ -1,0 +1,316 @@
+diff --git a/src/input/InputManager.cpp b/src/input/InputManager.cpp
+index f849c7eb..81a9a89a 100644
+--- a/src/input/InputManager.cpp
++++ b/src/input/InputManager.cpp
+@@ -236,6 +236,24 @@ static void apply_default_gc_mappings(EmulatedControllerPtr& emulated,
+     }
+ }
+ 
++// Texel's local seats have fixed WPAD channels, including holes after hot-unplug.
++static std::array<EmulatedControllerPtr, 4> s_iosProControllers{};
++
++void InputManager::set_ios_pro_controller(size_t channel, const std::shared_ptr<ControllerBase>& device)
++{
++    if (channel >= s_iosProControllers.size()) return;
++    std::scoped_lock configuration_lock(m_gc_configuration_mutex);
++    EmulatedControllerPtr controller;
++    if (device)
++    {
++        controller = std::make_shared<ProController>(channel + 1);
++        controller->add_controller(device);
++        apply_default_gc_mappings(controller, device);
++    }
++    std::scoped_lock lock(m_mutex);
++    m_wpad[channel] = s_iosProControllers[channel] = std::move(controller);
++}
++
+ void InputManager::load_gc_controllers()
+ {
+     std::scoped_lock configuration_lock(m_gc_configuration_mutex);
+@@ -296,6 +314,8 @@ void InputManager::load_gc_controllers()
+     }
+     {
+         std::scoped_lock lock(m_mutex);
++        for (size_t i = 0; i < s_iosProControllers.size(); ++i)
++            if (s_iosProControllers[i]) next_wpad[i] = s_iosProControllers[i];
+         m_vpad.swap(next_vpad);
+         m_wpad.swap(next_wpad);
+     }
+diff --git a/src/input/InputManager.h b/src/input/InputManager.h
+index dd4ab505..eb0819f5 100644
+--- a/src/input/InputManager.h
++++ b/src/input/InputManager.h
+@@ -39,6 +39,9 @@ public:
+ 	void load() noexcept;
+ 	bool load(size_t player_index, std::string_view filename = {});
+     void load_gc_controllers();
++#if BOOST_OS_IOS
++    void set_ios_pro_controller(size_t channel, const std::shared_ptr<ControllerBase>& device);
++#endif
+ 
+ 
+ 	bool migrate_config(const fs::path& file_path);
+diff --git a/src/ios/Bridge/CemuBridge.h b/src/ios/Bridge/CemuBridge.h
+index 739fbeba..85299cbd 100644
+--- a/src/ios/Bridge/CemuBridge.h
++++ b/src/ios/Bridge/CemuBridge.h
+@@ -1107,6 +1107,14 @@ const char* cemu_bridge_crash_log_path(void);
+ /// cemu_bridge_initialize() has run.
+ void cemu_bridge_refresh_input_devices(void);
+ 
++/// Assign the GamePad or an independent Wii U Pro Controller (KPAD channel 0–3).
++/// Pass an Apple GCController object or NULL to disconnect. Call on the main thread.
++void cemu_bridge_set_gamepad_controller(void* controller);
++void cemu_bridge_set_pro_controller(uint32_t channel, void* controller);
++void cemu_bridge_set_pro_controllers_paused(bool paused);
++/// Sample assigned Apple controllers on the main thread even if their profile sent no change event.
++void cemu_bridge_poll_controllers(void);
++
+ /// A button on player 1's emulated Wii U GamePad, as the iOS app names it.
+ ///
+ /// Deliberately its own enum rather than VPADController::ButtonId. These values are
+diff --git a/src/ios/Bridge/CemuBridge.mm b/src/ios/Bridge/CemuBridge.mm
+index 5a01c287..3430875f 100644
+--- a/src/ios/Bridge/CemuBridge.mm
++++ b/src/ios/Bridge/CemuBridge.mm
+@@ -80,6 +80,7 @@
+ #include "input/api/iOS/GCControllerProvider.h"
+ #include "input/emulated/EmulatedController.h"
+ #include "input/emulated/VPADController.h"
++#include "input/api/iOS/GCController.h"
+ #include "input/InputManager.h"
+ #include "util/crypto/aes128.h"
+ 
+@@ -1960,6 +1961,19 @@ bool ios_touch_release_due(int bit, std::chrono::steady_clock::time_point now)
+ 
+     void* g_inputHandle = nullptr;
+     GCController* g_boundController = nil;
++    bool g_gamePadAssigned = false;
++    std::optional<GCBridgeControllerState> g_lastPolledGamePad;
++    bool g_lastPolledHome = false;
++    struct ProSeat
++    {
++        GCController* device = nil; // Assigned on the main thread.
++        GCBridgeControllerState state{};
++        uint32_t suppressed = 0;
++        uint64_t generation = 0;
++    };
++    std::array<ProSeat, 4> g_proSeats{};
++    std::mutex g_proMutex;
++    bool g_proPaused = false;
+     bool g_homeWarned = false;
+ 
+     // The controller's own HOME / guide button and the app's menus. HOME never reaches the game (the core's GamePad
+@@ -2065,7 +2079,7 @@ GCBridgeMotionState ios_poll_motion(void* context)
+         return s;
+     }
+ 
+-    void ios_update_physical(GCExtendedGamepad* pad)
++    GCBridgeControllerState ios_physical_snapshot(GCExtendedGamepad* pad)
+     {
+         uint32_t buttons = 0;
+         auto bit = [&](BOOL pressed, int b) { if (pressed) buttons |= (1u << b); };
+@@ -2086,10 +2100,24 @@ void ios_update_physical(GCExtendedGamepad* pad)
+         bit(pad.dpad.left.isPressed, kBitLeft);
+         bit(pad.dpad.right.isPressed, kBitRight);
+ 
++        return {buttons, {pad.leftThumbstick.xAxis.value, pad.leftThumbstick.yAxis.value},
++                {pad.rightThumbstick.xAxis.value, pad.rightThumbstick.yAxis.value}, pad.leftTrigger.value, pad.rightTrigger.value};
++    }
++
++    bool ios_same_snapshot(const GCBridgeControllerState& a, const GCBridgeControllerState& b)
++    {
++        return a.buttons == b.buttons && a.leftStick.x == b.leftStick.x && a.leftStick.y == b.leftStick.y &&
++            a.rightStick.x == b.rightStick.x && a.rightStick.y == b.rightStick.y &&
++            a.leftTrigger == b.leftTrigger && a.rightTrigger == b.rightTrigger;
++    }
++
++    void ios_update_physical(GCExtendedGamepad* pad, const GCBridgeControllerState& snapshot)
++    {
++        const auto buttons = snapshot.buttons;
+         // What the app's menus see. Tracked on every update, capture or not, so turning capture on while a button is
+         // held does not report that button as a fresh press.
+         const bool capture = g_menuCapture.load();
+-        const float stickY = pad.leftThumbstick.yAxis.value;
++        const float stickY = snapshot.leftStick.y;
+         uint32_t menuNow = 0;
+         if (pad.dpad.up.isPressed || stickY > kMenuStickThreshold) menuNow |= kMenuUp;
+         if (pad.dpad.down.isPressed || stickY < -kMenuStickThreshold) menuNow |= kMenuDown;
+@@ -2114,10 +2142,10 @@ void ios_update_physical(GCExtendedGamepad* pad)
+             {
+                 g_physicalSuppress &= buttons;
+                 g_physicalButtons = buttons & ~g_physicalSuppress;
+-                g_physicalSticks[0] = GCBridgeVec2{pad.leftThumbstick.xAxis.value, pad.leftThumbstick.yAxis.value};
+-                g_physicalSticks[1] = GCBridgeVec2{pad.rightThumbstick.xAxis.value, pad.rightThumbstick.yAxis.value};
+-                g_physicalTriggers[0] = (g_physicalSuppress & (1u << kBitZL)) ? 0.0f : pad.leftTrigger.value;
+-                g_physicalTriggers[1] = (g_physicalSuppress & (1u << kBitZR)) ? 0.0f : pad.rightTrigger.value;
++                g_physicalSticks[0] = snapshot.leftStick;
++                g_physicalSticks[1] = snapshot.rightStick;
++                g_physicalTriggers[0] = (g_physicalSuppress & (1u << kBitZL)) ? 0.0f : snapshot.leftTrigger;
++                g_physicalTriggers[1] = (g_physicalSuppress & (1u << kBitZR)) ? 0.0f : snapshot.rightTrigger;
+             }
+         }
+ 
+@@ -2135,8 +2163,14 @@ void ios_update_physical(GCExtendedGamepad* pad)
+         }
+     }
+ 
++    void ios_update_physical(GCExtendedGamepad* pad)
++    {
++        ios_update_physical(pad, ios_physical_snapshot(pad));
++    }
++
+     void ios_clear_physical()
+     {
++        g_lastPolledGamePad.reset();
+         g_menuHeld = 0;
+         g_homeHeld = false;
+         std::lock_guard lock(g_inputMutex);
+@@ -2147,29 +2181,47 @@ void ios_clear_physical()
+     }
+ 
+     // Main thread only - GameController objects are not thread-safe.
++    void ios_bind_gamepad(GCController* controller)
++    {
++        GCExtendedGamepad* pad = controller.extendedGamepad;
++        if (!pad) return;
++        g_boundController = controller;
++        // HOME is the app's while a game is up (it opens the in-game menu). Left alone, iOS keeps the button for
++        // itself and the app never hears it.
++        if (pad.buttonHome)
++            pad.buttonHome.preferredSystemGestureState = GCSystemGestureStateDisabled;
++        pad.valueChangedHandler = ^(GCExtendedGamepad* gamepad, GCControllerElement* element) {
++            (void)element;
++            ios_update_physical(gamepad);
++        };
++        ios_update_physical(pad);
++        cemuLog_log(LogType::Force, "iOS input: physical controller bound to the GamePad: {}",
++            controller.vendorName ? controller.vendorName.UTF8String : "MFi controller");
++    }
++
+     void ios_bind_first_controller()
+     {
+-        if (g_boundController)
+-            return;
++        if (g_boundController || g_gamePadAssigned) return;
+         for (GCController* controller in [GCController controllers])
+-        {
+-            GCExtendedGamepad* pad = controller.extendedGamepad;
+-            if (!pad)
+-                continue;
+-            g_boundController = controller;
+-            // HOME is the app's while a game is up (it opens the in-game menu). Left alone, iOS keeps the button for
+-            // itself and the app never hears it.
+-            if (pad.buttonHome)
+-                pad.buttonHome.preferredSystemGestureState = GCSystemGestureStateDisabled;
+-            pad.valueChangedHandler = ^(GCExtendedGamepad* gamepad, GCControllerElement* element) {
+-                (void)element;
+-                ios_update_physical(gamepad);
+-            };
+-            ios_update_physical(pad);
+-            cemuLog_log(LogType::Force, "iOS input: physical controller bound to the GamePad: {}",
+-                controller.vendorName ? controller.vendorName.UTF8String : "MFi controller");
+-            return;
+-        }
++            if (controller.extendedGamepad) { ios_bind_gamepad(controller); return; }
++    }
++
++    void ios_update_pro_sample(uint32_t channel, uint64_t generation, const GCBridgeControllerState& sample)
++    {
++        std::lock_guard lock(g_proMutex);
++        auto& seat = g_proSeats[channel];
++        if (seat.generation != generation || ios_same_snapshot(seat.state, sample)) return;
++        seat.state = sample;
++        seat.suppressed &= sample.buttons;
++    }
++
++    GCBridgeControllerState ios_poll_pro(void* context)
++    {
++        auto& seat = *static_cast<ProSeat*>(context);
++        std::lock_guard lock(g_proMutex);
++        auto sample = seat.state;
++        sample.buttons &= ~seat.suppressed;
++        return g_proPaused ? GCBridgeControllerState{} : sample;
+     }
+ 
+     void ios_input_start()
+@@ -4369,6 +4421,79 @@ void cemu_bridge_set_menu_capture(bool capture) {
+     });
+ }
+ 
++void cemu_bridge_set_gamepad_controller(void* object)
++{
++    GCController* controller = (__bridge GCController*)object;
++    g_gamePadAssigned = true;
++    if (g_boundController == controller) return;
++    g_boundController.extendedGamepad.valueChangedHandler = nil;
++    g_boundController = nil;
++    ios_clear_physical();
++    ios_bind_gamepad(controller);
++}
++
++void cemu_bridge_set_pro_controller(uint32_t channel, void* object)
++{
++    if (channel >= g_proSeats.size()) return;
++    auto& seat = g_proSeats[channel];
++    GCController* controller = (__bridge GCController*)object;
++    if (seat.device == controller) return;
++    seat.device.extendedGamepad.valueChangedHandler = nil;
++    seat.device = controller;
++    GCExtendedGamepad* pad = controller.extendedGamepad;
++    uint64_t generation;
++    {
++        std::lock_guard lock(g_proMutex);
++        generation = ++seat.generation;
++        seat.state = pad ? ios_physical_snapshot(pad) : GCBridgeControllerState{};
++        seat.suppressed = g_proPaused ? seat.state.buttons : 0;
++    }
++    std::shared_ptr<GCControllerDevice> device;
++    if (pad)
++    {
++        GCBridgeControllerDesc desc{};
++        desc.context = &seat;
++        desc.controllerType = EmulatedController::Type::Pro;
++        desc.poll_state = ios_poll_pro;
++        device = std::make_shared<GCControllerDevice>(channel + 1, "Wii U Pro Controller", desc);
++        pad.valueChangedHandler = ^(GCExtendedGamepad* gamepad, GCControllerElement*) {
++            ios_update_pro_sample(channel, generation, ios_physical_snapshot(gamepad));
++        };
++    }
++    InputManager::instance().set_ios_pro_controller(channel, device);
++}
++
++void cemu_bridge_poll_controllers(void)
++{
++    if (auto pad = g_boundController.extendedGamepad)
++    {
++        const auto sample = ios_physical_snapshot(pad);
++        const bool home = pad.buttonHome.isPressed;
++        if (!g_lastPolledGamePad || !ios_same_snapshot(*g_lastPolledGamePad, sample) || home != g_lastPolledHome)
++        {
++            g_lastPolledGamePad = sample;
++            g_lastPolledHome = home;
++            ios_update_physical(pad, sample);
++        }
++    }
++    for (uint32_t channel = 0; channel < g_proSeats.size(); ++channel)
++    {
++        auto& seat = g_proSeats[channel];
++        if (auto pad = seat.device.extendedGamepad)
++            ios_update_pro_sample(channel, seat.generation, ios_physical_snapshot(pad));
++    }
++}
++
++void cemu_bridge_set_pro_controllers_paused(bool paused)
++{
++    // Capture buttons held in the overlay before releasing the guest's pause.
++    cemu_bridge_poll_controllers();
++    std::lock_guard lock(g_proMutex);
++    if (g_proPaused == paused) return;
++    g_proPaused = paused;
++    for (auto& seat : g_proSeats) seat.suppressed = seat.state.buttons;
++}
++
+ void cemu_bridge_refresh_input_devices(void) {
+     dispatch_async(dispatch_get_main_queue(), ^{
+         ios_bind_first_controller();

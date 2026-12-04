@@ -1,0 +1,15 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index b40664b..b8b23a5 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -1478,6 +1478,10 @@ static void ApplyCoreOptions(bool startup)
+ 		// of the MTVU thread and was slower; set it every start, as the INI file keeps whatever was stored last.
+ 		s_base_settings->SetBoolValue("EmuCore/Speedhacks", "iopThread", false);
+ 
++		// Texel: no "Recompiler is not enabled" / "Fastmem is not enabled" box at boot. iOS forbids generated code, so
++		// every processor runs as an interpreter on purpose; the desktop warning has nothing for the player to act on.
++		s_base_settings->SetBoolValue("EmuCore", "WarnAboutUnsafeSettings", false);
++
+ 		var = {"armsx2_instant_vu1", nullptr};
+ 		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+ 			s_base_settings->SetBoolValue("EmuCore/Speedhacks", "vu1Instant", !std::strcmp(var.value, "enabled"));

@@ -1,0 +1,21 @@
+diff --git a/src/platform/libretro/libretro.c b/src/platform/libretro/libretro.c
+index db7f003..fdbd21f 100644
+--- a/src/platform/libretro/libretro.c
++++ b/src/platform/libretro/libretro.c
+@@ -1052,7 +1052,15 @@ bool retro_unserialize(const void* data, size_t size) {
+ }
+ 
+ void retro_cheat_reset(void) {
+-	mCheatDeviceClear(core->cheatDevice(core));
++	struct mCheatDevice* device = core->cheatDevice(core);
++	// Restore ROM bytes and detach GBA hooks before dropping the original-value records.
++	while (mCheatSetsSize(&device->cheats)) {
++		struct mCheatSet* set = *mCheatSetsGetPointer(&device->cheats, mCheatSetsSize(&device->cheats) - 1);
++		set->enabled = false;
++		mCheatRefresh(device, set);
++	mCheatRemoveSet(device, set);
++	mCheatSetDeinit(set);
++	}
+ }
+ 
+ void retro_cheat_set(unsigned index, bool enabled, const char* code) {

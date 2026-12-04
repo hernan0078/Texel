@@ -1,0 +1,16 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 75c3298..fd67868 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -2272,6 +2272,11 @@ namespace InterpreterComparison
+ 	}
+ 	static void Select(bool candidate)
+ 	{
++		if (const char* value = std::getenv("TEXEL_EE_WORD_COMPARE"); value && std::strcmp(value, "1") == 0)
++		{
++			NoJITImprovements::SetWordFetchGameEnabled(candidate);
++			return;
++		}
+ 		if (CompareIOP())
+ 			IopIdleLoop::SetGameEnabled(candidate);
+ 		else if (CompareEE())

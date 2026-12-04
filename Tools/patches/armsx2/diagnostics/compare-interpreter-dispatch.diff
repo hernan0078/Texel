@@ -1,0 +1,160 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 75c3298..93a3459 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -2210,6 +2210,8 @@ extern "C" RETRO_API unsigned texel_play_vblank_count(void)
+ #include <objc/runtime.h>
+ #endif
+ 
++namespace VU1Pipeline { extern std::atomic_bool compareDispatch; }
++namespace NoJITImprovements { extern std::atomic_bool compareDispatch; }
+ namespace InterpreterComparison
+ {
+ 	using Clock = std::chrono::steady_clock;
+@@ -2272,6 +2274,12 @@ namespace InterpreterComparison
+ 	}
+ 	static void Select(bool candidate)
+ 	{
++		if (std::getenv("TEXEL_COMPARE_DISPATCH"))
++		{
++			VU1Pipeline::compareDispatch.store(candidate, std::memory_order_relaxed);
++			NoJITImprovements::compareDispatch.store(candidate, std::memory_order_relaxed);
++			return;
++		}
+ 		if (CompareIOP())
+ 			IopIdleLoop::SetGameEnabled(candidate);
+ 		else if (CompareEE())
+diff --git a/pcsx2/EEWordFetch.inl b/pcsx2/EEWordFetch.inl
+index 89342d2..c7cc893 100644
+--- a/pcsx2/EEWordFetch.inl
++++ b/pcsx2/EEWordFetch.inl
+@@ -13,6 +13,39 @@ namespace NoJITImprovements
+ 		word_fetch_enabled.store(allowed && enabled, std::memory_order_relaxed);
+ 	}
+ 
++	// Blocks end at the page boundary. Read the current mapping for each fetch so a
++	// guest store or a mapping change cannot expose a stale decoded instruction.
++	static __fi void RunPreviousWordBlock(u32 pc, u32 count, const u32* code,
++		const R5900::OPCODE* const* opcodes, bool has_delay_slot)
++	{
++		using namespace vtlb_private;
++		for (u32 i = 0; i < count; ++i)
++		{
++			const u32 at = pc + i * sizeof(u32);
++			const auto page = vtlbdata.vmap[at >> VTLB_PAGE_BITS];
++			if (page.isHandler(at))
++			{
++				DiscardEEBlock(pc);
++				return;
++			}
++			const u32* words = reinterpret_cast<const u32*>(page.assumePtr(at));
++			if (words[0] != code[i])
++			{
++				DiscardEEBlock(pc);
++				return;
++			}
++			// A mismatching slot is fetched by execI inside the branch handler.
++			if (has_delay_slot && i + 1 == count && words[1] == code[count])
++			{
++				s_cachedDelayPc = at + sizeof(u32);
++				s_cachedDelayCode = code[count];
++				s_cachedDelayOpcode = opcodes[count];
++			}
++			if (!execCachedI(at, code[i], *opcodes[i]))
++				return;
++		}
++	}
++	std::atomic_bool compareDispatch{true};
+ 	template <bool HasDelay>
+ 	static __fi bool RunFetchedWord(u32 blockPc, u32 address, const u32* expected,
+ 		const R5900::OPCODE* const* decoded, u32 cycleScale)
+@@ -59,6 +92,8 @@ namespace NoJITImprovements
+ 	static __fi void RunWordCheckedBlock(u32 pc, u32 count, const u32* words,
+ 		const R5900::OPCODE* const* opcodes, bool hasDelay)
+ 	{
++		if (!compareDispatch.load(std::memory_order_relaxed))
++			return RunPreviousWordBlock(pc, count, words, opcodes, hasDelay);
+ 		if (cpuRegs.pc != pc)
+ 			return;
+ 		// The decoder ends a block at every branch and every COP0 instruction.
+diff --git a/pcsx2/VU1Pipeline.inl b/pcsx2/VU1Pipeline.inl
+index 6bd1775..a1133ea 100644
+--- a/pcsx2/VU1Pipeline.inl
++++ b/pcsx2/VU1Pipeline.inl
+@@ -900,6 +900,9 @@ namespace VU1Pipeline
+ 				return op.viWrite ? RunPair<U, LowerKernel::AddImmediate> : RunPair<U, LowerKernel::Idle>;
+ 			default:
+ 			{
++#ifdef TEXEL_BASELINE_PAIRS
++				return RunPair<U, LowerKernel::Other>;
++#else
+ 				const auto kind = static_cast<LOp>(op.lop);
+ 				if (op.bits & (BackVI | NoLowerVF | LowerQ | LowerP))
+ 					return RunPair<U, LowerKernel::Other>;
+@@ -912,6 +915,7 @@ namespace VU1Pipeline
+ 				if ((kind >= LOp::B && kind <= LOp::IBGEZ) || (kind >= LOp::FCEQ && kind <= LOp::FCGET) || kind == LOp::MFP)
+ 					return RunPair<U, LowerKernel::Other>;
+ 				return RunPair<U, LowerKernel::RawCall>;
++#endif
+ 			}
+ 		}
+ 	}
+@@ -923,6 +927,7 @@ namespace VU1Pipeline
+ 			return SelectLower<UpperKernel::Other>(op);
+ 		if (!op.upper)
+ 			return SelectLower<UpperKernel::Idle>(op);
++#ifndef TEXEL_BASELINE_PAIRS
+ 		if (!(op.bits & (SetMac | SetStatus | CaptureFinalMac | UpperQ)))
+ 		{
+ 			switch (upper.op)
+@@ -941,6 +946,7 @@ namespace VU1Pipeline
+ 					break;
+ 			}
+ 		}
++#endif
+ 		if (upper.op >= UOp::FTOI0 && upper.op <= UOp::ITOF15)
+ 		{
+ 			if (!op.ft || !op.mask)
+diff --git a/pcsx2/VU1microInterp.cpp b/pcsx2/VU1microInterp.cpp
+index 2b23240..f7bd17a 100644
+--- a/pcsx2/VU1microInterp.cpp
++++ b/pcsx2/VU1microInterp.cpp
+@@ -1507,7 +1507,38 @@ namespace VU1Fast
+ 
+ #if defined(__aarch64__)
+ #include "VU1Pipeline.h"
++#define TEXEL_BASELINE_PAIRS
++#define VU1Pipeline BaselinePairs
+ #include "VU1Pipeline.inl"
++#undef VU1Pipeline
++#undef TEXEL_BASELINE_PAIRS
++#define VU1Pipeline ComparedPairs
++#include "VU1Pipeline.inl"
++#undef VU1Pipeline
++namespace VU1Pipeline
++{
++	std::atomic_bool compareDispatch{true};
++	static thread_local bool inLinked = false;
++	bool SetGameEnabled(bool enabled)
++	{
++		ComparedPairs::SetGameEnabled(enabled);
++		return BaselinePairs::SetGameEnabled(enabled);
++	}
++	static bool Enabled() { return BaselinePairs::Enabled(); }
++	static void MicroChanged() { BaselinePairs::MicroChanged(); ComparedPairs::MicroChanged(); }
++	static void Invalidate() { BaselinePairs::Invalidate(); ComparedPairs::Invalidate(); }
++	bool CaptureTransfer(u8* source, u32 size, bool complete)
++	{
++		return inLinked ? ComparedPairs::CaptureTransfer(source,size,complete) : BaselinePairs::CaptureTransfer(source,size,complete);
++	}
++	static bool Execute(u32 cycles)
++	{
++		inLinked = compareDispatch.load(std::memory_order_relaxed);
++		const bool result = inLinked ? ComparedPairs::Execute(cycles) : BaselinePairs::Execute(cycles);
++		inLinked = false;
++		return result;
++	}
++}
+ #endif
+ 
+ InterpVU1 CpuIntVU1;

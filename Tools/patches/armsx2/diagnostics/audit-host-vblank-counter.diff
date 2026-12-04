@@ -1,0 +1,33 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 5668edb..2137059 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -2357,15 +2357,7 @@ namespace InterpreterComparison
+ 		}();
+ 		return ee;
+ 	}
+-	static void Select(bool candidate)
+-	{
+-		if (CompareIOP())
+-			IopIdleLoop::SetGameEnabled(candidate);
+-		else if (CompareEE())
+-			EECountedLoop::SetGameEnabled(candidate);
+-		else
+-			VU1Pipeline::SetGameEnabled(candidate);
+-	}
++	static void Select(bool) {}
+ 	static bool Enabled()
+ 	{
+ 		static const bool enabled = [] {
+@@ -2730,7 +2722,11 @@ RETRO_API bool retro_unserialize(const void* data, size_t size)
+ 		if (!VMManager::HasValidVM())
+ 			return;
+ 		Error error;
++		const u32 beforeHost=texel_play_vblank_count(),beforeGuest=g_FrameCount;
+ 		ok = SaveState_UnzipFromBuffer(zip_data, static_cast<size_t>(zip_size), &error);
++		log_cb(RETRO_LOG_INFO, "texel-counter-restore ok=%u hostBefore=%u hostAfter=%u guestBefore=%u guestAfter=%u\n",
++			unsigned(ok),beforeHost,texel_play_vblank_count(),beforeGuest,g_FrameCount);
++
+ 		if (ok && InterpreterComparison::Enabled() && VMManager::GetDiscSerial() == "SCUS-97399" &&
+ 			InterpreterComparison::trial < InterpreterComparison::TrialCount())
+ 		{

@@ -1,0 +1,288 @@
+diff --git a/src/AREngine.cpp b/src/AREngine.cpp
+index ec3b70e..66b2163 100644
+--- a/src/AREngine.cpp
++++ b/src/AREngine.cpp
+@@ -23,9 +23,31 @@
+ #include "AREngine.h"
+ 
+ 
++#ifdef __LIBRETRO__
++#include <map>
++#endif
++
+ namespace AREngine
+ {
+ 
++// Bound work done in one VBlank, including loops and memory copies.
++constexpr u32 MaxWorkPerCode = 65536;
++#ifdef __LIBRETRO__
++static std::map<unsigned, ARCode> FrontendCodes;
++
++void SetFrontendCode(unsigned index, const ARCode* code)
++{
++    if (!code)
++        FrontendCodes.erase(index);
++    else if (FrontendCodes.count(index) || FrontendCodes.size() < 256)
++        FrontendCodes[index] = *code;
++}
++void ClearFrontendCodes()
++{
++    FrontendCodes.clear();
++}
++#endif
++
+ // AR code file - frontend is responsible for managing this
+ ARCodeFile* CodeFile;
+ 
+@@ -85,16 +107,19 @@ void SetCodeFile(ARCodeFile* file)
+     case ((x)+0x08): case ((x)+0x09): case ((x)+0x0A): case ((x)+0x0B): \
+     case ((x)+0x0C): case ((x)+0x0D): case ((x)+0x0E): case ((x)+0x0F)
+ 
+-void RunCheat(ARCode& arcode)
++static void RunCheat(const ARCode& arcode, u32& budget)
+ {
+-    u32* code = &arcode.Code[0];
++    if ((arcode.CodeLen & 1) || arcode.CodeLen > sizeof(arcode.Code) / sizeof(arcode.Code[0]))
++        return;
++    const u32* code = arcode.Code;
++    const u32* end = code + arcode.CodeLen;
+ 
+     u32 offset = 0;
+     u32 datareg = 0;
+     u32 cond = 1;
+     u32 condstack = 0;
+ 
+-    u32* loopstart = code;
++    const u32* loopstart = code;
+     u32 loopcount = 0;
+     u32 loopcond = 1;
+     u32 loopcondstack = 0;
+@@ -104,22 +129,27 @@ void RunCheat(ARCode& arcode)
+ 
+     for (;;)
+     {
+-        if (code >= &arcode.Code[arcode.CodeLen])
+-            break;
+-
++        if (code == end || !budget)
++            return;
++        --budget;
+         u32 a = *code++;
+         u32 b = *code++;
+ 
+         u8 op = a >> 24;
+ 
++        // Each inline data row carries eight bytes. Check the remaining rows
++        // before executing or skipping the payload of a conditional code.
++        const u32 dataRows = b / 8 + (b % 8 != 0);
++        if ((op >> 4) == 0xE && dataRows > static_cast<u32>((end - code) / 2))
++            return;
++
+         if ((op < 0xD0 && op != 0xC5) || op > 0xD2)
+         {
+             if (!cond)
+             {
+                 if ((op & 0xF0) == 0xE0)
+                 {
+-                    for (u32 i = 0; i < b; i += 8)
+-                        code += 2;
++                    code += 2 * dataRows;
+                 }
+ 
+                 continue;
+@@ -355,6 +385,9 @@ void RunCheat(ARCode& arcode)
+ 
+         case16(0xE0): // copy b param bytes to address a+offset
+             {
++                if (b > budget)
++                    return;
++                budget -= b;
+                 // TODO: check for bad alignment of dstaddr
+ 
+                 u32 dstaddr = (a & 0x0FFFFFFF) + offset;
+@@ -367,11 +400,11 @@ void RunCheat(ARCode& arcode)
+                 }
+                 if (bytesleft > 0)
+                 {
+-                    u8* leftover = (u8*)code;
++                    const u8* leftover = reinterpret_cast<const u8*>(code);
+                     code += 2;
+                     if (bytesleft >= 4)
+                     {
+-                        BusWrite32(dstaddr, *(u32*)leftover); dstaddr += 4;
++                        BusWrite32(dstaddr, *reinterpret_cast<const u32*>(leftover)); dstaddr += 4;
+                         leftover += 4;
+                         bytesleft -= 4;
+                     }
+@@ -386,6 +419,9 @@ void RunCheat(ARCode& arcode)
+ 
+         case16(0xF0): // copy b bytes from address offset to address a
+             {
++                if (b > budget)
++                    return;
++                budget -= b;
+                 // TODO: check for bad alignment of srcaddr/dstaddr
+ 
+                 u32 srcaddr = offset;
+@@ -417,6 +453,18 @@ void RunCheat(ARCode& arcode)
+ 
+ void RunCheats()
+ {
++#ifdef __LIBRETRO__
++    u32 frameBudget = 4 * MaxWorkPerCode;
++    for (const auto& entry : FrontendCodes)
++    {
++        if (!frameBudget)
++            break;
++        u32 allowance = frameBudget < MaxWorkPerCode ? frameBudget : MaxWorkPerCode;
++        const u32 initial = allowance;
++        RunCheat(entry.second, allowance);
++        frameBudget -= initial - allowance;
++    }
++#endif
+     if (!CodeFile) return;
+ 
+     for (ARCodeCatList::iterator i = CodeFile->Categories.begin(); i != CodeFile->Categories.end(); i++)
+@@ -428,7 +476,10 @@ void RunCheats()
+             ARCode& code = *j;
+ 
+             if (code.Enabled)
+-                RunCheat(code);
++            {
++                u32 allowance = MaxWorkPerCode;
++                RunCheat(code, allowance);
++            }
+         }
+     }
+ }
+diff --git a/src/AREngine.h b/src/AREngine.h
+index c142711..501b22f 100644
+--- a/src/AREngine.h
++++ b/src/AREngine.h
+@@ -30,6 +30,11 @@ void Reset();
+ 
+ void SetCodeFile(ARCodeFile* file);
+ 
++#ifdef __LIBRETRO__
++void SetFrontendCode(unsigned index, const ARCode* code);
++void ClearFrontendCodes();
++#endif
++
+ void RunCheats();
+ 
+ }
+diff --git a/src/libretro/libretro.cpp b/src/libretro/libretro.cpp
+index 2d90603..be87d0b 100644
+--- a/src/libretro/libretro.cpp
++++ b/src/libretro/libretro.cpp
+@@ -1,4 +1,6 @@
+ #include <ctime>
++#include <cctype>
++#include "AREngine.h"
+ #include <string>
+ #include <vector>
+ 
+@@ -103,6 +105,7 @@ void retro_init(void)
+ 
+ void retro_deinit(void)
+ {
++   AREngine::ClearFrontendCodes();
+    libretro_supports_bitmasks = false;
+    libretro_supports_option_categories = false;
+ }
+@@ -950,6 +953,7 @@ bool retro_load_game(const struct retro_game_info *info)
+ 
+ void retro_unload_game(void)
+ {
++   AREngine::ClearFrontendCodes();
+    NDS::DeInit();
+ }
+ 
+@@ -1039,26 +1043,55 @@ size_t retro_get_memory_size(unsigned type)
+       return 0;
+ }
+ 
++static bool parse_action_replay(const char* text, ARCode& result)
++{
++   if (!text)
++      return false;
++   auto separator = [](char c) { return c == '+' || std::isspace(static_cast<unsigned char>(c)); };
++   while (*text)
++   {
++      while (separator(*text)) ++text;
++      if (!*text) break;
++      if (result.CodeLen == sizeof(result.Code) / sizeof(result.Code[0]))
++         return false;
++      u32 word = 0;
++      for (unsigned i = 0; i < 8; ++i)
++      {
++         unsigned char c = *text++;
++         if (c >= '0' && c <= '9') word = (word << 4) | (c - '0');
++         else if (c >= 'a' && c <= 'f') word = (word << 4) | (c - 'a' + 10);
++         else if (c >= 'A' && c <= 'F') word = (word << 4) | (c - 'A' + 10);
++         else return false;
++      }
++      if (*text && !separator(*text)) return false;
++      result.Code[result.CodeLen++] = word;
++   }
++   if (!result.CodeLen || (result.CodeLen & 1)) return false;
++   for (unsigned i = 0; i < result.CodeLen; i += 2)
++   {
++      const unsigned op = result.Code[i] >> 24;
++      const u32 value = result.Code[i + 1];
++      if (op >= 0xC0 && op <= 0xCF && op != 0xC0 && op != 0xC5 && op != 0xC6) return false;
++      if (op > 0xDC && op < 0xE0) return false;
++      if ((op == 0xC0 || op >= 0xF0) && value > 65535) return false;
++      if ((op >> 4) == 0xE)
++      {
++         const u32 dataRows = value / 8 + (value % 8 != 0);
++         if (dataRows > (result.CodeLen - i - 2) / 2) return false;
++         i += dataRows * 2;
++      }
++   }
++   return true;
++}
++
+ void retro_cheat_reset(void)
+-{}
++{
++   AREngine::ClearFrontendCodes();
++}
+ 
+ void retro_cheat_set(unsigned index, bool enabled, const char *code)
+ {
+-   if (!enabled)
+-      return;
+-   ARCode curcode;
+-   std::string str(code);
+-   char * pch =  &*str.begin();
+-   memcpy(curcode.Name, code, 128);
+-   curcode.Enabled=enabled;
+-   curcode.CodeLen=0;
+-   pch = strtok(pch, " +");
+-   while (pch != NULL)
+-   {
+-    curcode.Code[curcode.CodeLen]=(u32)strtol(pch, NULL, 16);
+-    log_cb(RETRO_LOG_INFO, "Adding Code %s (%d) \n",pch, curcode.Code[curcode.CodeLen]);
+-    curcode.CodeLen++;
+-    pch = strtok(NULL, " +");
+-   }
+-   AREngine::RunCheat(curcode);
++   ARCode parsed{};
++   const bool valid = enabled && parse_action_replay(code, parsed);
++   AREngine::SetFrontendCode(index, valid ? &parsed : nullptr);
+ }
+diff --git a/src/libretro/utils.h b/src/libretro/utils.h
+index 0d5f972..f78a018 100644
+--- a/src/libretro/utils.h
++++ b/src/libretro/utils.h
+@@ -16,9 +16,5 @@ int32_t Clamp(int32_t value, int32_t min, int32_t max);
+ void copy_screen(ScreenLayoutData *data, uint32_t* src, unsigned offset);
+ void copy_hybrid_screen(ScreenLayoutData *data, uint32_t* src, ScreenId screen_id);
+ void draw_cursor(ScreenLayoutData *data, int32_t x, int32_t y);
+-namespace AREngine
+-{
+-    extern void RunCheat(ARCode& arcode);
+-}
+ #endif
+ 

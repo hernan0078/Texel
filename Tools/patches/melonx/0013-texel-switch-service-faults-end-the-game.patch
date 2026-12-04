@@ -1,0 +1,28 @@
+From: Texel
+Subject: [PATCH] Texel Switch: service thread exceptions end the game, not the app
+
+HLE service threads (custom thread starts) had no handler, so an exception there aborted Texel. Zorro: The Chronicles
+without firmware threw "FontStandard system title not found" in SharedFontManager and closed the app. Service
+threads now report the exception like guest threads (Switch.ReportGuestFault), and Texel shows it.
+---
+diff --git a/src/Ryujinx.HLE/HOS/Kernel/Threading/KThread.cs b/src/Ryujinx.HLE/HOS/Kernel/Threading/KThread.cs
+index ce8e8ec..2a2991b 100644
+--- a/src/Ryujinx.HLE/HOS/Kernel/Threading/KThread.cs
++++ b/src/Ryujinx.HLE/HOS/Kernel/Threading/KThread.cs
+@@ -1293,7 +1293,15 @@ namespace Ryujinx.HLE.HOS.Kernel.Threading
+ 
+             if (_customThreadStart != null)
+             {
+-                _customThreadStart();
++                // Texel: a service thread that throws (for example a missing firmware font or system archive) ends the
++                // game with an error the player can read, like a guest fault, instead of ending the whole app.
++                try
++                {
++                    _customThreadStart();
++                }
++                catch (Exception ex) when (KernelContext.Device.ReportGuestFault(ex))
++                {
++                }
+ 
+                 // Ensure that anything trying to join the HLE thread is unblocked.
+                 Exit();

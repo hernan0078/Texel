@@ -1,0 +1,176 @@
+diff --git a/pcsx2/Interpreter.cpp b/pcsx2/Interpreter.cpp
+index 9f7580e..2706dcd 100644
+--- a/pcsx2/Interpreter.cpp
++++ b/pcsx2/Interpreter.cpp
+@@ -756,6 +756,7 @@ static void intExecute()
+ 		}
+ 		else
+ 		{
++			const bool s_blockTagsOn = NoJITImprovements::PackedTagsEnabled();
+ 			while (true)
+ 			{
+ 				u32 count;
+@@ -768,7 +769,26 @@ static void intExecute()
+ 				const bool word_fetch = NoJITImprovements::word_fetch_enabled.load(std::memory_order_relaxed);
+ 				const NoJITImprovements::FetchedOp* packed = nullptr;
+ 				const bool wantPacked = word_fetch && NoJITImprovements::UsePackedFetch();
+-				if (!NoJITImprovements::GetEEBlock(pc, count, code, opcodes, memory, has_delay_slot, word_fetch,
++				// Texel: inline hit path through the compact tag (no call, one small line).
++				const u32 slot = NoJITImprovements::BlockIndex(pc);
++				const NoJITImprovements::PackedTag& tag = NoJITImprovements::g_packedTags[slot];
++				if (wantPacked && tag.pc == pc && tag.ready && s_blockTagsOn)
++				{
++					using namespace vtlb_private;
++					const auto vmv = vtlbdata.vmap[pc >> VTLB_PAGE_BITS];
++					if (vmv.isHandler(pc)) [[unlikely]]
++					{
++						execI();
++						continue;
++					}
++					memory = reinterpret_cast<const u32*>(vmv.assumePtr(pc));
++					count = tag.count;
++					has_delay_slot = tag.hasDelay;
++					packed = tag.ops;
++					code = NoJITImprovements::g_blockCode + slot * (NoJITImprovements::g_blockStride / sizeof(u32));
++					opcodes = NoJITImprovements::g_blockOpcodes + slot * (NoJITImprovements::g_blockStride / sizeof(void*));
++				}
++				else if (!NoJITImprovements::GetEEBlock(pc, count, code, opcodes, memory, has_delay_slot, word_fetch,
+ 						wantPacked ? &packed : nullptr) || !memory)
+ 				{
+ 					execI();
+diff --git a/pcsx2/no-jit-improvements.cpp b/pcsx2/no-jit-improvements.cpp
+index 03b14d0..911bef6 100644
+--- a/pcsx2/no-jit-improvements.cpp
++++ b/pcsx2/no-jit-improvements.cpp
+@@ -9,6 +9,8 @@
+ 
+ #include <array>
+ #include <limits>
++#include <cstdlib>
++#include <cstring>
+ 
+ namespace NoJITImprovements
+ {
+@@ -40,12 +42,9 @@ namespace NoJITImprovements
+ 		static std::array<PackedSlot, BLOCK_CACHE_SIZE> packedSlots;
+ 
+ 
+-		static __fi u32 GetCacheIndex(u32 pc)
+-		{
+-			const u32 instruction_address = pc >> 2;
+-			return (instruction_address ^ (instruction_address >> 11) ^ (instruction_address >> 19)) &
+-				   (BLOCK_CACHE_SIZE - 1);
+-		}
++		static_assert(BLOCK_CACHE_SIZE == PACKED_TAG_COUNT);
++		static __fi u32 GetCacheIndex(u32 pc) { return BlockIndex(pc); }
++		static __fi void ClearTag(u32 index) { g_packedTags[index].pc = INVALID_PC; g_packedTags[index].ready = 0; }
+ 
+ 		static bool IsBlockCurrent(const EEBlock& block)
+ 		{
+@@ -75,6 +74,7 @@ namespace NoJITImprovements
+ 		static bool BuildBlock(EEBlock& block, u32 pc)
+ 		{
+ 			packedSlots[GetCacheIndex(pc)].ready = false;
++			ClearTag(GetCacheIndex(pc));
+ 			block.start_pc = INVALID_PC;
+ 			block.instruction_count = 0;
+ 			block.has_delay_slot = false;
+@@ -140,6 +140,24 @@ namespace NoJITImprovements
+ 		}
+ 	}
+ 
++	PackedTag g_packedTags[PACKED_TAG_COUNT];
++	const u32* const g_blockCode = s_ee_blocks[0].code.data();
++	const R5900::OPCODE* const* const g_blockOpcodes = s_ee_blocks[0].opcodes.data();
++	const u32 g_blockStride = sizeof(EEBlock);
++	bool PackedTagsEnabled()
++	{
++		static const bool enabled = [] {
++			const char* value = std::getenv("TEXEL_EE_BLOCK_TAGS");
++			return !(value && std::strcmp(value, "off") == 0);
++		}();
++		return enabled;
++	}
++	static const bool s_tagsCleared = [] {
++		for (PackedTag& tag : g_packedTags)
++			tag.pc = INVALID_PC;
++		return true;
++	}();
++
+ 	bool ExecuteEEBlock(u32 pc, ExecuteInstruction execute_instruction)
+ 	{
+ 		if (!execute_instruction || !IsCacheEnabled())
+@@ -192,6 +210,15 @@ namespace NoJITImprovements
+ 				slot.ready = true;
+ 			}
+ 			*packed = slot.ops.data();
++			if (check_at_fetch)
++			{
++				PackedTag& tag = g_packedTags[GetCacheIndex(pc)];
++				tag.count = static_cast<u8>(count);
++				tag.hasDelay = has_delay_slot;
++				tag.ops = slot.ops.data();
++				tag.ready = 1;
++				tag.pc = pc;
++			}
+ 		}
+ 		return true;
+ 	}
+@@ -201,6 +228,7 @@ namespace NoJITImprovements
+ 		EEBlock& block = s_ee_blocks[GetCacheIndex(pc)];
+ 		if (block.start_pc == pc)
+ 			block.start_pc = INVALID_PC;
++		ClearTag(GetCacheIndex(pc));
+ 	}
+ 
+ 	void ResetEEBlockCache()
+@@ -210,6 +238,8 @@ namespace NoJITImprovements
+ 			block.start_pc = INVALID_PC;
+ 			block.instruction_count = 0;
+ 		}
++		for (u32 i = 0; i < BLOCK_CACHE_SIZE; ++i)
++			ClearTag(i);
+ 	}
+ 
+ 	void InvalidateEEBlockCache(u32 address, u32 size_in_words)
+@@ -251,6 +281,7 @@ namespace NoJITImprovements
+ 			{
+ 				block.start_pc = INVALID_PC;
+ 				block.instruction_count = 0;
++				ClearTag(GetCacheIndex(static_cast<u32>(candidate_pc)));
+ 			}
+ 		}
+ 	}
+diff --git a/pcsx2/no-jit-improvements.h b/pcsx2/no-jit-improvements.h
+index 1389ae9..d4e5711 100644
+--- a/pcsx2/no-jit-improvements.h
++++ b/pcsx2/no-jit-improvements.h
+@@ -39,4 +39,28 @@ namespace NoJITImprovements
+ 	// validated before every reuse, so this is an eager optimization rather
+ 	// than the sole self-modifying-code correctness mechanism.
+ 	void InvalidateEEBlockCache(u32 address, u32 size_in_words);
++
++	// Texel: a compact tag per block-cache slot, so the interpreter can find a block whose packed records are
++	// ready with one small load and no call (GetEEBlock costs ~9% of the EE thread otherwise). A tag is valid
++	// only while its slot holds that pc and the packed records were built; every change to a slot clears it.
++	struct alignas(16) PackedTag
++	{
++		u32 pc;
++		u8 count;
++		u8 hasDelay;
++		u8 ready;
++		u8 pad;
++		const FetchedOp* ops;
++	};
++	static constexpr u32 PACKED_TAG_COUNT = 4096;
++	extern PackedTag g_packedTags[PACKED_TAG_COUNT];
++	extern const u32* const g_blockCode;          // code of slot i: g_blockCode + i * g_blockStride / 4
++	extern const R5900::OPCODE* const* const g_blockOpcodes;
++	extern const u32 g_blockStride;
++	static __fi u32 BlockIndex(u32 pc)
++	{
++		const u32 instruction_address = pc >> 2;
++		return (instruction_address ^ (instruction_address >> 11) ^ (instruction_address >> 19)) & (PACKED_TAG_COUNT - 1);
++	}
++	bool PackedTagsEnabled();
+ }

@@ -1,0 +1,16 @@
+include:
+  - project.yml
+packages:
+  SpotifyiOS:
+    url: https://github.com/spotify/ios-sdk
+    revision: 0b3e54771738ad5e64f22c8e5e19ca76d6becc6c
+targets:
+  Texel:
+    sources:
+      - path: Config/Spotify-MPMessagePack-LICENSE.txt
+        buildPhase: resources
+    dependencies:
+      - package: SpotifyiOS
+    settings:
+      base:
+        OTHER_LDFLAGS: $(inherited) -ObjC

@@ -1,0 +1,26 @@
+diff --git a/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm b/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm
+index 9d7e0f3..c398c7b 100644
+--- a/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm
++++ b/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm
+@@ -1885,6 +1885,21 @@ static bool ConvertShaderNotNeeded(ShaderConvert shader)
+ 	EndRenderPass();
+ 	if (m_current_drawable)
+ 	{
++#if !TARGET_OS_SIMULATOR
++		static const bool measure_panel = [] {
++			const char* value = std::getenv("TEXEL_PANEL_TIMING");
++			return value && std::strcmp(value, "1") == 0;
++		}();
++		if (measure_panel && TexelHostLayer())
++		{
++			static u32 next = 0;
++			const u32 current = ++next;
++			[m_current_drawable addPresentedHandler:^(id<MTLDrawable> shown) {
++				std::fprintf(stderr, "texel-panel id=%u ns=%llu\n", current,
++					static_cast<unsigned long long>(shown.presentedTime * 1000000000.0));
++			}];
++		}
++#endif
+ 
+ 		const bool use_present_drawable = m_use_present_drawable == UsePresentDrawable::Always ||
+ 			(m_use_present_drawable == UsePresentDrawable::IfVsync && m_vsync_mode == GSVSyncMode::FIFO);

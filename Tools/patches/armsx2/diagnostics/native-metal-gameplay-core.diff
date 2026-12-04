@@ -1,0 +1,87 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 836348a..00e86af 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -351,6 +351,53 @@ extern "C" RETRO_API void* texel_ps2_get_direct_layer()
+ 	return texel_metal_layer.load(std::memory_order_acquire);
+ }
+ 
++// Both calls run between frontend frames. The VM owns the GS command ring.
++static bool texel_paused_vm = false;
++extern "C" RETRO_API void texel_ps2_pause_direct(bool pause)
++{
++	if (!texel_ps2_get_direct_layer() || !LibretroCore::s_vm_thread_running.load(std::memory_order_acquire) ||
++		!VMManager::HasValidVM())
++		return;
++	Host::RunOnCPUThread([pause]() {
++		const auto state = VMManager::GetState();
++		if (pause && state == VMState::Running)
++		{
++			VMManager::SetState(VMState::Paused);
++			texel_paused_vm = true;
++		}
++		else if (!pause && texel_paused_vm)
++		{
++			texel_paused_vm = false;
++			if (state == VMState::Paused)
++				VMManager::SetState(VMState::Running);
++		}
++	}, true);
++}
++
++// The caller supplies a 320 x 240 RGBA buffer. A menu or an explicit save requests a picture.
++extern "C" RETRO_API bool texel_ps2_direct_thumbnail(void* dst, size_t capacity, u32* width, u32* height)
++{
++	if (!dst || !width || !height || !texel_ps2_get_direct_layer() ||
++		!LibretroCore::s_vm_thread_running.load(std::memory_order_acquire) || !VMManager::HasValidVM())
++		return false;
++	bool copied = false;
++	Host::RunOnCPUThread([&]() {
++		if (!VMManager::HasValidVM())
++			return;
++		std::vector<u32> pixels;
++		u32 w = 0, h = 0;
++		if (!MTGS::SaveMemorySnapshot(320, 240, true, false, &w, &h, &pixels) ||
++			!w || !h || w > 320 || h > 240 || pixels.size() != static_cast<size_t>(w) * h ||
++			pixels.size() > capacity / sizeof(u32))
++			return;
++		std::memcpy(dst, pixels.data(), pixels.size() * sizeof(u32));
++		*width = w;
++		*height = h;
++		copied = true;
++	}, true);
++	return copied;
++}
++
+ static std::optional<WindowInfo> BuildLibretroWindowInfo()
+ {
+ 	// M1: no surface at all — the Null renderer is the only allowed provider.
+@@ -2085,6 +2132,7 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game)
+ 	};
+ #endif // ENABLE_VULKAN
+ 
++	texel_paused_vm = false;
+ 	const bool direct_metal = texel_ps2_get_direct_layer() != nullptr;
+ 	bool have_context = direct_metal;
+ 	for (size_t i = 0; i < candidate_count && !have_context; ++i)
+diff --git a/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm b/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm
+index 24002e7..c398c7b 100644
+--- a/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm
++++ b/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm
+@@ -1862,7 +1862,15 @@ static bool ConvertShaderNotNeeded(ShaderConvert shader)
+ 		ImGui::EndFrame();
+ 		return PresentResult::FrameSkipped;
+ 	}
+-	[m_pass_desc colorAttachments][0].texture = [m_current_drawable texture];
++	id<MTLTexture> texture = [m_current_drawable texture];
++	if (TexelHostLayer())
++	{
++		// Calculate the presentation rectangle in the coordinates of this drawable.
++		// UIKit may already have resized the layer for the next drawable.
++		m_window_info.surface_width = static_cast<u32>(texture.width);
++		m_window_info.surface_height = static_cast<u32>(texture.height);
++	}
++	[m_pass_desc colorAttachments][0].texture = texture;
+ 	id<MTLRenderCommandEncoder> enc = [buf renderCommandEncoderWithDescriptor:m_pass_desc];
+ 	[enc setLabel:@"Present"];
+ 	m_current_render.encoder = MRCRetain(enc);

@@ -1,0 +1,174 @@
+diff --git a/pcsx2/VU1Pipeline.inl b/pcsx2/VU1Pipeline.inl
+index 150097b..2f4c88c 100644
+--- a/pcsx2/VU1Pipeline.inl
++++ b/pcsx2/VU1Pipeline.inl
+@@ -13,13 +13,14 @@ namespace VU1Pipeline
+ 	// Only the MTVU thread touches decoded blocks or packet data. Disc changes are
+ 	// announced by the EE thread and observed at the next interpreter entry.
+ 	static std::atomic<bool> gameEnabled{false};
++	static bool goldRun = false, rejectReuse = false;
+ 	static bool ImageReuseEnabled()
+ 	{
+ 		static const bool allowed = [] {
+ 			const char* value = std::getenv("TEXEL_VU1_IMAGE_REUSE");
+ 			return !value || std::strcmp(value, "off") != 0;
+ 		}();
+-		return allowed && gameEnabled.load(std::memory_order_relaxed);
++		return !rejectReuse && allowed && gameEnabled.load(std::memory_order_relaxed);
+ 	}
+ 	static bool Enabled()
+ 	{
+@@ -138,6 +139,7 @@ namespace VU1Pipeline
+ 		// every word the analyzer inspected, including earlier blocks' lookahead.
+ 		std::array<u8, VU1_PROGSIZE / sizeof(u32)> readWords{};
+ 		bool reusable = true;
++		bool hasRetainedImage = false;
+ 		static bool IsBranchAt(const u8* text, u32 pc)
+ 		{
+ 			u32 words[2];
+@@ -383,6 +385,12 @@ namespace VU1Pipeline
+ 	static Program& GetProgram()
+ 	{
+ 		const bool flags = EmuConfig.Speedhacks.vuFlagHack;
++		if (goldRun)
++		{
++			static std::unique_ptr<Program> reference;
++			reference = std::make_unique<Program>(VU1.Micro, flags, false);
++			return *reference;
++		}
+ 		const bool track = ImageReuseEnabled();
+ 		if (current && current->flagHack == flags && current->trackReads == track)
+ 			return *current;
+@@ -408,6 +416,7 @@ namespace VU1Pipeline
+ 				if (old.flagHack != flags || !old.CanKeepBlocks(VU1.Micro))
+ 					continue;
+ 				std::memcpy(old.image.data(), VU1.Micro, old.image.size());
++				old.hasRetainedImage = true;
+ 				if (it != programs.rbegin())
+ 					std::rotate(it.base() - 1, it.base(), programs.end());
+ 				current = &old;
+@@ -965,6 +974,22 @@ namespace VU1Pipeline
+ 	};
+ 	// The GS consumes the MTVU packet after FinishGSPacketMTVU. SIGNAL, FINISH
+ 	// and LABEL also notify the EE during the transfer. Those must run synchronously.
++	struct ObservedDraws
++	{
++		std::vector<u8> bytes;
++		std::vector<u32> pieces;
++	};
++	static ObservedDraws* inspecting = nullptr;
++	static bool Observe(u8* source, u32 size, bool complete)
++	{
++		if (!inspecting)
++			return false;
++		inspecting->pieces.push_back((size << 1) | unsigned(complete));
++		if (size)
++			inspecting->bytes.insert(inspecting->bytes.end(), source, source + size);
++		return texelDryVectorRun;
++	}
++
+ 	class PacketJournal
+ 	{
+ 		struct alignas(16) Quadword
+@@ -1059,6 +1084,8 @@ namespace VU1Pipeline
+ 			{
+ 				alignas(16) static u8 empty[16]{};
+ 				u8* source = part.length ? data[part.start].bytes : empty;
++				if (Observe(source, part.length, part.complete))
++					continue;
+ 				if (part.complete)
+ 					gifUnit.TransferGSPacketData(GIF_TRANS_XGKICK, source, part.length, true);
+ 				else
+@@ -1070,7 +1097,7 @@ namespace VU1Pipeline
+ 	static PacketJournal pendingGraphics;
+ 	bool CaptureTransfer(u8* source, u32 size, bool complete)
+ 	{
+-		return pendingGraphics.Capture(source, size, complete);
++		return pendingGraphics.Capture(source, size, complete) || Observe(source, size, complete);
+ 	}
+ 
+ 
+@@ -1171,4 +1198,54 @@ namespace VU1Pipeline
+ 			block = b.links[edge];
+ 		}
+ 	}
++	static bool CheckedExecute(u32 cycles)
++	{
++		static unsigned calls = 0, checks = 0, failures = 0, nonempty = 0;
++		static u64 checkedBytes = 0;
++		static const bool enabled = [] {
++			const char* value = std::getenv("TEXEL_VU1_IMAGE_AUDIT");
++			return value && std::strcmp(value, "1") == 0;
++		}();
++		if (!enabled || !ImageReuseEnabled() || (++calls % 257) != 47 || checks >= 1024 || !GetProgram().hasRetainedImage)
++			return Execute(cycles);
++
++		VURegs original, observed;
++		std::memcpy(&original, &VU1, sizeof(VU1));
++		static std::array<u8, VU1_MEMSIZE> initialMem, candidateMem;
++		std::memcpy(initialMem.data(), VU1.Mem, VU1_MEMSIZE);
++		const bool initialRunning = s_mtvuRunning, initialInterrupt = s_mtvuStopIsInterrupt;
++		ObservedDraws candidate, reference;
++		texelDryVectorRun = true;
++		inspecting = &candidate;
++		const bool candidateRan = Execute(cycles);
++		std::memcpy(&observed, &VU1, sizeof(VU1));
++		std::memcpy(candidateMem.data(), VU1.Mem, VU1_MEMSIZE);
++		const bool candidateRunning = s_mtvuRunning, candidateInterrupt = s_mtvuStopIsInterrupt;
++		std::memcpy(&VU1, &original, sizeof(VU1));
++		std::memcpy(VU1.Mem, initialMem.data(), VU1_MEMSIZE);
++		s_mtvuRunning = initialRunning;
++		s_mtvuStopIsInterrupt = initialInterrupt;
++		texelDryVectorRun = false;
++		goldRun = true;
++		inspecting = &reference;
++		const bool referenceRan = Execute(cycles);
++		inspecting = nullptr;
++		goldRun = false;
++		++checks;
++		nonempty += !reference.bytes.empty();
++		checkedBytes += reference.bytes.size();
++		const bool regs = !std::memcmp(&observed, &VU1, sizeof(VU1));
++		const bool ram = !std::memcmp(candidateMem.data(), VU1.Mem, VU1_MEMSIZE);
++		const bool draws = candidate.pieces == reference.pieces && candidate.bytes == reference.bytes;
++		const bool status = candidateRan == referenceRan && candidateRunning == s_mtvuRunning && candidateInterrupt == s_mtvuStopIsInterrupt;
++		if (!(regs && ram && draws && status))
++		{
++			++failures;
++			rejectReuse = true;
++			std::fprintf(stderr, "texel-retain-difference regs=%d ram=%d draws=%d status=%d\n", regs, ram, draws, status);
++		}
++		if (failures || checks == 1 || !(checks % 128))
++			std::fprintf(stderr, "texel-retain-audit total=%u failures=%u draws=%u bytes=%llu\n", checks, failures, nonempty, checkedBytes);
++		return referenceRan;
++	}
+ } // namespace VU1Pipeline
+diff --git a/pcsx2/VU1microInterp.cpp b/pcsx2/VU1microInterp.cpp
+index 2b23240..27aa8ca 100644
+--- a/pcsx2/VU1microInterp.cpp
++++ b/pcsx2/VU1microInterp.cpp
+@@ -44,6 +44,7 @@ int vu1branch = 0;
+ // Texel: VU1 interpreter on the MTVU thread. There the EE's VPU_STAT, FBRST and interrupt controller
+ // belong to the other thread, so (as microVU does under MTVU) the program runs until its own end, reads
+ // FBRST from the copy the EE handed over, and reports an end or a D/T stop through mtvuInterrupts.
++static bool texelDryVectorRun = false;
+ static bool s_mtvuRunning = false;
+ static bool s_mtvuStopIsInterrupt = false;
+ 
+@@ -861,6 +862,7 @@ namespace VU1Fast
+ 			if (VU1.xgkickenable)
+ 				_vuXGKICKTransfer(0, true);
+ 			s_mtvuRunning = false;
++			if (texelDryVectorRun) { s_mtvuStopIsInterrupt = false; return; }
+ 			vu1Thread.mtvuInterrupts.fetch_or(s_mtvuStopIsInterrupt ? VU_Thread::InterruptFlagVUTBit : VU_Thread::InterruptFlagVUEBit,
+ 				std::memory_order_release);
+ 			s_mtvuStopIsInterrupt = false;
+@@ -1589,7 +1591,7 @@ void InterpVU1::Execute(u32 cycles)
+ 	if (VU1Fast::s_enabled && (threaded || VU1Fast::s_unthreaded))
+ 	{
+ #if defined(__aarch64__)
+-		if (!threaded || !VU1Pipeline::Enabled() || !VU1Pipeline::Execute(cycles))
++		if (!threaded || !VU1Pipeline::Enabled() || !VU1Pipeline::CheckedExecute(cycles))
+ #endif
+ 			VU1Fast::Execute(cycles, startcycles, threaded);
+ 		VU1.VI[REG_TPC].UL >>= 3;

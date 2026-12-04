@@ -1,0 +1,185 @@
+diff --git a/Source/iop/Iop_Cdvdman.cpp b/Source/iop/Iop_Cdvdman.cpp
+index 71aed539..421809b1 100644
+--- a/Source/iop/Iop_Cdvdman.cpp
++++ b/Source/iop/Iop_Cdvdman.cpp
+@@ -107,6 +107,8 @@ uint32 CCdvdman::CdGetDiskTypeDirect(COpticalMedia* opticalMedia)
+ 	//Assert just to make sure that we're not handling different optical medias
+ 	//(Only one can be inserted at once)
+ 	assert(m_opticalMedia == opticalMedia);
++	//Texel: an ELF booted without a disc has no media, report an empty tray instead of crashing
++	if(!m_opticalMedia) return 0; //SCECdNODISC
+ 	switch(m_opticalMedia->GetMediaBlockType())
+ 	{
+ 	case COpticalMedia::MEDIA_BLOCK_TYPE_2352:
+diff --git a/Source/ui_libretro/main_libretro.cpp b/Source/ui_libretro/main_libretro.cpp
+index 8a07c26f..975126a0 100644
+--- a/Source/ui_libretro/main_libretro.cpp
++++ b/Source/ui_libretro/main_libretro.cpp
+@@ -69,6 +69,29 @@ struct LastOpenCommand
+ 
+ LastOpenCommand m_bootCommand;
+ 
++// Texel: emulated vertical blanks since retro_init, so a frontend can measure emulated speed.
++#include <atomic>
++static std::atomic<uint32_t> g_texelVblankCount{0};
++static CPS2VM::NewFrameEvent::Connection g_texelNewFrameConnection;
++extern "C" __attribute__((visibility("default"))) uint32_t texel_play_vblank_count()
++{
++	return g_texelVblankCount.load();
++}
++
++// Texel: why the game could not be booted (empty when it could), instead of an exception thrown out of retro_run.
++static std::string g_texelBootError;
++extern "C" __attribute__((visibility("default"))) const char* texel_play_boot_error()
++{
++	return g_texelBootError.empty() ? nullptr : g_texelBootError.c_str();
++}
++
++// Texel: the real length of the last state written by retro_serialize (the buffer itself is a fixed 40 MiB).
++static std::atomic<uint64_t> g_texelStateSize{0};
++extern "C" __attribute__((visibility("default"))) uint64_t texel_play_state_size()
++{
++	return g_texelStateSize.load();
++}
++
+ unsigned retro_api_version()
+ {
+ 	return RETRO_API_VERSION;
+@@ -239,6 +262,21 @@ unsigned retro_get_region(void)
+ 	return RETRO_REGION_NTSC;
+ }
+ 
++// Texel: stops the virtual machine around a state save or load. The GS queue is drained meanwhile, because the
++// machine's thread may be waiting on it; this must run on the thread that calls retro_run (it owns the GL context).
++static bool TexelPauseMachine()
++{
++	if(!m_virtualMachine || (m_virtualMachine->GetStatus() == CVirtualMachine::PAUSED)) return false;
++	m_virtualMachine->PauseAsync();
++	auto gsHandler = static_cast<CGSH_OpenGL_Libretro*>(m_virtualMachine->GetGSHandler());
++	while(m_virtualMachine->GetStatus() != CVirtualMachine::PAUSED)
++	{
++		if(gsHandler) gsHandler->FlushMailBox();
++		std::this_thread::yield();
++	}
++	return true;
++}
++
+ size_t retro_serialize_size(void)
+ {
+ 	CLog::GetInstance().Print(LOG_NAME, "%s\n", __FUNCTION__);
+@@ -250,6 +288,7 @@ bool retro_serialize(void* data, size_t size)
+ {
+ 	CLog::GetInstance().Print(LOG_NAME, "%s\n", __FUNCTION__);
+ 
++	bool wasRunning = TexelPauseMachine();
+ 	try
+ 	{
+ 		Framework::CMemStream stateStream;
+@@ -260,14 +299,16 @@ bool retro_serialize(void* data, size_t size)
+ 		m_virtualMachine->m_ee->m_gs->SaveState(archive);
+ 
+ 		archive.Write(stateStream);
++		g_texelStateSize = stateStream.GetSize();
+ 		stateStream.Seek(0, Framework::STREAM_SEEK_DIRECTION::STREAM_SEEK_SET);
+ 		stateStream.Read(data, size);
+ 	}
+ 	catch(...)
+ 	{
++		if(wasRunning) m_virtualMachine->Resume();
+ 		return false;
+ 	}
+-
++	if(wasRunning) m_virtualMachine->Resume();
+ 	return true;
+ }
+ 
+@@ -275,6 +316,10 @@ bool retro_unserialize(const void* data, size_t size)
+ {
+ 	CLog::GetInstance().Print(LOG_NAME, "%s\n", __FUNCTION__);
+ 
++	bool wasRunning = TexelPauseMachine();
++	//Texel: compiled blocks leave their memory pages read-only, and only the machine's own thread handles
++	//the resulting faults. Drop the blocks and the protection before the state is written over them.
++	m_virtualMachine->m_ee->m_EE.m_executor->Reset();
+ 	try
+ 	{
+ 		Framework::CPtrStream stateStream(data, size);
+@@ -294,10 +339,11 @@ bool retro_unserialize(const void* data, size_t size)
+ 	}
+ 	catch(...)
+ 	{
++		if(wasRunning) m_virtualMachine->Resume();
+ 		return false;
+ 	}
+-
+ 	m_virtualMachine->OnMachineStateChange();
++	if(wasRunning) m_virtualMachine->Resume();
+ 	return true;
+ }
+ 
+@@ -429,17 +475,30 @@ void retro_run()
+ 		if(m_virtualMachine)
+ 		{
+ 			// m_virtualMachine->Pause();
+-			m_virtualMachine->Reset();
+-			if(m_bootCommand.type == BootType::CD)
++			first_run = true;
++			try
++			{
++				m_virtualMachine->Reset();
++				if(m_bootCommand.type == BootType::CD)
++				{
++					m_virtualMachine->m_ee->m_os->BootFromCDROM();
++				}
++				else
++				{
++					m_virtualMachine->m_ee->m_os->BootFromFile(m_bootCommand.path);
++				}
++			}
++			catch(const std::exception& exception)
+ 			{
+-				m_virtualMachine->m_ee->m_os->BootFromCDROM();
++				g_texelBootError = exception.what();
++				return;
+ 			}
+-			else
++			catch(...)
+ 			{
+-				m_virtualMachine->m_ee->m_os->BootFromFile(m_bootCommand.path);
++				g_texelBootError = "The game could not be started.";
++				return;
+ 			}
+ 			m_virtualMachine->Resume();
+-			first_run = true;
+ 			CLog::GetInstance().Print(LOG_NAME, "%s\n", "Start Game");
+ 		}
+ 	}
+@@ -558,6 +617,8 @@ void retro_init()
+ 
+ 	m_virtualMachine = new CPS2VM();
+ 	m_virtualMachine->Initialize();
++	g_texelNewFrameConnection = m_virtualMachine->OnNewFrame.Connect([]() { g_texelVblankCount++; });
++	g_texelBootError.clear();
+ 
+ 	//Disable frame limiter, RetroArch handles this on its own
+ 	CAppConfig::GetInstance().SetPreferenceBoolean(PREF_PS2_LIMIT_FRAMERATE, false);
+@@ -574,6 +635,7 @@ void retro_deinit()
+ 
+ 	if(m_virtualMachine)
+ 	{
++		g_texelNewFrameConnection.reset();
+ 		m_virtualMachine->PauseAsync();
+ 		auto gsHandler = static_cast<CGSH_OpenGL_Libretro*>(m_virtualMachine->GetGSHandler());
+ 		if(gsHandler)
+diff --git a/deps/CodeGen b/deps/CodeGen
+--- a/deps/CodeGen
++++ b/deps/CodeGen
+@@ -1 +1 @@
+-Subproject commit a5009f7dca062695b8e5aebbd71e67b4ddfa9251
++Subproject commit a5009f7dca062695b8e5aebbd71e67b4ddfa9251-dirty
+diff --git a/deps/libchdr b/deps/libchdr
+--- a/deps/libchdr
++++ b/deps/libchdr
+@@ -1 +1 @@
+-Subproject commit 284e38b6e53e0a7270cc234934e45230ed915a25
++Subproject commit 284e38b6e53e0a7270cc234934e45230ed915a25-dirty

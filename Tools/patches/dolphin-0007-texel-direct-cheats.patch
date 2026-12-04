@@ -1,0 +1,146 @@
+diff --git a/Source/Core/Core/PatchEngine.cpp b/Source/Core/Core/PatchEngine.cpp
+index e162b6e..1a03581 100644
+--- a/Source/Core/Core/PatchEngine.cpp
++++ b/Source/Core/Core/PatchEngine.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "Core/PatchEngine.h"
+ 
++#include <atomic>
++
+ #include <algorithm>
+ #include <array>
+ #include <iterator>
+@@ -46,6 +48,44 @@ constexpr std::array<const char*, 3> s_patch_type_strings{{
+ }};
+ 
+ static std::vector<Patch> s_on_frame;
++static std::mutex s_frontend_patch_mutex;
++static std::atomic<bool> s_has_frontend_patch{false};
++static std::vector<Patch> s_frontend_patches;
++
++// Unencrypted MEM1 writes shared by Action Replay and Gecko. The other code types
++// have different meanings between the two engines and are deliberately rejected.
++bool SetFrontendDirectWrites(const u32* pairs, std::size_t count)
++{
++  if (count != 0 && !pairs)
++    return false;
++
++  std::vector<Patch> patches;
++  if (count)
++  {
++    Patch patch;
++    patch.enabled = true;
++    patch.entries.reserve(count);
++    for (std::size_t i = 0; i < count; ++i)
++    {
++      const u32 code = pairs[2 * i], value = pairs[2 * i + 1];
++      const u32 offset = code & 0x01ffffff, type = code >> 25;
++      if (type > 2)
++        return false;
++      const u32 width = 1u << type;
++      if (offset > 0x01800000 - width || offset % width != 0 ||
++          (type == 0 && (value > 0xff || offset == 0)) || (type == 1 && value > 0xffff))
++        return false;
++      patch.entries.emplace_back(static_cast<PatchType>(type), 0x80000000 | offset, value);
++    }
++    patches.emplace_back(std::move(patch));
++  }
++
++  std::lock_guard lock(s_frontend_patch_mutex);
++  s_frontend_patches.swap(patches);
++  s_has_frontend_patch.store(!s_frontend_patches.empty(), std::memory_order_relaxed);
++  return true;
++}
++
+ static std::vector<std::size_t> s_on_frame_memory;
+ static std::mutex s_on_frame_memory_mutex;
+ 
+@@ -344,6 +384,11 @@ bool ApplyFramePatches(Core::System& system)
+   }
+ 
+   ApplyPatches(guard, s_on_frame);
++  if (s_has_frontend_patch.load(std::memory_order_relaxed))
++  {
++    std::lock_guard lock(s_frontend_patch_mutex);
++    ApplyPatches(guard, s_frontend_patches);
++  }
+   ApplyMemoryPatches(guard, s_on_frame_memory);
+ 
+   // Run the Gecko code handler
+@@ -353,16 +398,24 @@ bool ApplyFramePatches(Core::System& system)
+   return true;
+ }
+ 
+-void Shutdown()
++static void ClearGamePatches()
+ {
+   s_on_frame.clear();
+   ActionReplay::ApplyCodes({}, "", 0);
+   Gecko::Shutdown();
+ }
+ 
++void Shutdown()
++{
++  ClearGamePatches();
++  SetFrontendDirectWrites(nullptr, 0);
++}
++
+ void Reload(Core::System& system)
+ {
+-  Shutdown();
++  // Resolving the boot disc reloads its compatibility INI after retro_load_game.
++  // Keep the frontend's saved per-game codes until the VM actually shuts down.
++  ClearGamePatches();
+   LoadPatches();
+   ApplyStartupPatches(system);
+ }
+diff --git a/Source/Core/Core/PatchEngine.h b/Source/Core/Core/PatchEngine.h
+index 7acff86..160e30d 100644
+--- a/Source/Core/Core/PatchEngine.h
++++ b/Source/Core/Core/PatchEngine.h
+@@ -57,6 +57,8 @@ void LoadPatchSection(const std::string& section, std::vector<Patch>* patches,
+ void SavePatchSection(Common::IniFile* local_ini, std::span<const Patch> patches);
+ void LoadPatches();
+ 
++bool SetFrontendDirectWrites(const u32* pairs, std::size_t count);
++
+ void AddMemoryPatch(std::size_t index);
+ void RemoveMemoryPatch(std::size_t index);
+ 
+diff --git a/Source/Core/DolphinLibretro/Main.cpp b/Source/Core/DolphinLibretro/Main.cpp
+index 97ba667..a82b005 100644
+--- a/Source/Core/DolphinLibretro/Main.cpp
++++ b/Source/Core/DolphinLibretro/Main.cpp
+@@ -1,4 +1,5 @@
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <cstdint>
+ #include <libretro.h>
+@@ -639,6 +640,25 @@ bool retro_unserialize(const void* data, size_t size)
+   return true;
+ }
+ 
++RETRO_API bool texel_dolphin_get_disc_id(char* id, uint16_t* revision)
++{
++  if (!id || !revision)
++    return false;
++  const auto& config = SConfig::GetInstance();
++  const auto& game_id = config.GetGameID();
++  if (game_id.size() != 6)
++    return false;
++  std::copy_n(game_id.begin(), 6, id);
++  *revision = config.GetRevision();
++  return true;
++}
++
++// This independent list preserves the game-specific compatibility patches when toggled.
++RETRO_API bool texel_dolphin_set_direct_cheats(const uint32_t* pairs, size_t count)
++{
++  return PatchEngine::SetFrontendDirectWrites(pairs, count);
++}
++
+ unsigned retro_get_region()
+ {
+   Core::System& system = Core::System::GetInstance();

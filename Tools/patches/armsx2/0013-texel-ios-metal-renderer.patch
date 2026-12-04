@@ -1,0 +1,255 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index fd36301..fc116fa 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -340,11 +340,83 @@ void Host::EndTextInput()
+ {
+ }
+ 
++// The frontend owns the layer until the VM and GS threads have stopped.
++static std::atomic<void*> texel_metal_layer{nullptr};
++static std::atomic_bool texel_requested_pause{false};
++extern "C" RETRO_API void texel_ps2_set_direct_layer(void* layer)
++{
++	texel_requested_pause.store(false, std::memory_order_release);
++	texel_metal_layer.store(layer, std::memory_order_release);
++}
++extern "C" RETRO_API void* texel_ps2_get_direct_layer()
++{
++	return texel_metal_layer.load(std::memory_order_acquire);
++}
++
++// Both calls run between frontend frames. The VM owns the GS command ring.
++static bool texel_paused_vm = false;
++extern "C" RETRO_API void texel_ps2_pause_direct(bool pause)
++{
++	if (!texel_ps2_get_direct_layer())
++		return;
++	texel_requested_pause.store(pause, std::memory_order_release);
++	if (!LibretroCore::s_vm_thread_running.load(std::memory_order_acquire) ||
++		!VMManager::HasValidVM())
++		return;
++	Host::RunOnCPUThread([pause]() {
++		const auto state = VMManager::GetState();
++		if (pause && state == VMState::Running)
++		{
++			VMManager::SetState(VMState::Paused);
++			texel_paused_vm = true;
++		}
++		else if (!pause && texel_paused_vm)
++		{
++			texel_paused_vm = false;
++			if (state == VMState::Paused)
++				VMManager::SetState(VMState::Running);
++		}
++	}, true);
++}
++
++// The caller supplies a 320 x 240 RGBA buffer. A menu or an explicit save requests a picture.
++extern "C" RETRO_API bool texel_ps2_direct_thumbnail(void* dst, size_t capacity, u32* width, u32* height)
++{
++	if (!dst || !width || !height || !texel_ps2_get_direct_layer() ||
++		!LibretroCore::s_vm_thread_running.load(std::memory_order_acquire) || !VMManager::HasValidVM())
++		return false;
++	bool copied = false;
++	Host::RunOnCPUThread([&]() {
++		if (!VMManager::HasValidVM())
++			return;
++		std::vector<u32> pixels;
++		u32 w = 0, h = 0;
++		if (!MTGS::SaveMemorySnapshot(320, 240, true, false, &w, &h, &pixels) ||
++			!w || !h || w > 320 || h > 240 || pixels.size() != static_cast<size_t>(w) * h ||
++			pixels.size() > capacity / sizeof(u32))
++			return;
++		std::memcpy(dst, pixels.data(), pixels.size() * sizeof(u32));
++		*width = w;
++		*height = h;
++		copied = true;
++	}, true);
++	return copied;
++}
++
+ static std::optional<WindowInfo> BuildLibretroWindowInfo()
+ {
+ 	// M1: no surface at all — the Null renderer is the only allowed provider.
+ 	// M2 will return a WindowInfo describing the negotiated Vulkan context.
+ 	WindowInfo wi;
++	if (void* layer = texel_ps2_get_direct_layer())
++	{
++		wi.type = WindowInfo::Type::MacOS;
++		wi.window_handle = layer;
++		wi.surface_width = 640;
++		wi.surface_height = 480;
++		wi.surface_scale = 1.0f;
++		return wi;
++	}
+ 	wi.type = WindowInfo::Type::Surfaceless;
+ 	wi.surface_width = LibretroCore::kFrameWidth;
+ 	wi.surface_height = LibretroCore::kFrameHeight;
+@@ -762,7 +834,15 @@ void LibretroCore::CPUThreadMain(VMBootParameters initial_params)
+ 						s_shutdown_requested.store(true, std::memory_order_release);
+ 						break;
+ 					}
+-					VMManager::SetState(VMState::Running);
++					if (texel_requested_pause.load(std::memory_order_acquire))
++					{
++						texel_paused_vm = true;
++						VMManager::SetState(VMState::Paused);
++					}
++					else
++					{
++						VMManager::SetState(VMState::Running);
++					}
+ 					continue;
+ 				}
+ 
+@@ -2065,7 +2145,9 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game)
+ 	};
+ #endif // ENABLE_VULKAN
+ 
+-	bool have_context = false;
++	texel_paused_vm = false;
++	const bool direct_metal = texel_ps2_get_direct_layer() != nullptr;
++	bool have_context = direct_metal;
+ 	for (size_t i = 0; i < candidate_count && !have_context; ++i)
+ 	{
+ 		switch (candidates[i])
+@@ -2091,7 +2173,12 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game)
+ 	// through whichever context this ended up with.
+ 	const bool software = (renderer_setting == static_cast<int>(GSRendererType::SW));
+ 	GSRendererType granted = GSRendererType::Null;
+-	if (have_context)
++	if (direct_metal)
++	{
++		granted = GSRendererType::Metal;
++		log_cb(RETRO_LOG_INFO, "texel-native Metal layer accepted\n");
++	}
++	else if (have_context)
+ 	{
+ 		if (LibretroCore::s_hw_render_gl)
+ 			granted = GSRendererType::OGL;
+@@ -2106,7 +2193,7 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game)
+ 
+ 	if (!software && granted != static_cast<GSRendererType>(renderer_setting))
+ 	{
+-		if (have_context)
++		if (have_context && !direct_metal)
+ 		{
+ 			log_cb(RETRO_LOG_WARN, "Renderer was set to %s, but the frontend gave a %s context; using that instead.\n",
+ 				renderer_setting == static_cast<int>(GSRendererType::OGL) ? "OpenGL" : "Vulkan",
+@@ -2263,6 +2350,9 @@ RETRO_API void retro_run(void)
+ 		}
+ 	}
+ 
++	if (texel_ps2_get_direct_layer())
++		video_cb(nullptr, 640, 480, 0);
++	else
+ #ifdef ENABLE_VULKAN
+ 	if (LibretroCore::s_hw_render_vulkan)
+ 	{
+diff --git a/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm b/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm
+index 23c13cc..9d7e0f3 100644
+--- a/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm
++++ b/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm
+@@ -1132,6 +1132,12 @@ static void OnMainThread(Fn&& fn)
+ 		dispatch_sync(dispatch_get_main_queue(), fn);
+ }
+ 
++extern "C" void* texel_ps2_get_direct_layer() __attribute__((weak_import));
++static CAMetalLayer* TexelHostLayer()
++{
++	return texel_ps2_get_direct_layer ? (__bridge CAMetalLayer*)texel_ps2_get_direct_layer() : nil;
++}
++
+ RenderAPI GSDeviceMTL::GetRenderAPI() const
+ {
+ 	return RenderAPI::Metal;
+@@ -1338,10 +1344,15 @@ static bool ConvertShaderNotNeeded(ShaderConvert shader)
+ 		if (!AcquireWindow(true))
+ 			return false;
+ 
+-		OnMainThread([this]
++		if (CAMetalLayer* direct = TexelHostLayer())
++		{
++			m_layer = MRCRetain(direct);
++			[m_layer setDevice:m_dev.dev];
++		}
++		else
+ 		{
+-			AttachSurfaceOnMainThread();
+-		});
++			OnMainThread([this] { AttachSurfaceOnMainThread(); });
++		}
+ 
+ 		// Metal does not support mailbox.
+ 		m_vsync_mode = (m_vsync_mode == GSVSyncMode::Mailbox) ? GSVSyncMode::FIFO : m_vsync_mode;
+@@ -1699,7 +1710,8 @@ static bool ConvertShaderNotNeeded(ShaderConvert shader)
+ {
+ 	if (!m_layer)
+ 		return;
+-	OnMainThread([this]{ DetachSurfaceOnMainThread(); });
++	if (!TexelHostLayer())
++		OnMainThread([this]{ DetachSurfaceOnMainThread(); });
+ 	m_layer = nullptr;
+ }
+ 
+@@ -1713,7 +1725,15 @@ static bool ConvertShaderNotNeeded(ShaderConvert shader)
+ 	if (m_window_info.type == WindowInfo::Type::Surfaceless)
+ 		return true;
+ 
+-	OnMainThread([this] { AttachSurfaceOnMainThread(); });
++	if (CAMetalLayer* direct = TexelHostLayer())
++	{
++		m_layer = MRCRetain(direct);
++		[m_layer setDevice:m_dev.dev];
++	}
++	else
++	{
++		OnMainThread([this] { AttachSurfaceOnMainThread(); });
++	}
+ 	return true;
+ }
+ 
+@@ -1842,7 +1862,15 @@ static bool ConvertShaderNotNeeded(ShaderConvert shader)
+ 		ImGui::EndFrame();
+ 		return PresentResult::FrameSkipped;
+ 	}
+-	[m_pass_desc colorAttachments][0].texture = [m_current_drawable texture];
++	id<MTLTexture> texture = [m_current_drawable texture];
++	if (TexelHostLayer())
++	{
++		// Calculate the presentation rectangle in the coordinates of this drawable.
++		// UIKit may already have resized the layer for the next drawable.
++		m_window_info.surface_width = static_cast<u32>(texture.width);
++		m_window_info.surface_height = static_cast<u32>(texture.height);
++	}
++	[m_pass_desc colorAttachments][0].texture = texture;
+ 	id<MTLRenderCommandEncoder> enc = [buf renderCommandEncoderWithDescriptor:m_pass_desc];
+ 	[enc setLabel:@"Present"];
+ 	m_current_render.encoder = MRCRetain(enc);
+@@ -1857,6 +1885,7 @@ static bool ConvertShaderNotNeeded(ShaderConvert shader)
+ 	EndRenderPass();
+ 	if (m_current_drawable)
+ 	{
++
+ 		const bool use_present_drawable = m_use_present_drawable == UsePresentDrawable::Always ||
+ 			(m_use_present_drawable == UsePresentDrawable::IfVsync && m_vsync_mode == GSVSyncMode::FIFO);
+ 
+diff --git a/pcsx2/GS/Renderers/Metal/GSMTLDeviceInfo.mm b/pcsx2/GS/Renderers/Metal/GSMTLDeviceInfo.mm
+index 6fd2f0a..72f9315 100644
+--- a/pcsx2/GS/Renderers/Metal/GSMTLDeviceInfo.mm
++++ b/pcsx2/GS/Renderers/Metal/GSMTLDeviceInfo.mm
+@@ -12,6 +12,13 @@
+ static id<MTLLibrary> loadMainLibrary(id<MTLDevice> dev, NSString* name)
+ {
+ 	NSString* path = [[NSBundle mainBundle] pathForResource:name ofType:@"metallib"];
++#if TARGET_OS_IOS && !TARGET_OS_SIMULATOR
++	if (!path)
++	{
++		NSURL* url = [NSBundle.mainBundle.privateFrameworksURL URLByAppendingPathComponent:@"armsx2_libretro.framework"];
++		path = [[NSBundle bundleWithURL:url] pathForResource:name ofType:@"metallib"];
++	}
++#endif
+ 	if (!path)
+ 	{
+ 		std::string ssname = std::string([name UTF8String]) + ".metallib";

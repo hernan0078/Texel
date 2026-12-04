@@ -1,0 +1,22 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index b8b23a5..6c3ba4c 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -522,7 +522,16 @@ void Host::OnVMResumed()
+ void Host::OnGameChanged(const std::string& title, const std::string& elf_override, const std::string& disc_path,
+ 	const std::string& disc_serial, u32 disc_crc, u32 current_crc)
+ {
+-	const bool tested_disc = disc_serial == "SCUS-97399";
++	// Texel: these speed-ups were validated on God of War US. TEXEL_PS2_SPEEDUPS=all enables them for any disc,
++	// for testing other games before adding their serials here.
++	static const bool all_discs = [] {
++		const char* value = std::getenv("TEXEL_PS2_SPEEDUPS");
++		return value && std::strcmp(value, "all") == 0;
++	}();
++	// SCUS-97399 God of War (US); SCUS-97472 Shadow of the Colossus (US): +45% PS2 frames/s in its opening scene on an
++	// iPhone 18 Pro (20.4-20.9 -> 28.1-30.6), picture checked.
++	const bool tested_disc = all_discs || disc_serial == "SCUS-97399" || disc_serial == "SCUS-97472";
++	INFO_LOG("Texel speed-ups {} for serial {}", tested_disc ? "on" : "off", disc_serial);
+ 	NoJITImprovements::SetWordFetchGameEnabled(tested_disc);
+ 	EECountedLoop::SetGameEnabled(tested_disc);
+ 	IopIdleLoop::SetGameEnabled(tested_disc);

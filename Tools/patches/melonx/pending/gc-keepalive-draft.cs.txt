@@ -1,0 +1,75 @@
+using System;
+using System.Threading;
+
+namespace Texel.SwitchCore
+{
+    // Ported from RewindBox (github.com/TarbleFR/RewindBox, GPL-3.0), build-utils/melonx/adapt_bgc_keepalive.py.
+    // .NET 10's workstation background GC thread leaves after 20 s without work. NativeAOT starts the next one without
+    // waiting for it to register, so that background gen2 runs blocking and compacting instead (0.1-1 s freezes). While
+    // a session runs, this asks for a background gen2 12-16 s after the last one, while the thread still exists, so the
+    // thread never leaves. Only for a heap of at least MinimumHeapBytes; TEXEL_SWITCH_GC_KEEPALIVE=0 turns it off.
+    internal static class GcKeepAlive
+    {
+        private const long WindowStartMs = 12_000;
+        private const long WindowEndMs = 16_000;
+        private const int PollMs = 250;
+        private static readonly long MinimumHeapBytes =
+            (long.TryParse(Environment.GetEnvironmentVariable("TEXEL_SWITCH_GC_KEEPALIVE_MIB"), out long mib) ? mib : 192) << 20;
+        private static readonly bool Enabled = Environment.GetEnvironmentVariable("TEXEL_SWITCH_GC_KEEPALIVE") != "0";
+
+        private static Thread _thread;
+        private static volatile bool _stop;
+        public static long Requests;
+
+        public static void Start()
+        {
+            if (!Enabled) return;
+            _stop = false;
+            try
+            {
+                _thread = new Thread(Loop) { IsBackground = true, Name = "Texel.GcKeepAlive", Priority = ThreadPriority.BelowNormal };
+                _thread.Start();
+            }
+            catch { _thread = null; }
+        }
+
+        public static void Stop()
+        {
+            if (_thread == null) return;
+            _stop = true;
+            _thread.Join();
+            _thread = null;
+        }
+
+        private static void Loop()
+        {
+            try
+            {
+                long lastIndex = GC.GetGCMemoryInfo(GCKind.Background).Index;
+                long lastChange = -1;
+                while (!_stop)
+                {
+                    Thread.Sleep(PollMs);
+                    long now = Environment.TickCount64;
+                    long index = GC.GetGCMemoryInfo(GCKind.Background).Index;
+                    if (index != lastIndex)
+                    {
+                        lastIndex = index;
+                        lastChange = now;
+                        continue;
+                    }
+                    // Never before the session's first background gen2 (no thread yet), never after 16 s (the thread may be
+                    // leaving, and asking could start the race itself).
+                    if (lastChange < 0) continue;
+                    long since = now - lastChange;
+                    if (since < WindowStartMs || since > WindowEndMs) continue;
+                    if (GC.GetGCMemoryInfo().HeapSizeBytes < MinimumHeapBytes) continue;
+                    GC.Collect(2, GCCollectionMode.Forced, blocking: false, compacting: false);
+                    Interlocked.Increment(ref Requests);
+                    lastChange = now;
+                }
+            }
+            catch { } // Never change the emulator's result.
+        }
+    }
+}

@@ -1,0 +1,226 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index fc116fa..f297041 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -504,6 +504,7 @@ void Host::OnVMStarted()
+ void Host::OnVMDestroyed()
+ {
+ 	NoJITImprovements::SetWordFetchGameEnabled(false);
++	NoJITImprovements::SetDirectEEDataGameEnabled(false);
+ 	EECountedLoop::SetGameEnabled(false);
+ 	IopIdleLoop::SetGameEnabled(false);
+ #if defined(__aarch64__)
+@@ -524,6 +525,7 @@ void Host::OnGameChanged(const std::string& title, const std::string& elf_overri
+ {
+ 	const bool tested_disc = disc_serial == "SCUS-97399";
+ 	NoJITImprovements::SetWordFetchGameEnabled(tested_disc);
++	NoJITImprovements::SetDirectEEDataGameEnabled(tested_disc);
+ 	EECountedLoop::SetGameEnabled(tested_disc);
+ 	IopIdleLoop::SetGameEnabled(tested_disc);
+ #if defined(__aarch64__)
+diff --git a/pcsx2/R5900OpcodeImpl.cpp b/pcsx2/R5900OpcodeImpl.cpp
+index d922711..ac443cd 100644
+--- a/pcsx2/R5900OpcodeImpl.cpp
++++ b/pcsx2/R5900OpcodeImpl.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "R5900.h"
+ #include "R5900OpcodeTables.h"
++#include "vtlb.h"
++#include "no-jit-improvements.h"
+ #include "GS.h"
+ #include "ps2/BiosTools.h"
+ #include "DebugTools/DebugInterface.h"
+@@ -23,6 +25,65 @@ extern void intChargeSkippedHandlerCycles(u32);
+ #include "fmt/format.h"
+ 
+ GS_VideoMode gsVideoMode = GS_VideoMode::Uninitialized;
++
++namespace EEDataAccess
++{
++	static std::atomic_bool enabled{false};
++
++	// The opcode handlers still run their normal address and counter logic.
++	// Cache emulation and device-backed pages use the original vTLB callbacks.
++	static __fi void* Direct(u32 address)
++	{
++		if (!enabled.load(std::memory_order_relaxed) || CHECK_CACHE)
++			return nullptr;
++		const auto page = vtlb_private::vtlbdata.vmap[address >> vtlb_private::VTLB_PAGE_BITS];
++		return page.isHandler(address) ? nullptr : reinterpret_cast<void*>(page.assumePtr(address));
++	}
++
++	template <typename T> static __fi T Load(u32 address)
++	{
++		if (const void* ptr = Direct(address))
++		{
++			T data;
++			std::memcpy(&data, ptr, sizeof(data));
++			return data;
++		}
++		return vtlb_memRead<T>(address);
++	}
++
++	template <typename T> static __fi void Store(u32 address, T data)
++	{
++		if (void* ptr = Direct(address))
++			std::memcpy(ptr, &data, sizeof(data));
++		else
++			vtlb_memWrite<T>(address, data);
++	}
++
++	static __fi void LoadQuad(u32 address, u128* value)
++	{
++		if (const void* ptr = Direct(address))
++			std::memcpy(value, ptr, sizeof(*value));
++		else
++			memRead128(address, value);
++	}
++
++	static __fi void StoreQuad(u32 address, const u128& value)
++	{
++		if (void* ptr = Direct(address))
++			std::memcpy(ptr, &value, sizeof(value));
++		else
++			memWrite128(address, value);
++	}
++}
++
++void NoJITImprovements::SetDirectEEDataGameEnabled(bool value)
++{
++	static const bool allowed = [] {
++		const char* setting = std::getenv("TEXEL_EE_DIRECT_DATA");
++		return !setting || std::strcmp(setting, "off") != 0;
++	}();
++	EEDataAccess::enabled.store(value && allowed, std::memory_order_relaxed);
++}
+ bool gsIsInterlaced = false;
+ 
+ static __fi bool _add64_Overflow( s64 x, s64 y, s64 &ret )
+@@ -526,7 +587,7 @@ __noinline static void RaiseAddressError(u32 addr, bool store)
+ void LB()
+ {
+ 	u32 addr = cpuRegs.GPR.r[_Rs_].UL[0] + _Imm_;
+-	s8 temp = memRead8(addr);
++	s8 temp = EEDataAccess::Load<mem8_t>(addr);
+ 
+ 	if (!_Rt_) return;
+ 	cpuRegs.GPR.r[_Rt_].SD[0] = temp;
+@@ -542,7 +603,7 @@ void LB()
+ void LBU()
+ {
+ 	u32 addr = cpuRegs.GPR.r[_Rs_].UL[0] + _Imm_;
+-	u8 temp = memRead8(addr);
++	u8 temp = EEDataAccess::Load<mem8_t>(addr);
+ 
+ 	if (!_Rt_) return;
+ 	cpuRegs.GPR.r[_Rt_].UD[0] = temp;
+@@ -562,7 +623,7 @@ void LH()
+ 	if (addr & 1) [[unlikely]]
+ 		RaiseAddressError(addr, false);
+ 
+-	s16 temp = memRead16(addr);
++	s16 temp = EEDataAccess::Load<mem16_t>(addr);
+ 
+ 	if (!_Rt_) return;
+ 	cpuRegs.GPR.r[_Rt_].SD[0] = temp;
+@@ -582,7 +643,7 @@ void LHU()
+ 	if (addr & 1) [[unlikely]]
+ 		RaiseAddressError(addr, false);
+ 
+-	u16 temp = memRead16(addr);
++	u16 temp = EEDataAccess::Load<mem16_t>(addr);
+ 
+ 	if (!_Rt_) return;
+ 	cpuRegs.GPR.r[_Rt_].UD[0] = temp;
+@@ -602,7 +663,7 @@ void LW()
+ 	if (addr & 3) [[unlikely]]
+ 		RaiseAddressError(addr, false);
+ 
+-	u32 temp = memRead32(addr);
++	u32 temp = EEDataAccess::Load<mem32_t>(addr);
+ 
+ 	if (!_Rt_) return;
+ 	cpuRegs.GPR.r[_Rt_].SD[0] = (s32)temp;
+@@ -622,7 +683,7 @@ void LWU()
+ 	if (addr & 3) [[unlikely]]
+ 		RaiseAddressError(addr, false);
+ 
+-	u32 temp = memRead32(addr);
++	u32 temp = EEDataAccess::Load<mem32_t>(addr);
+ 
+ 	if (!_Rt_) return;
+ 	cpuRegs.GPR.r[_Rt_].UD[0] = temp;
+@@ -710,7 +771,7 @@ void LD()
+ 	if (addr & 7) [[unlikely]]
+ 		RaiseAddressError(addr, false);
+ 
+-	u64 temp = memRead64(addr);
++	u64 temp = EEDataAccess::Load<mem64_t>(addr);
+ 
+ 	if (!_Rt_) return;
+ 	cpuRegs.GPR.r[_Rt_].UD[0] = temp;
+@@ -759,13 +820,13 @@ void LQ()
+ 	// an address error due to unaligned access isn't possible like it is on other loads/stores.
+ 
+ 	u32 addr = cpuRegs.GPR.r[_Rs_].UL[0] + _Imm_;
+-	memRead128(addr & ~0xf, (u128*)gpr_GetWritePtr(_Rt_));
++	EEDataAccess::LoadQuad(addr & ~0xf, (u128*)gpr_GetWritePtr(_Rt_));
+ }
+ 
+ void SB()
+ {
+ 	u32 addr = cpuRegs.GPR.r[_Rs_].UL[0] + _Imm_;
+-	memWrite8(addr, cpuRegs.GPR.r[_Rt_].UC[0]);
++	EEDataAccess::Store<mem8_t>(addr, cpuRegs.GPR.r[_Rt_].UC[0]);
+ }
+ 
+ void SH()
+@@ -775,7 +836,7 @@ void SH()
+ 	if (addr & 1) [[unlikely]]
+ 		RaiseAddressError(addr, true);
+ 
+-	memWrite16(addr, cpuRegs.GPR.r[_Rt_].US[0]);
++	EEDataAccess::Store<mem16_t>(addr, cpuRegs.GPR.r[_Rt_].US[0]);
+ }
+ 
+ void SW()
+@@ -785,7 +846,7 @@ void SW()
+ 	if (addr & 3) [[unlikely]]
+ 		RaiseAddressError(addr, true);
+ 
+-  memWrite32(addr, cpuRegs.GPR.r[_Rt_].UL[0]);
++  EEDataAccess::Store<mem32_t>(addr, cpuRegs.GPR.r[_Rt_].UL[0]);
+ }
+ 
+ static const u32 SWL_MASK[4] = { 0xffffff00, 0xffff0000, 0xff000000, 0x00000000 };
+@@ -842,7 +903,7 @@ void SD()
+ 	if (addr & 7) [[unlikely]]
+ 		RaiseAddressError(addr, true);
+ 
+-    memWrite64(addr,cpuRegs.GPR.r[_Rt_].UD[0]);
++    EEDataAccess::Store<mem64_t>(addr,cpuRegs.GPR.r[_Rt_].UD[0]);
+ }
+ 
+ static const u64 SDL_MASK[8] =
+@@ -884,7 +945,7 @@ void SQ()
+ 	// an address error due to unaligned access isn't possible like it is on other loads/stores.
+ 
+ 	u32 addr = cpuRegs.GPR.r[_Rs_].UL[0] + _Imm_;
+-	memWrite128(addr & ~0xf, cpuRegs.GPR.r[_Rt_].UQ);
++	EEDataAccess::StoreQuad(addr & ~0xf, cpuRegs.GPR.r[_Rt_].UQ);
+ }
+ 
+ /*********************************************************
+diff --git a/pcsx2/no-jit-improvements.h b/pcsx2/no-jit-improvements.h
+index f0484cd..fdc83bd 100644
+--- a/pcsx2/no-jit-improvements.h
++++ b/pcsx2/no-jit-improvements.h
+@@ -24,6 +24,7 @@ namespace NoJITImprovements
+ 
+ 	// Select fetching each instruction from the active mapping for validated games.
+ 	void SetWordFetchGameEnabled(bool enabled);
++	void SetDirectEEDataGameEnabled(bool enabled);
+ 	void DiscardEEBlock(u32 pc);
+ 
+ 	// Drops all cached blocks without releasing the fixed cache allocation.

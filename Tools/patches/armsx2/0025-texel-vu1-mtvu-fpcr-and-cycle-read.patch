@@ -1,0 +1,57 @@
+diff --git a/pcsx2/VU1microInterp.cpp b/pcsx2/VU1microInterp.cpp
+index ef83819..eeecaac 100644
+--- a/pcsx2/VU1microInterp.cpp
++++ b/pcsx2/VU1microInterp.cpp
+@@ -1553,9 +1553,39 @@ void InterpVU1::Step()
+ 	vu1Exec(&VU1);
+ }
+ 
++// Texel: on the MTVU thread, which only runs VU1 programs and integer VIF unpacks, leave the VU1 rounding mode
++// set between programs instead of writing FPCR on entry and again on exit (each write stalls the pipeline, and
++// some games run ~450,000 programs a second). TEXEL_VU1_FPCR=restore brings back the per-program save/restore.
++static bool KeepVU1FPCROnThread()
++{
++	static const bool keep = [] {
++		const char* value = std::getenv("TEXEL_VU1_FPCR");
++		return !(value && std::strcmp(value, "restore") == 0);
++	}();
++	return keep;
++}
++
++struct VU1FPCRScope
++{
++	bool restore;
++	FPControlRegister previous;
++	__fi explicit VU1FPCRScope(bool threaded)
++		: restore(!(threaded && KeepVU1FPCROnThread()))
++		, previous(FPControlRegister::GetCurrent())
++	{
++		if (restore || previous != EmuConfig.Cpu.VU1FPCR)
++			FPControlRegister::SetCurrent(EmuConfig.Cpu.VU1FPCR);
++	}
++	__fi ~VU1FPCRScope()
++	{
++		if (restore)
++			FPControlRegister::SetCurrent(previous);
++	}
++};
++
+ void InterpVU1::Execute(u32 cycles)
+ {
+-	const FPControlRegisterBackup fpcr_backup(EmuConfig.Cpu.VU1FPCR);
++	const VU1FPCRScope fpcr_scope(THREAD_VU1);
+ 
+ 	VU1.VI[REG_TPC].UL <<= 3;
+ #ifdef PCSX2_RECOMPILER_TESTS
+@@ -1594,7 +1624,10 @@ void InterpVU1::Execute(u32 cycles)
+ 			VU1Fast::Execute(cycles, startcycles, threaded);
+ 		// Texel 0021: wrap TPC as upstream 2.9.7 does for the classic loop (a stop after the last pair leaves pair 0).
+ 		VU1.VI[REG_TPC].UL = (VU1.VI[REG_TPC].UL & VU1_PROGMASK) >> 3;
+-		VU1.nextBlockCycles = (VU1.cycle - cpuRegs.cycle) + 1;
++		// Only the EE-thread VU1 path reads nextBlockCycles (vif1VUFinish). On the MTVU thread, reading
++		// cpuRegs.cycle pulls a cache line the EE thread writes constantly.
++		if (!threaded)
++			VU1.nextBlockCycles = (VU1.cycle - cpuRegs.cycle) + 1;
+ #ifdef PCSX2_RECOMPILER_TESTS
+ 		vu1_trace::finish(trace);
+ #endif

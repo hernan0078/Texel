@@ -1,0 +1,45 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 89d675a..910454a 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -2447,19 +2447,27 @@ RETRO_API bool retro_serialize(void* data, size_t size)
+ 	GLLibretro::SetPacing(false);
+ #endif
+ 
++	using Clock = std::chrono::steady_clock;
++	const auto requested = Clock::now();
++	Clock::time_point begun, frozen, captured, zipped;
+ 	std::vector<u8> buffer;
+ 	bool ok = false;
+-	Host::RunOnCPUThread([&buffer, &ok]() {
++	Host::RunOnCPUThread([&]() {
++		begun = Clock::now();
+ 		if (!VMManager::HasValidVM())
+ 			return;
+ 		Error error;
+ 		std::unique_ptr<ArchiveEntryList> elist = SaveState_DownloadState(&error);
++		frozen = Clock::now();
+ 		if (!elist)
+ 		{
+ 			Console.ErrorFmt("retro_serialize: DownloadState failed: {}", error.GetDescription());
+ 			return;
+ 		}
+-		ok = SaveState_ZipToBuffer(std::move(elist), SaveState_SaveScreenshot(), &buffer, &error);
++		auto screenshot = SaveState_SaveScreenshot();
++		captured = Clock::now();
++		ok = SaveState_ZipToBuffer(std::move(elist), std::move(screenshot), &buffer, &error);
++		zipped = Clock::now();
+ 		if (!ok)
+ 			Console.ErrorFmt("retro_serialize: ZipToBuffer failed: {}", error.GetDescription());
+ 	}, true);
+@@ -2486,6 +2494,10 @@ RETRO_API bool retro_serialize(void* data, size_t size)
+ 	const u64 zip_len = buffer.size();
+ 	std::memcpy(data, &zip_len, sizeof(zip_len));
+ 	std::memcpy(static_cast<u8*>(data) + sizeof(zip_len), buffer.data(), buffer.size());
++	static unsigned serial = 0;
++	auto us = [](auto duration) {return (long long)std::chrono::duration_cast<std::chrono::microseconds>(duration).count();};
++	std::fprintf(stderr, "texel-state-cost serial=%u bytes=%zu wait=%lld freeze=%lld screenshot=%lld zip=%lld total=%lld\n",
++		++serial, buffer.size(), us(begun - requested), us(frozen - begun), us(captured - frozen), us(zipped - captured), us(Clock::now() - requested));
+ 	return true;
+ }
+ 

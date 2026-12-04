@@ -1,0 +1,92 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 654350a..6105636 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -2298,7 +2298,7 @@ extern "C" RETRO_API unsigned texel_play_vblank_count(void)
+ #endif
+ 
+ #if defined(__clang__)
+-namespace VifStride { extern std::atomic_bool enabled; }
++namespace VifStride { extern std::atomic_bool enabled, requested; }
+ #endif
+ namespace InterpreterComparison
+ {
+@@ -2741,6 +2741,9 @@ RETRO_API bool retro_unserialize(const void* data, size_t size)
+ 			return;
+ 		Error error;
+ 		ok = SaveState_UnzipFromBuffer(zip_data, static_cast<size_t>(zip_size), &error);
++#if defined(__clang__)
++		if (ok) VifStride::requested.store(true, std::memory_order_release);
++#endif
+ 		if (ok && InterpreterComparison::Enabled() && VMManager::GetDiscSerial() == "SCUS-97399" &&
+ 			InterpreterComparison::trial < InterpreterComparison::TrialCount())
+ 		{
+diff --git a/pcsx2/Vif_Unpack.cpp b/pcsx2/Vif_Unpack.cpp
+index 42c75a3..c6b2127 100644
+--- a/pcsx2/Vif_Unpack.cpp
++++ b/pcsx2/Vif_Unpack.cpp
+@@ -456,6 +456,8 @@ static void setMasks(const vifStruct& vif, const VIFregisters& v)
+ namespace VifStride
+ {
+ 	std::atomic_bool enabled{false};
++	std::atomic_bool requested{false};
++	static u8* shadowMemory = nullptr;
+ 
+ 	template <typename Element, unsigned Components, bool AddRow>
+ 	static void Unpack(vifStruct& vif, VIFregisters& regs, const u8* input)
+@@ -465,7 +467,7 @@ namespace VifStride
+ 		Words row{};
+ 		if constexpr (AddRow)
+ 			std::memcpy(&row, vif.MaskRow._u32, sizeof(row));
+-		u8* const memory = getVUptr(1, 0);
++		u8* const memory = shadowMemory ? shadowMemory : getVUptr(1, 0);
+ 		u32 address = vif.tag.addr;
+ 		const u32 stride = regs.cycle.cl * 16u;
+ 		for (unsigned i = 0; i < regs.num; ++i)
+@@ -606,5 +608,46 @@ __ri void _nVifUnpackLoop(const u8* data)
+ 
+ __fi void _nVifUnpack(int idx, const u8* data, uint mode, bool isFill)
+ {
++#if defined(__clang__)
++	static unsigned checked = 0;
++	static bool active = false;
++	if (idx == 1 && THREAD_VU1)
++	{
++		if (VifStride::requested.exchange(false, std::memory_order_acquire))
++		{
++			checked = 0;
++			active = true;
++		}
++		if (active && !isFill && mode <= 1)
++		{
++			alignas(16) static u8 expected[0x4000];
++			vifStruct v = vu1Thread.vif;
++			VIFregisters regs = vu1Thread.vifRegs;
++			std::memcpy(expected, getVUptr(1, 0), sizeof(expected));
++			VifStride::shadowMemory = expected;
++			const bool matched = mode ? VifStride::Try<true>(v, regs, data) : VifStride::Try<false>(v, regs, data);
++			VifStride::shadowMemory = nullptr;
++			if (matched)
++			{
++				UnpackLoopTable[idx][!!mode][isFill](data);
++				if (std::memcmp(expected, getVUptr(1, 0), sizeof(expected)) ||
++					v.tag.addr != vu1Thread.vif.tag.addr || v.cl != vu1Thread.vif.cl ||
++					regs.num != vu1Thread.vifRegs.num ||
++					std::memcmp(&v.MaskRow, &vu1Thread.vif.MaskRow, sizeof(v.MaskRow)) ||
++					std::memcmp(&v.MaskCol, &vu1Thread.vif.MaskCol, sizeof(v.MaskCol)))
++				{
++					std::fprintf(stderr, "texel-vif-shadow mismatch=%u\n", checked);
++					std::abort();
++				}
++				if (++checked == 2048)
++				{
++					std::fprintf(stderr, "texel-vif-shadow matched=%u\n", checked);
++					active = false;
++				}
++				return;
++			}
++		}
++	}
++#endif
+ 	UnpackLoopTable[idx][!!mode][isFill](data);
+ }

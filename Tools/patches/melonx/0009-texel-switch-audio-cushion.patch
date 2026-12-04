@@ -1,0 +1,242 @@
+diff --git a/src/Ryujinx.Audio.Backends.Apple/AppleAudioBuffer.cs b/src/Ryujinx.Audio.Backends.Apple/AppleAudioBuffer.cs
+index 28ccacf..6f88d86 100644
+--- a/src/Ryujinx.Audio.Backends.Apple/AppleAudioBuffer.cs
++++ b/src/Ryujinx.Audio.Backends.Apple/AppleAudioBuffer.cs
+@@ -6,6 +6,8 @@ namespace Ryujinx.Audio.Backends.Apple
+         public readonly ulong SampleCount;
+         public readonly nint NativeBuffer;
+         public ulong SamplePlayed;
++        /// <summary>Total frames scheduled on the player once this buffer's last frame is queued.</summary>
++        public ulong EndFrame;
+ 
+         public AppleAudioBuffer(ulong driverIdentifier, ulong sampleCount, nint nativeBuffer)
+         {
+diff --git a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
+index d64dd3b..c1fd36a 100644
+--- a/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
++++ b/src/Ryujinx.Audio.Backends.Apple/AppleHardwareDeviceSession.cs
+@@ -31,6 +31,23 @@ namespace Ryujinx.Audio.Backends.Apple
+         private nint _completionBlock;
+ 
+         private ulong _playedSampleCount;
++        private ulong _scheduledSampleCount;
++        /// <summary>
++        /// How far ahead of the speaker the game may run. The game only keeps a few milliseconds of audio queued, so
++        /// buffers are reported as played once less than this much audio is waiting in front of them; the game then
++        /// stays this far ahead and a short hiccup no longer lets the speaker run dry (heard as crackling).
++        /// </summary>
++        private readonly ulong _cushionFrames;
++        /// <summary>Below this much audio waiting, the speaker is about to run dry.</summary>
++        private readonly ulong _starvingFrames;
++
++        // TEXEL_SWITCH_AUDIO_STATS=1 logs, every 5 s, how often the speaker ran dry; TEXEL_SWITCH_AUDIO_CUSHION_MS sets
++        // the cushion (0 restores the old behaviour). Device measurements only.
++        private static readonly bool s_logStats = Environment.GetEnvironmentVariable("TEXEL_SWITCH_AUDIO_STATS") == "1";
++        private static readonly int s_cushionMs =
++            int.TryParse(Environment.GetEnvironmentVariable("TEXEL_SWITCH_AUDIO_CUSHION_MS"), out int ms) && ms >= 0 ? ms : 60;
++        private int _underruns;
++        private long _statsStart;
+         private bool _started;
+         private bool _disposed;
+         private float _volume;
+@@ -52,6 +69,8 @@ namespace Ryujinx.Audio.Backends.Apple
+             _gcHandle = GCHandle.Alloc(this);
+             _completionBlock = AVFoundation.CreateCompletionBlock(GCHandle.ToIntPtr(_gcHandle), _completionCallback, out _completionCallbackHandle);
+             _volume = 1f;
++            _cushionFrames = requestedSampleRate * (ulong)s_cushionMs / 1000;
++            _starvingFrames = requestedSampleRate * 10 / 1000;
+ 
+             try
+             {
+@@ -125,10 +144,42 @@ namespace Ryujinx.Audio.Backends.Apple
+ 
+                 AVFoundation.Release(buffer.NativeBuffer);
+ 
++                if (s_logStats)
++                {
++                    LogStats();
++                }
++
+                 _updateRequiredEvent.Set();
+             }
+         }
+ 
++        private void LogStats()
++        {
++            if (_queuedBuffers.IsEmpty)
++            {
++                _underruns++;
++            }
++
++            long now = System.Diagnostics.Stopwatch.GetTimestamp();
++
++            if (_statsStart == 0)
++            {
++                _statsStart = now;
++                return;
++            }
++
++            double seconds = (now - _statsStart) / (double)System.Diagnostics.Stopwatch.Frequency;
++
++            if (seconds >= 5)
++            {
++                ulong queued = Interlocked.Read(ref _scheduledSampleCount) - Interlocked.Read(ref _playedSampleCount);
++                Logger.Info?.Print(LogClass.Audio,
++                    $"Texel audio: {_underruns} underruns in {seconds:F1} s, {queued * 1000 / RequestedSampleRate} ms queued, cushion {s_cushionMs} ms");
++                _underruns = 0;
++                _statsStart = now;
++            }
++        }
++
+         private nint CreatePcmBuffer(AudioBuffer buffer, ulong sampleCount)
+         {
+             uint frameCount = checked((uint)sampleCount);
+@@ -213,10 +264,15 @@ namespace Ryujinx.Audio.Backends.Apple
+ 
+             ulong sampleCount = (ulong)GetSampleCount(buffer.Data.Length);
+             nint pcmBuffer = CreatePcmBuffer(buffer, sampleCount);
+-            AppleAudioBuffer driverBuffer = new(buffer.HostTag, sampleCount, pcmBuffer);
++            AppleAudioBuffer driverBuffer = new(buffer.HostTag, sampleCount, pcmBuffer)
++            {
++                EndFrame = Interlocked.Add(ref _scheduledSampleCount, sampleCount),
++            };
+ 
+             _queuedBuffers.Enqueue(driverBuffer);
+             AVFoundation.ScheduleBuffer(_playerNode, pcmBuffer, _completionBlock);
++            // Within the cushion this buffer already counts as played; let the audio system release it now.
++            _updateRequiredEvent.Set();
+         }
+ 
+         public override void Start()
+@@ -260,14 +316,23 @@ namespace Ryujinx.Audio.Backends.Apple
+ 
+         public override bool WasBufferFullyConsumed(AudioBuffer buffer)
+         {
+-            if (!_queuedBuffers.TryPeek(out AppleAudioBuffer driverBuffer))
++            // Its samples were copied when it was queued, so the game may reuse the memory once it's released.
++            ulong played = Interlocked.Read(ref _playedSampleCount);
++
++            foreach (AppleAudioBuffer driverBuffer in _queuedBuffers)
+             {
+-                return true;
++                if (driverBuffer.DriverIdentifier == buffer.HostTag)
++                {
++                    return driverBuffer.EndFrame <= played + _cushionFrames;
++                }
+             }
+ 
+-            return driverBuffer.DriverIdentifier != buffer.HostTag;
++            return true;
+         }
+ 
++        public override bool IsStarving()
++            => Interlocked.Read(ref _scheduledSampleCount) - Interlocked.Read(ref _playedSampleCount) < _starvingFrames;
++
+         public override void PrepareToClose() { }
+ 
+         public override void UnregisterBuffer(AudioBuffer buffer) { }
+diff --git a/src/Ryujinx.Audio/Backends/Common/HardwareDeviceSessionOutputBase.cs b/src/Ryujinx.Audio/Backends/Common/HardwareDeviceSessionOutputBase.cs
+index 5599c08..636d33b 100644
+--- a/src/Ryujinx.Audio/Backends/Common/HardwareDeviceSessionOutputBase.cs
++++ b/src/Ryujinx.Audio/Backends/Common/HardwareDeviceSessionOutputBase.cs
+@@ -54,6 +54,8 @@ namespace Ryujinx.Audio.Backends.Common
+         public abstract void Stop();
+         public abstract ulong GetPlayedSampleCount();
+         public abstract bool WasBufferFullyConsumed(AudioBuffer buffer);
++        /// <summary>True when almost no audio is waiting to be played. Backends that can't tell answer false.</summary>
++        public virtual bool IsStarving() => false;
+         public virtual bool RegisterBuffer(AudioBuffer buffer)
+         {
+             return RegisterBuffer(buffer, GetBufferSamples(buffer));
+diff --git a/src/Ryujinx.Audio/Backends/CompatLayer/CompatLayerHardwareDeviceSession.cs b/src/Ryujinx.Audio/Backends/CompatLayer/CompatLayerHardwareDeviceSession.cs
+index 30acce1..2bbaa52 100644
+--- a/src/Ryujinx.Audio/Backends/CompatLayer/CompatLayerHardwareDeviceSession.cs
++++ b/src/Ryujinx.Audio/Backends/CompatLayer/CompatLayerHardwareDeviceSession.cs
+@@ -29,6 +29,8 @@ namespace Ryujinx.Audio.Backends.CompatLayer
+             return _realSession.GetPlayedSampleCount();
+         }
+ 
++        public override bool IsStarving() => _realSession.IsStarving();
++
+         public override float GetVolume()
+         {
+             return _realSession.GetVolume();
+diff --git a/src/Ryujinx.Audio/Common/AudioDeviceSession.cs b/src/Ryujinx.Audio/Common/AudioDeviceSession.cs
+index 6ba001e..054281c 100644
+--- a/src/Ryujinx.Audio/Common/AudioDeviceSession.cs
++++ b/src/Ryujinx.Audio/Common/AudioDeviceSession.cs
+@@ -76,6 +76,11 @@ namespace Ryujinx.Audio.Common
+         /// <param name="deviceSession">The device driver session associated</param>
+         /// <param name="bufferEvent">The release buffer event</param>
+         /// <param name="bufferRegisteredLimit">The max number of buffers that can be registered to the device driver at a time</param>
++        /// <summary>
++        /// True when the hardware backend has almost no audio left to play.
++        /// </summary>
++        public bool IsStarving() => _hardwareDeviceSession.IsStarving();
++
+         public AudioDeviceSession(IHardwareDeviceSession deviceSession, IWritableEvent bufferEvent, uint bufferRegisteredLimit = 4)
+         {
+             _bufferEvent = bufferEvent;
+diff --git a/src/Ryujinx.Audio/Integration/IHardwareDeviceSession.cs b/src/Ryujinx.Audio/Integration/IHardwareDeviceSession.cs
+index f29c109..5918add 100644
+--- a/src/Ryujinx.Audio/Integration/IHardwareDeviceSession.cs
++++ b/src/Ryujinx.Audio/Integration/IHardwareDeviceSession.cs
+@@ -24,5 +24,11 @@ namespace Ryujinx.Audio.Integration
+         void Stop();
+ 
+         void PrepareToClose();
++
++        /// <summary>
++        /// True when almost no audio is waiting to be played, so the speaker is about to run dry. Backends that can't
++        /// tell answer false.
++        /// </summary>
++        bool IsStarving() => false;
+     }
+ }
+diff --git a/src/Ryujinx.Audio/Output/AudioOutputSystem.cs b/src/Ryujinx.Audio/Output/AudioOutputSystem.cs
+index 0bae09e..c4e8f6d 100644
+--- a/src/Ryujinx.Audio/Output/AudioOutputSystem.cs
++++ b/src/Ryujinx.Audio/Output/AudioOutputSystem.cs
+@@ -183,13 +183,21 @@ namespace Ryujinx.Audio.Output
+         /// <param name="bufferTag">The unique tag of this buffer.</param>
+         /// <param name="userBuffer">The buffer informations.</param>
+         /// <returns>A <see cref="ResultCode"/> reporting an error or a success.</returns>
++        /// <summary>
++        /// Appends in a row that found the backend almost out of audio.
++        /// </summary>
++        private int _starvedAppends;
++        private long _lastYield;
++        /// <summary>TEXEL_SWITCH_AUDIO_YIELD=always restores the earlier rule (sleep whenever the device is nearly dry).</summary>
++        private static readonly bool s_alwaysYield = Environment.GetEnvironmentVariable("TEXEL_SWITCH_AUDIO_YIELD") == "always";
++
+         public ResultCode AppendBuffer(ulong bufferTag, ref AudioUserBuffer userBuffer)
+         {
+             bool appended;
+-            bool underrun = false;
++            bool starving;
+             lock (_parentLock)
+             {
+-                underrun = _session.GetBufferCount() <= 1;
++                starving = s_alwaysYield ? _session.GetBufferCount() <= 1 : _session.IsStarving();
+                 AudioBuffer buffer = new()
+                 {
+                     BufferTag = bufferTag,
+@@ -202,10 +210,15 @@ namespace Ryujinx.Audio.Output
+ 
+             if (appended)
+             {
+-                if (underrun)
++                // Unity's FMOD output thread can spin on an always-ready buffer and starve the main thread of its mixer
++                // lock (Hollow Knight after the opening film). A short yield while the backend stays nearly dry gives the
++                // main thread its turn, but at most twice a second: sleeping on every append kept the output from ever
++                // refilling, and once dry the audio crackled for the rest of the session.
++                _starvedAppends = starving ? _starvedAppends + 1 : 0;
++                long now = Environment.TickCount64;
++                if (s_alwaysYield ? starving : _starvedAppends >= 6 && now - _lastYield >= 500)
+                 {
+-                    // Unity's FMOD output thread can spin on an always-ready buffer and starve the main thread of
+-                    // its mixer lock (Hollow Knight after the opening film). Yield only when the device is nearly dry.
++                    _lastYield = now;
+                     Thread.Sleep(25);
+                 }
+                 return ResultCode.Success;

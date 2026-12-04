@@ -1,0 +1,189 @@
+diff --git a/src/Ryujinx.Cpu/Jit/MemoryManager.cs b/src/Ryujinx.Cpu/Jit/MemoryManager.cs
+index 49d3f54..5f85f4e 100644
+--- a/src/Ryujinx.Cpu/Jit/MemoryManager.cs
++++ b/src/Ryujinx.Cpu/Jit/MemoryManager.cs
+@@ -310,8 +310,20 @@ namespace Ryujinx.Cpu.Jit
+ 
+             foreach (MemoryRange guestRegion in guestRegions)
+             {
+-                nint pointer = _backingMemory.GetPointer(guestRegion.Address, guestRegion.Size);
+-                yield return new HostMemoryRange((nuint)(ulong)pointer, guestRegion.Size);
++                if (_backingMemory.TryGetPointer(guestRegion.Address, guestRegion.Size, out nint pointer))
++                {
++                    yield return new HostMemoryRange((nuint)(ulong)pointer, guestRegion.Size);
++                    continue;
++                }
++
++                // Texel: no single host view of this region (guest RAM windows, iOS): one range per window.
++                ulong window = 1UL << _backingMemory.GuestWindowShift;
++                for (ulong address = guestRegion.Address, end = guestRegion.Address + guestRegion.Size; address < end;)
++                {
++                    ulong piece = Math.Min(end - address, window - (address & (window - 1)));
++                    yield return new HostMemoryRange((nuint)(ulong)_backingMemory.GetPointer(address, piece), piece);
++                    address += piece;
++                }
+             }
+         }
+ 
+@@ -533,6 +545,16 @@ namespace Ryujinx.Cpu.Jit
+             SignalMemoryTrackingImpl(va, size, write, false, precise, exemptId);
+         }
+ 
++        // Texel: with guest RAM kept in windows (iOS), a range that is contiguous in guest physical memory may still
++        // have no single host view (it spans windows and the views are capped). Reporting it as not contiguous sends
++        // every caller down its page-by-page path, which only ever asks for one window at a time.
++        protected override bool IsContiguous(ulong va, ulong size)
++        {
++            if (!base.IsContiguous(va, size)) return false;
++            if (_backingMemory.GuestWindowShift == 0 || size == 0 || !IsMapped(va)) return true;
++            return _backingMemory.TryGetPointer(TranslateVirtualAddressUnchecked(va), size, out _);
++        }
++
+         private ulong PaToPte(ulong pa)
+         {
+             return (ulong)_backingMemory.GetPointer(pa, PageSize);
+diff --git a/src/Ryujinx.Memory/DarwinGuestMemory.cs b/src/Ryujinx.Memory/DarwinGuestMemory.cs
+index 0c995b1..0a7c8e4 100644
+--- a/src/Ryujinx.Memory/DarwinGuestMemory.cs
++++ b/src/Ryujinx.Memory/DarwinGuestMemory.cs
+@@ -23,6 +23,21 @@ namespace Ryujinx.Memory
+         private readonly ulong _size;
+         private readonly uint _task;
+         private uint _entry;
++        // Views that span more than one window are mapped in 32 MiB pieces, so requests near each other share one
++        // view, and their total is capped. Each used to get a view of its own, sized to the request and never
++        // released: a texture-heavy game kept adding 8 MiB and larger views until the app had no address space left
++        // ("Could not map 8388608 guest RAM bytes (Mach result 3)", a player report of 2 Dec 2026). Past the cap, or
++        // when the system refuses a view, TryGetPointer returns false and the caller copies page by page.
++        private const ulong SpanChunk = 32UL << 20;
++        private static readonly ulong SpanLimit = ReadSpanLimit();
++        private ulong _spanBytes;
++
++        private static ulong ReadSpanLimit()
++        {
++            // TEXEL_SWITCH_SPAN_VIEWS_MIB: the cap in MiB (tests use 0 to force the copy path).
++            string value = Environment.GetEnvironmentVariable("TEXEL_SWITCH_SPAN_VIEWS_MIB");
++            return (ulong.TryParse(value, out ulong mib) ? Math.Min(mib, 8192UL) : 1024UL) << 20;
++        }
+         // Sorted by host address. Readers can keep an immutable snapshot while a new view is added.
+         private View[] _views = [];
+ 
+@@ -43,6 +58,17 @@ namespace Ryujinx.Memory
+         }
+ 
+         public nint GetPointer(ulong offset, ulong length)
++        {
++            // Callers of this form need one piece (a value read across a window boundary, a kernel copy): the cap
++            // doesn't apply to them, only the system's own refusal does.
++            if (TryGetPointer(offset, length, out nint pointer, false)) return pointer;
++            throw new OutOfMemoryException($"Could not map {length} guest RAM bytes in one piece.");
++        }
++
++        /// <summary>A host pointer to the range, or false when it spans windows and no view of it can be had.</summary>
++        public bool TryGetPointer(ulong offset, ulong length, out nint pointer) => TryGetPointer(offset, length, out pointer, true);
++
++        private bool TryGetPointer(ulong offset, ulong length, out nint pointer, bool capped)
+         {
+             // The owner validates the range. A zero-length span at the end can use a one-past pointer.
+             int index = (int)(Math.Min(offset, _size - 1) >> WindowShift);
+@@ -50,27 +76,60 @@ namespace Ryujinx.Memory
+             ulong end = offset + length;
+             bool single = end <= start + WindowSize;
+             nint window = Volatile.Read(ref _windows[index]);
+-            if (single && window != 0) return window + (nint)(offset - start);
++            if (single && window != 0)
++            {
++                pointer = window + (nint)(offset - start);
++                return true;
++            }
+ 
+             lock (_lock)
+             {
+                 ObjectDisposedException.ThrowIf(_entry == 0, this);
+-                if (single && _windows[index] != 0) return _windows[index] + (nint)(offset - start);
++                if (single && _windows[index] != 0)
++                {
++                    pointer = _windows[index] + (nint)(offset - start);
++                    return true;
++                }
+ 
+                 foreach (View view in _views)
+                 {
+                     if (offset >= view.Offset && end <= view.Offset + view.Length)
+-                        return (nint)view.Address + (nint)(offset - view.Offset);
++                    {
++                        pointer = (nint)view.Address + (nint)(offset - view.Offset);
++                        return true;
++                    }
+                 }
+ 
+-                // Round to window boundaries so slightly different requests can reuse a mapping.
+-                ulong mappedEnd = Math.Min(_size, Math.Max(start + WindowSize, (end + WindowSize - 1) & ~(WindowSize - 1)));
++                ulong mappedEnd;
++                if (single)
++                {
++                    mappedEnd = Math.Min(_size, start + WindowSize);
++                }
++                else
++                {
++                    // A view of whole 32 MiB pieces, so later requests in the same area find it above.
++                    start = offset & ~(SpanChunk - 1);
++                    mappedEnd = Math.Min(_size, (end + SpanChunk - 1) & ~(SpanChunk - 1));
++                    index = (int)(start >> WindowShift);
++                    if (capped && _spanBytes + (mappedEnd - start) > SpanLimit)
++                    {
++                        pointer = 0;
++                        return false;
++                    }
++                }
+                 ulong mappedSize = mappedEnd - start;
+                 var views = new View[_views.Length + 1];
+                 nuint address = 0;
+                 int result = vm_map(_task, ref address, (nuint)mappedSize, 0, Anywhere, _entry,
+                                     start, 0, ReadWrite, ReadWrite, InheritNone);
+-                if (result != 0) throw new OutOfMemoryException($"Could not map {mappedSize} guest RAM bytes (Mach result {result}).");
++                if (result != 0)
++                {
++                    // One window is the least the engine can work with; a wider view has the copy path instead.
++                    if (single) throw new OutOfMemoryException($"Could not map {mappedSize} guest RAM bytes (Mach result {result}).");
++                    pointer = 0;
++                    return false;
++                }
++                if (!single) _spanBytes += mappedSize;
+ 
+                 int pos = 0;
+                 while (pos < _views.Length && _views[pos].Address < address) pos++;
+@@ -83,7 +142,8 @@ namespace Ryujinx.Memory
+                     if (_windows[i] == 0)
+                         Volatile.Write(ref _windows[i], (nint)address + (nint)(((ulong)i << WindowShift) - start));
+                 }
+-                return (nint)address + (nint)(offset - start);
++                pointer = (nint)address + (nint)(offset - start);
++                return true;
+             }
+         }
+ 
+diff --git a/src/Ryujinx.Memory/MemoryBlock.cs b/src/Ryujinx.Memory/MemoryBlock.cs
+index 9a35d09..6678216 100644
+--- a/src/Ryujinx.Memory/MemoryBlock.cs
++++ b/src/Ryujinx.Memory/MemoryBlock.cs
+@@ -448,6 +448,19 @@ namespace Ryujinx.Memory
+         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+         public nint GetPointer(ulong offset, ulong size) => GetPointerInternal(offset, size);
+ 
++        /// <summary>
++        /// Texel: a host pointer to the region when one contiguous host range can serve it. False only for guest RAM
++        /// kept in windows (iOS), when the region spans windows and no view of it can be mapped; the caller then
++        /// works page by page.
++        /// </summary>
++        public bool TryGetPointer(ulong offset, ulong size, out nint pointer)
++        {
++            if (offset > Size || size > Size - offset) ThrowInvalidMemoryRegionException();
++            if (_guestRam != null) return _guestRam.TryGetPointer(offset, size, out pointer);
++            pointer = GetPointerInternal(offset, size);
++            return true;
++        }
++
+         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+         private nint GetPointerInternal(ulong offset, ulong size)
+         {

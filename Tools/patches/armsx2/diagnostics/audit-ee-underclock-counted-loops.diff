@@ -1,0 +1,110 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 89fac0d..1dd189b 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -2694,6 +2694,8 @@ RETRO_API bool retro_serialize(void* data, size_t size)
+ 	return true;
+ }
+ 
++void TexelArmCountAudit();
++
+ RETRO_API bool retro_unserialize(const void* data, size_t size)
+ {
+ 	if (!VMManager::HasValidVM() || size < sizeof(u64))
+@@ -2718,7 +2720,11 @@ RETRO_API bool retro_unserialize(const void* data, size_t size)
+ 			return;
+ 		Error error;
+ 		ok = SaveState_UnzipFromBuffer(zip_data, static_cast<size_t>(zip_size), &error);
+-		if (ok) TexelCombatInput::Start();
++		if (ok)
++		{
++			TexelArmCountAudit();
++			TexelCombatInput::Start();
++		}
+ 		if (!ok)
+ 			Console.ErrorFmt("retro_unserialize failed: {}", error.GetDescription());
+ 	}, true);
+diff --git a/pcsx2/EECountedLoop.inl b/pcsx2/EECountedLoop.inl
+index 56b497d..acb5742 100644
+--- a/pcsx2/EECountedLoop.inl
++++ b/pcsx2/EECountedLoop.inl
+@@ -1,4 +1,14 @@
+ // SPDX-License-Identifier: GPL-3.0+
++
++namespace TexelCountAudit
++{
++	static bool active = false;
++	static u32 checks = 0;
++	static u64 branches = 0;
++	static bool Verify(u32 pc, u32 count, const u32* code, const R5900::OPCODE* const* opcodes,
++		u32 completed, u32 counter, u64 value, u64 expectedCycle, u32 remainder);
++}
++
+ namespace EECountedLoop
+ {
+ 	static std::atomic_bool enabled{false};
+@@ -126,6 +136,12 @@ namespace EECountedLoop
+ 			return false;
+ 		if (!completed)
+ 			return false;
++		if (rate < 0 && TexelCountAudit::active)
++		{
++			const u64 nextCycle = cpuRegs.cycle + (completed / 8) * prefix[8] + prefix[completed % 8];
++			return TexelCountAudit::Verify(pc, count, code, opcodes, completed, counter, value,
++				nextCycle, (cpuBlockCycles + completed * cost) & 7);
++		}
+ 		cpuRegs.GPR.r[counter].UD[0] = value;
+ 		const u32 accumulated = cpuBlockCycles + completed * cost;
+ 		if (rate == 0)
+diff --git a/pcsx2/Interpreter.cpp b/pcsx2/Interpreter.cpp
+index 0a1d4e9..0738b63 100644
+--- a/pcsx2/Interpreter.cpp
++++ b/pcsx2/Interpreter.cpp
+@@ -641,6 +641,47 @@ void JALR()
+ 
+ #include "EEWordFetch.inl"
+ 
++// This hook and the interpreter both run on the EE thread.
++void TexelArmCountAudit()
++{
++	TexelCountAudit::checks = 0;
++	TexelCountAudit::branches = 0;
++	TexelCountAudit::active = true;
++}
++
++bool TexelCountAudit::Verify(u32 pc, u32 count, const u32* code, const R5900::OPCODE* const* opcodes,
++	u32 completed, u32 counter, u64 value, u64 expectedCycle, u32 remainder)
++{
++	GPRregs expected = cpuRegs.GPR;
++	expected.r[counter].UD[0] = value;
++	const u64 nextEvent = cpuRegs.nextEventCycle;
++	for (u32 iteration = 0; iteration < completed; ++iteration)
++	{
++		s_cachedDelayPc = pc + count * sizeof(u32);
++		s_cachedDelayCode = code[count];
++		s_cachedDelayOpcode = opcodes[count];
++		for (u32 i = 0; i < count; ++i)
++		{
++			if (!execCachedI(pc + i * sizeof(u32), code[i], *opcodes[i]))
++				break;
++		}
++	}
++	const bool match = std::memcmp(&cpuRegs.GPR, &expected, sizeof(expected)) == 0 &&
++		cpuRegs.cycle == expectedCycle && cpuBlockCycles == remainder && cpuRegs.pc == pc &&
++		cpuRegs.code == code[count] && !cpuRegs.branch && branch2 == 1 && intLastBranchTo == pc &&
++		cpuRegs.nextEventCycle == nextEvent && s_cachedDelayPc == 0xffffffffu;
++	++checks;
++	branches += completed;
++	if (!match || checks == 512)
++	{
++		std::fprintf(stderr, "texel-count-validation checks=%u branches=%llu effective=%d match=%d\n",
++			checks, static_cast<unsigned long long>(branches), EECycleRate::GetEffective(), match);
++		active = false;
++	}
++	return true;
++}
++
++
+ static void intReserve()
+ {
+ 	// fixme : detect cpu for use the optimize asm code

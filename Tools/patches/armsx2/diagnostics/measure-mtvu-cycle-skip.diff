@@ -1,0 +1,16 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index ae4b9fc..b070fa2 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -1415,7 +1415,10 @@ static void ApplyCoreOptions(bool startup)
+ 		}
+ 
+ 		var = {"armsx2_ee_cycle_skip", nullptr};
+-		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++		environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var);
++        if (const char* test = std::getenv("TEXEL_TEST_VU_CYCLE_SKIP"))
++            var.value = test;
++        if (var.value)
+ 		{
+ 			static constexpr const char* kSkips[] = {"disabled", "mild", "moderate", "maximum"};
+ 			for (size_t i = 0; i < std::size(kSkips); i++)

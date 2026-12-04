@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Left violet tile</title>
+  <defs>
+    <linearGradient id="body-colour" gradientUnits="userSpaceOnUse" x1="308.000" y1="725.000" x2="512.000" y2="587.000">
+      <stop stop-color="#6653BC" offset="0.0" />
+      <stop stop-color="#4636A7" offset="1.0" />
+    </linearGradient>
+    <linearGradient id="left-wall-colour" gradientUnits="userSpaceOnUse" x1="101.000" y1="556.000" x2="308.000" y2="725.000">
+      <stop stop-color="#7339C2" offset="0.0" />
+      <stop stop-color="#634CCA" offset="1.0" />
+    </linearGradient>
+    <linearGradient id="top-colour" gradientUnits="userSpaceOnUse" x1="169.600" y1="480.650" x2="352.880" y2="668.640">
+      <stop stop-color="#A271F2" offset="0.0" />
+      <stop stop-color="#885CE7" offset="0.5" />
+      <stop stop-color="#7461DA" offset="1.0" />
+    </linearGradient>
+  </defs>
+  <path id="body" fill="url(#body-colour)" d="M105.757,530.316 Q105.757,526.578 110.741,522.992 L287.259,396.008 Q291.965,392.622 296.585,392.622 Q301.527,392.622 306.370,396.496 L502.630,553.504 Q507.177,557.141 507.177,560.597 L507.177,612.597 Q507.177,616.263 502.061,619.724 L317.939,744.276 Q313.270,747.435 308.743,747.435 Q303.633,747.435 298.705,743.411 L110.295,589.589 Q105.757,585.883 105.757,582.316 Z" />
+  <path id="left-wall" fill="url(#left-wall-colour)" d="M308.743,695.435 L308.743,747.435 Q303.633,747.435 298.705,743.411 L110.295,589.589 Q105.757,585.883 105.757,582.316 L105.757,530.316 L302.500,544.000 Z" />
+  <path id="top" fill="url(#top-colour)" d="M296.585,392.622 Q301.527,392.622 306.370,396.496 L502.630,553.504 Q507.177,557.141 507.177,560.597 Q507.177,564.263 502.061,567.724 L317.939,692.276 Q313.270,695.435 308.743,695.435 Q303.633,695.435 298.705,691.411 L110.295,537.589 Q105.757,533.883 105.757,530.316 Q105.757,526.578 110.741,522.992 L287.259,396.008 Q291.965,392.622 296.585,392.622 Z" />
+</svg>

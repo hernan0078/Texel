@@ -1,0 +1,329 @@
+Texel: one libretro output image per frame of the pool, ported from RewindBox
+(https://github.com/TarbleFR/RewindBox, GPL-3.0, native/azahar/rewindbox-jit.patch, libretro_vk).
+Upstream, both frames of the libretro PresentWindow shared one output image, so the frontend's
+draw of frame N had to finish before the core could compose frame N+1 into the same image. Each
+frame now owns its image (selected by the frontend's sync index as before); RecreateFrame rebuilds
+only that frame's image. Also records the GPU busy time used by the [rb-perf] line of 0009.
+Texel's frontend (TexelHardwareRender.c) samples whatever image set_image names each frame, so it
+needs no change.
+
+diff --git a/src/citra_libretro/libretro_vk.cpp b/src/citra_libretro/libretro_vk.cpp
+index 0a4c66e..3a950fa 100644
+--- a/src/citra_libretro/libretro_vk.cpp
++++ b/src/citra_libretro/libretro_vk.cpp
+@@ -15,6 +15,7 @@
+ #include "common/logging/log.h"
+ #include "common/settings.h"
+ #include "core/frontend/emu_window.h"
++#include "video_core/renderer_vulkan/vk_rewindbox_perf.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
+ 
+ #include <vk_mem_alloc.h>
+@@ -408,26 +409,27 @@ void PresentWindow::CreateOutputTexture(u32 width, u32 height) {
+         LOG_ERROR(Render_Vulkan, "Invalid output texture dimensions: {}x{}", width, height);
+         return;
+     }
++    // RewindBox: every frame of the pool owns its output image, created with the frame
++    // (CreateFrameResources). With a single shared image the frontend had to copy each
++    // frame before the next one was drawn into the same image; with one image per frame
++    // (selected by the frontend's sync index) it can show frame N while frame N+1 is drawn.
++    output_width = width;
++    output_height = height;
++}
+ 
+-    // Destroy existing texture if dimensions changed
+-    if (output_image && (output_width != width || output_height != height)) {
+-        DestroyOutputTexture();
+-    }
+-
+-    // Skip if already created with correct dimensions
+-    if (output_image && output_width == width && output_height == height) {
+-        return;
+-    }
++void PresentWindow::DestroyOutputTexture() {
++    output_width = 0;
++    output_height = 0;
++}
+ 
++void PresentWindow::CreateFrameImage(Frame& frame) {
+     const vk::Device device = instance.GetDevice();
+-    output_width = width;
+-    output_height = height;
+ 
+     // Create output image with LibRetro requirements
+     const vk::ImageCreateInfo image_info = {
+         .imageType = vk::ImageType::e2D,
+         .format = output_format,
+-        .extent = {width, height, 1},
++        .extent = {frame.width, frame.height, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = vk::SampleCountFlagBits::e1,
+@@ -448,18 +450,16 @@ void PresentWindow::CreateOutputTexture(u32 width, u32 height) {
+     VkImage vk_image;
+     const VkResult result = vmaCreateImage(instance.GetAllocator(),
+                                            reinterpret_cast<const VkImageCreateInfo*>(&image_info),
+-                                           &alloc_info, &vk_image, &output_allocation, nullptr);
++                                           &alloc_info, &vk_image, &frame.allocation, nullptr);
+ 
+     if (result != VK_SUCCESS) {
+         LOG_CRITICAL(Render_Vulkan, "Failed to create output image: {}", static_cast<int>(result));
+         throw std::runtime_error("Failed to create LibRetro output texture");
+     }
+ 
+-    output_image = vk::Image{vk_image};
+-
+-    // Create image view
+-    output_view_create_info = {
+-        .image = output_image,
++    frame.image = vk::Image{vk_image};
++    frame.view_info = {
++        .image = frame.image,
+         .viewType = vk::ImageViewType::e2D,
+         .format = output_format,
+         .components =
+@@ -478,32 +478,26 @@ void PresentWindow::CreateOutputTexture(u32 width, u32 height) {
+                 .layerCount = 1,
+             },
+     };
+-    output_image_view = device.createImageView(output_view_create_info);
++    frame.image_view = device.createImageView(frame.view_info);
+ 
+-    LOG_DEBUG(Render_Vulkan, "Created LibRetro output texture: {}x{}", width, height);
++    LOG_DEBUG(Render_Vulkan, "Created LibRetro output image: {}x{}", frame.width, frame.height);
+ }
+ 
+-void PresentWindow::DestroyOutputTexture() {
+-    if (!output_image) {
+-        return;
+-    }
+-
++void PresentWindow::DestroyFrameImage(Frame& frame) {
+     const vk::Device device = instance.GetDevice();
+ 
+-    if (output_image_view) {
+-        device.destroyImageView(output_image_view);
+-        output_image_view = nullptr;
++    if (frame.image_view) {
++        device.destroyImageView(frame.image_view);
++        frame.image_view = nullptr;
+     }
+ 
+-    if (output_allocation) {
+-        vmaDestroyImage(instance.GetAllocator(), static_cast<VkImage>(output_image),
+-                        output_allocation);
+-        output_allocation = {};
++    if (frame.allocation) {
++        vmaDestroyImage(instance.GetAllocator(), static_cast<VkImage>(frame.image),
++                        frame.allocation);
++        frame.allocation = {};
+     }
+ 
+-    output_image = nullptr;
+-    output_width = 0;
+-    output_height = 0;
++    frame.image = nullptr;
+ }
+ 
+ vk::RenderPass PresentWindow::CreateRenderpass() {
+@@ -573,9 +567,8 @@ void PresentWindow::CreateFrameResources() {
+         Frame& frame = frame_pool[i];
+         frame.width = output_width;
+         frame.height = output_height;
+-        frame.image = output_image; // All frames use the same output texture
+-        frame.image_view = output_image_view;
+-        frame.allocation = {}; // VMA allocation handled separately
++        frame.allocation = {};
++        CreateFrameImage(frame); // RewindBox: one output image per frame
+         frame.cmdbuf = command_buffers[i];
+         frame.render_ready = device.createSemaphore({});
+         frame.present_done = device.createFence({.flags = vk::FenceCreateFlagBits::eSignaled});
+@@ -584,7 +577,7 @@ void PresentWindow::CreateFrameResources() {
+         const vk::FramebufferCreateInfo fb_info = {
+             .renderPass = present_renderpass,
+             .attachmentCount = 1,
+-            .pAttachments = &output_image_view,
++            .pAttachments = &frame.image_view,
+             .width = output_width,
+             .height = output_height,
+             .layers = 1,
+@@ -612,6 +605,7 @@ void PresentWindow::DestroyFrameResources() {
+         if (frame.present_done) {
+             device.destroyFence(frame.present_done);
+         }
++        DestroyFrameImage(frame);
+     }
+ 
+     frame_pool.clear();
+@@ -672,16 +666,35 @@ void PresentWindow::RecreateFrame(Frame* frame, u32 width, u32 height) {
+     LOG_DEBUG(Render_Vulkan, "Recreating LibRetro frame: {}x{} -> {}x{}", frame->width,
+               frame->height, width, height);
+ 
+-    // Wait for frame to be idle
++    // GetRenderFrame waited for the frontend's current sync index, and the
++    // renderer drained its recorded work. Do not destroy/rebuild the pool:
++    // another slot may still be lent to Metal, and 'frame' must stay valid.
++    // The screenshot path passes a zero-initialized, independent Frame.
++    if (width == 0 || height == 0) {
++        return;
++    }
+     const vk::Device device = instance.GetDevice();
+-    [[maybe_unused]] const vk::Result wait_result =
+-        device.waitForFences(frame->present_done, VK_TRUE, UINT64_MAX);
+-
+-    // Recreate output texture with new dimensions
+-    CreateOutputTexture(width, height);
+-
+-    // Recreate frame resources
+-    CreateFrameResources();
++    if (frame->present_done) {
++        [[maybe_unused]] const vk::Result wait_result =
++            device.waitForFences(frame->present_done, VK_TRUE, UINT64_MAX);
++    }
++    if (frame->framebuffer) {
++        device.destroyFramebuffer(frame->framebuffer);
++        frame->framebuffer = nullptr;
++    }
++    DestroyFrameImage(*frame);
++    frame->width = width;
++    frame->height = height;
++    CreateFrameImage(*frame);
++    const vk::FramebufferCreateInfo fb_info = {
++        .renderPass = present_renderpass,
++        .attachmentCount = 1,
++        .pAttachments = &frame->image_view,
++        .width = width,
++        .height = height,
++        .layers = 1,
++    };
++    frame->framebuffer = device.createFramebuffer(fb_info);
+ 
+     LOG_INFO(Render_Vulkan, "LibRetro frame recreated for {}x{}", width, height);
+ }
+@@ -701,8 +714,7 @@ void PresentWindow::Present(Frame* frame) {
+     // RetroArch may cache this pointer for frame duping during pause
+     persistent_libretro_image.image_view = static_cast<VkImageView>(frame->image_view);
+     persistent_libretro_image.image_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+-    persistent_libretro_image.create_info =
+-        static_cast<VkImageViewCreateInfo>(output_view_create_info);
++    persistent_libretro_image.create_info = static_cast<VkImageViewCreateInfo>(frame->view_info);
+ 
+     vulkan_intf->set_image(vulkan_intf->handle, &persistent_libretro_image, 0, nullptr,
+                            instance.GetGraphicsQueueFamilyIndex());
+@@ -825,7 +837,7 @@ void MasterSemaphoreLibRetro::SubmitWork(vk::CommandBuffer cmdbuf, vk::Semaphore
+     // Enqueue fence for wait thread to process
+     {
+         std::scoped_lock lock{wait_mutex};
+-        wait_queue.emplace(fence, signal_value);
++        wait_queue.push(Waitable{fence, signal_value, RewindBoxPerf::NowNs()});
+         wait_cv.notify_one();
+     }
+ }
+@@ -836,6 +848,7 @@ void MasterSemaphoreLibRetro::WaitThread(std::stop_token token) {
+     while (!token.stop_requested()) {
+         vk::Fence fence;
+         u64 signal_value;
++        u64 submit_ns;
+ 
+         // Wait for work
+         {
+@@ -844,7 +857,10 @@ void MasterSemaphoreLibRetro::WaitThread(std::stop_token token) {
+             if (token.stop_requested()) {
+                 return;
+             }
+-            std::tie(fence, signal_value) = wait_queue.front();
++            const Waitable& front = wait_queue.front();
++            fence = front.fence;
++            signal_value = front.signal_value;
++            submit_ns = front.submit_ns;
+             wait_queue.pop();
+         }
+ 
+@@ -853,6 +869,15 @@ void MasterSemaphoreLibRetro::WaitThread(std::stop_token token) {
+         if (result != vk::Result::eSuccess) {
+             LOG_ERROR(Render_Vulkan, "Fence wait failed: {}", vk::to_string(result));
+         }
++        // RewindBox: one queue runs its submissions in order, so this one kept the GPU busy from
++        // the later of its submission and the end of the previous one until now (the wake-up of
++        // this thread included). Summed per window as gpu_ms of the "[rb-perf] azahar" line.
++        const u64 done_ns = RewindBoxPerf::NowNs();
++        const u64 busy_from = std::max(submit_ns, last_done_ns);
++        if (done_ns > busy_from) {
++            RewindBoxPerf::gpu_busy_ns.fetch_add(done_ns - busy_from, std::memory_order_relaxed);
++        }
++        last_done_ns = done_ns;
+ 
+         // Reset fence and return to pool
+         device.resetFences(fence);
+diff --git a/src/citra_libretro/libretro_vk.h b/src/citra_libretro/libretro_vk.h
+index d8a4f07..75205be 100644
+--- a/src/citra_libretro/libretro_vk.h
++++ b/src/citra_libretro/libretro_vk.h
+@@ -56,7 +56,12 @@ class MasterSemaphore;
+ 
+ /// LibRetro-specific MasterSemaphore implementation
+ class MasterSemaphoreLibRetro : public MasterSemaphore {
+-    using Waitable = std::pair<vk::Fence, u64>;
++    /// RewindBox: with the time of its submission, for the GPU time of the "[rb-perf]" line.
++    struct Waitable {
++        vk::Fence fence;
++        u64 signal_value;
++        u64 submit_ns;
++    };
+ 
+ public:
+     explicit MasterSemaphoreLibRetro(const Instance& instance);
+@@ -78,6 +83,8 @@ private:
+     std::mutex wait_mutex;
+     std::condition_variable free_cv;
+     std::condition_variable_any wait_cv;
++    /// RewindBox: completion time of the previous submission (wait thread only).
++    u64 last_done_ns{};
+     std::jthread wait_thread;
+ };
+ 
+@@ -91,6 +98,9 @@ struct Frame {
+     vk::Framebuffer framebuffer;
+     vk::Image image;
+     vk::ImageView image_view;
++    // RewindBox: each frame owns its output image (CreateFrameImage), described
++    // here for retro_vulkan_image.
++    vk::ImageViewCreateInfo view_info;
+     vk::Semaphore render_ready;
+     vk::Fence present_done;
+     vk::CommandBuffer cmdbuf;
+@@ -134,12 +144,18 @@ private:
+     /// Creates the render pass for LibRetro output
+     vk::RenderPass CreateRenderpass();
+ 
+-    /// Creates output texture for LibRetro submission
++    /// Records the output size for LibRetro submission (the images are per frame)
+     void CreateOutputTexture(u32 width, u32 height);
+ 
+-    /// Destroys current output texture
++    /// Forgets the output size
+     void DestroyOutputTexture();
+ 
++    /// Creates the output image of one frame, at the output size
++    void CreateFrameImage(Frame& frame);
++
++    /// Destroys the output image of one frame
++    void DestroyFrameImage(Frame& frame);
++
+     /// Creates frame resources
+     void CreateFrameResources();
+ 
+@@ -151,12 +167,8 @@ private:
+     const Instance& instance;
+     [[maybe_unused]] Scheduler& scheduler;
+ 
+-    // LibRetro output texture (replaces swapchain)
+-    vk::Image output_image{};
+-    vk::ImageView output_image_view{};
+-    VmaAllocation output_allocation{};
++    // LibRetro output format (replaces swapchain); one image per frame
+     vk::Format output_format{vk::Format::eR8G8B8A8Unorm};
+-    vk::ImageViewCreateInfo output_view_create_info{};
+ 
+     // Frame management
+     vk::RenderPass present_renderpass{};

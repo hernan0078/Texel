@@ -1,0 +1,96 @@
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+index 665786e..e68aa51 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
++++ b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.cpp
+@@ -4880,6 +4880,19 @@ void GSDeviceVK::DrawPrimitive()
+ 	vkCmdDraw(GetCurrentCommandBuffer(), m_vertex.count, 1, m_vertex.start, 0);
+ }
+ 
++#if defined(__APPLE__) && TARGET_OS_SIMULATOR
++// Simulator Metal only supports a zero base vertex. Bind this allocation at
++// its byte offset, then restore the buffer origin used by the other draws.
++static void DrawIndexedFromStream(VkCommandBuffer command_buffer, VkBuffer buffer,
++	VkDeviceSize byte_offset, u32 index_count, u32 first_index)
++{
++	vkCmdBindVertexBuffers(command_buffer, 0, 1, &buffer, &byte_offset);
++	vkCmdDrawIndexed(command_buffer, index_count, 1, first_index, 0, 0);
++	constexpr VkDeviceSize origin = 0;
++	vkCmdBindVertexBuffers(command_buffer, 0, 1, &buffer, &origin);
++}
++#endif
++
+ void GSDeviceVK::DrawIndexedPrimitive()
+ {
+ 	DrawIndexedPrimitive(0, m_index.count);
+@@ -4895,7 +4908,11 @@ void GSDeviceVK::DrawIndexedPrimitive(int offset, int count)
+ 	// ApplyUtilityState), which is what the driver matches the range to.
+ 	if (m_cmd_set_index_range && m_index_range_valid && offset == 0 && count == static_cast<int>(m_index.count))
+ 		m_cmd_set_index_range(cmdbuf, m_index.start, static_cast<u32>(count), m_index_min, m_index_max);
++#if defined(__APPLE__) && TARGET_OS_SIMULATOR
++	DrawIndexedFromStream(cmdbuf, *m_vertex_stream_buffer.GetBufferPtr(), m_vertex_input_offset, count, m_index.start + offset);
++#else
+ 	vkCmdDrawIndexed(cmdbuf, count, 1, m_index.start + offset, m_vertex.start, 0);
++#endif
+ }
+ 
+ void GSDeviceVK::DrawIndexedPrimitiveVSExpand(int offset, int count, bool vs_indexing, int vs_indexing_expansion)
+@@ -5222,6 +5239,9 @@ void GSDeviceVK::DoMultiStretchRects(
+ 		idx[icount++] = vstart + 3;
+ 	};
+ 
++#if defined(__APPLE__) && TARGET_OS_SIMULATOR
++	m_vertex_input_offset = m_vertex_stream_buffer.GetCurrentOffset();
++#endif
+ 	m_vertex.start = m_vertex_stream_buffer.GetCurrentOffset() / sizeof(GSVertexPT1);
+ 	m_vertex.count = vcount;
+ 	m_index.start = m_index_stream_buffer.GetCurrentOffset() / sizeof(u16);
+@@ -5887,6 +5907,9 @@ void GSDeviceVK::IASetVertexBuffer(const void* vertex, size_t stride, size_t cou
+ 			pxFailRel("Failed to reserve space for vertices");
+ 	}
+ 
++#if defined(__APPLE__) && TARGET_OS_SIMULATOR
++	m_vertex_input_offset = m_vertex_stream_buffer.GetCurrentOffset();
++#endif
+ 	m_vertex.start = m_vertex_stream_buffer.GetCurrentOffset() / stride;
+ 	m_vertex.count = count;
+ 
+@@ -7397,8 +7420,14 @@ void GSDeviceVK::RenderImGui()
+ 
+ 			if (ApplyUtilityState())
+ 			{
++#if defined(__APPLE__) && TARGET_OS_SIMULATOR
++				const VkDeviceSize byte_offset = (static_cast<VkDeviceSize>(vertex_offset) + pcmd->VtxOffset) * sizeof(ImDrawVert);
++				DrawIndexedFromStream(GetCurrentCommandBuffer(), *m_vertex_stream_buffer.GetBufferPtr(),
++					byte_offset, pcmd->ElemCount, m_index.start + pcmd->IdxOffset);
++#else
+ 				vkCmdDrawIndexed(GetCurrentCommandBuffer(), pcmd->ElemCount, 1, m_index.start + pcmd->IdxOffset,
+ 					vertex_offset + pcmd->VtxOffset, 0);
++#endif
+ 			}
+ 		}
+ 
+diff --git a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h
+index 0e79477..a4b7b07 100644
+--- a/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h
++++ b/pcsx2/GS/Renderers/Vulkan/GSDeviceVK.h
+@@ -3,6 +3,10 @@
+ 
+ #pragma once
+ 
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
++
+ #include "GS/DriverReport/GSDriverReportClassify.h"
+ #include "GS/GSCacheFile.h"
+ #include "GS/GSCompileQueue.h"
+@@ -668,6 +672,9 @@ private:
+ 	VkPipelineLayout m_tfx_pipeline_layout = VK_NULL_HANDLE;
+ 
+ 	VKStreamBuffer m_vertex_stream_buffer;
++#if defined(__APPLE__) && TARGET_OS_SIMULATOR
++	VkDeviceSize m_vertex_input_offset = 0;
++#endif
+ 	VKStreamBuffer m_index_stream_buffer;
+ 	VKStreamBuffer m_expand_index_stream_buffer;
+ 	VKStreamBuffer m_vertex_uniform_stream_buffer;

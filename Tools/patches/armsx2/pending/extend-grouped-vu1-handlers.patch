@@ -1,0 +1,221 @@
+diff --git a/pcsx2/VU1Pipeline.inl b/pcsx2/VU1Pipeline.inl
+index 249bfe0..e1e14bf 100644
+--- a/pcsx2/VU1Pipeline.inl
++++ b/pcsx2/VU1Pipeline.inl
+@@ -308,7 +308,7 @@ namespace VU1Pipeline
+ 					break;
+ 				}
+ 			}
+-			const bool groupHandlers = r.count >= 8 && GroupHandlersEnabled();
++			const bool groupHandlers = r.count >= 3 && GroupHandlersEnabled();
+ 			std::vector<u32> schedule;
+ 			if (groupHandlers)
+ 				schedule.reserve(r.count);
+@@ -1187,6 +1187,207 @@ namespace VU1Pipeline
+ 				StepKey(U::MulBC, L::AddImmediate, AccDestination | WritesMac | WritesStatus | MergesDivide | WritesCause),
+ 				StepKey(U::MsubBC, L::NotEqual, NoDestination | WritesMac | WritesStatus | WritesCause),
+ 				StepKey(U::AddBC, L::Other, WritesMac | WritesStatus | SavesFinalMac | WritesCause)
++			>::entry,
++			Schedule<
++				StepKey(U::MaddBC, L::Store, FullUpper | FullLower | AccDestination),
++				StepKey(U::MaddBC, L::AddImmediate, FullUpper | WritesMac | WritesStatus | WritesCause),
++				StepKey(U::AddBC, L::Store, FullUpper | AccDestination | WritesMac | WritesStatus | WritesCause),
++				StepKey(U::MaddBC, L::NotEqual, FullUpper | AccDestination | WritesMac | WritesStatus | WritesCause),
++				StepKey(U::MaddBC, L::Add, FullUpper | AccDestination | WritesMac | WritesStatus | SavesFinalMac | WritesCause)
++			>::entry,
++			Schedule<
++				StepKey(U::ConvertInt, L::RawCall, FullUpper),
++				StepKey(U::Idle, L::RawCall, 0),
++				StepKey(U::Idle, L::Other, 0),
++				StepKey(U::Idle, L::RawCall, 0)
++			>::entry,
++			Schedule<
++				StepKey(U::AddBC, L::RawCall, FullUpper),
++				StepKey(U::AddBC, L::Add, FullUpper | WritesMac),
++				StepKey(U::SubReg, L::Load, AccDestination | WritesMac),
++				StepKey(U::AddBC, L::Equal, AccDestination | WritesMac),
++				StepKey(U::AddBC, L::Other, WritesMac | SavesFinalMac)
++			>::entry,
++			Schedule<
++				StepKey(U::MaddBC, L::Add, FullUpper),
++				StepKey(U::MulQ, L::Load, 0),
++				StepKey(U::AddBC, L::Idle, AccDestination),
++				StepKey(U::MaddBC, L::Load, AccDestination),
++				StepKey(U::MaddBC, L::Other, AccDestination),
++				StepKey(U::ConvertInt, L::Store, 0),
++				StepKey(U::ConvertFloat, L::Idle, 0),
++				StepKey(U::MaddBC, L::Add, WritesMac | WritesStatus | MergesDivide | WritesCause),
++				StepKey(U::ConvertInt, L::AddImmediate, 0),
++				StepKey(U::AddBC, L::Move, FullUpper | AccDestination | WritesMac | WritesStatus | WritesCause)
++			>::entry,
++			Schedule<
++				StepKey(U::SubReg, L::UpperImmediate, FullUpper),
++				StepKey(U::Idle, L::RawCall, 0),
++				StepKey(U::Idle, L::RawCall, 0),
++				StepKey(U::Other, L::Idle, 0),
++				StepKey(U::AddBC, L::Idle, FullUpper | AccDestination),
++				StepKey(U::MaddReg, L::Idle, FullUpper),
++				StepKey(U::AddBC, L::UpperImmediate, FullUpper | AccDestination),
++				StepKey(U::Other, L::Idle, 0),
++				StepKey(U::MsubBC, L::Idle, FullUpper | AccDestination),
++				StepKey(U::Other, L::Idle, 0)
++			>::entry,
++			Schedule<
++				StepKey(U::ConvertInt, L::RawCall, FullUpper),
++				StepKey(U::ConvertInt, L::RawCall, FullUpper),
++				StepKey(U::Idle, L::Other, 0),
++				StepKey(U::Idle, L::Add, 0)
++			>::entry,
++			Schedule<
++				StepKey(U::ConvertInt, L::RawCall, FullUpper),
++				StepKey(U::Idle, L::RawCall, 0),
++				StepKey(U::Idle, L::Other, 0),
++				StepKey(U::Idle, L::Add, 0)
++			>::entry,
++			Schedule<
++				StepKey(U::MaddReg, L::RawCall, 0),
++				StepKey(U::ConvertInt, L::Add, 0),
++				StepKey(U::MaddReg, L::AddImmediate, 0)
++			>::entry,
++			Schedule<
++				StepKey(U::MsubReg, L::AddImmediate, SavesFinalMac),
++				StepKey(U::Other, L::Equal, 0),
++				StepKey(U::Other, L::AddImmediate, 0)
++			>::entry,
++			Schedule<
++				StepKey(U::Idle, L::Other, 0),
++				StepKey(U::Idle, L::Add, 0),
++				StepKey(U::Idle, L::Add, 0),
++				StepKey(U::Idle, L::Add, 0),
++				StepKey(U::Idle, L::Add, 0),
++				StepKey(U::Idle, L::Add, 0),
++				StepKey(U::Idle, L::Add, 0),
++				StepKey(U::Idle, L::Add, 0),
++				StepKey(U::Idle, L::AddImmediate, 0),
++				StepKey(U::Idle, L::RawCall, 0)
++			>::entry,
++			Schedule<
++				StepKey(U::Idle, L::Other, 0),
++				StepKey(U::MulBC, L::Idle, AccDestination),
++				StepKey(U::MaddReg, L::Idle, 0),
++				StepKey(U::Idle, L::RawCall, MergesDivide),
++				StepKey(U::MulQ, L::Idle, 0),
++				StepKey(U::Idle, L::RawCall, 0),
++				StepKey(U::Idle, L::RawCall, 0)
++			>::entry,
++			Schedule<
++				StepKey(U::Idle, L::RawCall, 0),
++				StepKey(U::Idle, L::RawCall, 0),
++				StepKey(U::Idle, L::NotEqual, 0),
++				StepKey(U::Idle, L::AddImmediate, 0)
++			>::entry,
++			Schedule<
++				StepKey(U::MulBC, L::Idle, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::Idle, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::Idle, FullUpper),
++				StepKey(U::MulBC, L::Idle, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::Idle, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::Idle, FullUpper),
++				StepKey(U::MulBC, L::Idle, FullUpper | AccDestination)
++			>::entry,
++			Schedule<
++				StepKey(U::ConvertInt, L::Load, 0),
++				StepKey(U::ConvertFloat, L::Add, 0),
++				StepKey(U::MaddBC, L::Load, FullUpper | AccDestination | MergesDivide),
++				StepKey(U::MaddBC, L::AddImmediate, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::Store, FullUpper),
++				StepKey(U::AddBC, L::Add, FullUpper | AccDestination | WritesMac | WritesStatus | WritesCause),
++				StepKey(U::MulQ, L::Store, WritesMac | WritesStatus | WritesCause),
++				StepKey(U::ConvertInt, L::NotEqual, 0),
++				StepKey(U::AddBC, L::Other, WritesMac | WritesStatus | SavesFinalMac | WritesCause)
++			>::entry,
++			Schedule<
++				StepKey(U::Idle, L::RawCall, 0),
++				StepKey(U::Idle, L::AddImmediate, 0),
++				StepKey(U::Idle, L::AddImmediate, 0),
++				StepKey(U::Idle, L::Add, 0),
++				StepKey(U::Idle, L::RawCall, 0),
++				StepKey(U::Idle, L::RawCall, 0),
++				StepKey(U::Idle, L::AddImmediate, 0),
++				StepKey(U::Idle, L::RawCall, 0),
++				StepKey(U::Idle, L::Add, 0),
++				StepKey(U::Idle, L::Add, 0)
++			>::entry,
++			Schedule<
++				StepKey(U::Idle, L::RawCall, 0),
++				StepKey(U::Idle, L::Add, 0),
++				StepKey(U::Idle, L::RawCall, 0),
++				StepKey(U::Idle, L::AddImmediate, 0),
++				StepKey(U::Idle, L::RawCall, 0),
++				StepKey(U::Idle, L::RawCall, 0),
++				StepKey(U::Idle, L::Load, FullLower),
++				StepKey(U::Idle, L::RawCall, 0),
++				StepKey(U::Idle, L::AddImmediate, 0),
++				StepKey(U::ConvertInt, L::RawCall, 0)
++			>::entry,
++			Schedule<
++				StepKey(U::Idle, L::Add, 0),
++				StepKey(U::Idle, L::Load, FullLower),
++				StepKey(U::Idle, L::Load, FullLower),
++				StepKey(U::Idle, L::Load, FullLower),
++				StepKey(U::Idle, L::Load, FullLower),
++				StepKey(U::MulReg, L::RawCall, SavesFinalMac),
++				StepKey(U::Idle, L::AddImmediate, 0),
++				StepKey(U::Idle, L::RawCall, 0),
++				StepKey(U::Idle, L::Idle, 0),
++				StepKey(U::Idle, L::Equal, 0)
++			>::entry,
++			Schedule<
++				StepKey(U::MulReg, L::Idle, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::Idle, AccDestination),
++				StepKey(U::MsubBC, L::Idle, FullUpper),
++				StepKey(U::MulReg, L::Idle, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::Idle, AccDestination),
++				StepKey(U::MsubBC, L::Idle, FullUpper),
++				StepKey(U::MulReg, L::Idle, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::Idle, AccDestination),
++				StepKey(U::MsubBC, L::Idle, FullUpper | WritesMac | WritesStatus | WritesCause),
++				StepKey(U::MulReg, L::Idle, FullUpper | AccDestination | WritesMac | WritesStatus | WritesCause)
++			>::entry,
++			Schedule<
++				StepKey(U::Other, L::UpperImmediate, 0),
++				StepKey(U::Idle, L::RawCall, 0),
++				StepKey(U::Idle, L::Add, 0),
++				StepKey(U::Other, L::Load, FullLower),
++				StepKey(U::Other, L::Load, FullLower),
++				StepKey(U::Other, L::Load, FullLower),
++				StepKey(U::Other, L::Load, FullLower),
++				StepKey(U::Other, L::Idle, 0),
++				StepKey(U::Other, L::Idle, 0),
++				StepKey(U::Other, L::Idle, 0)
++			>::entry,
++			Schedule<
++				StepKey(U::Idle, L::Load, FullLower),
++				StepKey(U::Idle, L::Load, FullLower),
++				StepKey(U::MulReg, L::Add, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::RawCall, AccDestination),
++				StepKey(U::MsubBC, L::UpperImmediate, FullUpper),
++				StepKey(U::MulReg, L::AddImmediate, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::Idle, AccDestination),
++				StepKey(U::MsubBC, L::RawCall, FullUpper),
++				StepKey(U::MulReg, L::Add, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::Add, AccDestination)
++			>::entry,
++			Schedule<
++				StepKey(U::Idle, L::RawCall, 0),
++				StepKey(U::Idle, L::Always, 0),
++				StepKey(U::Idle, L::Other, 0)
++			>::entry,
++			Schedule<
++				StepKey(U::ConvertInt, L::Load, 0),
++				StepKey(U::ConvertFloat, L::Add, 0),
++				StepKey(U::MaddBC, L::Load, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::AddImmediate, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::Store, FullUpper),
++				StepKey(U::AddBC, L::Add, FullUpper | AccDestination | WritesMac | WritesStatus | WritesCause),
++				StepKey(U::MulQ, L::Store, WritesMac | WritesStatus | WritesCause),
++				StepKey(U::ConvertInt, L::NotEqual, 0),
++				StepKey(U::MulQ, L::Other, WritesMac | WritesStatus | SavesFinalMac | WritesCause)
+ 			>::entry
+ 		};
+ 		for (size_t i = 0; i < keys.size();)

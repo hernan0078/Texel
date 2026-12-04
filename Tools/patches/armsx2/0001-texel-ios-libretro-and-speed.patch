@@ -1,0 +1,833 @@
+diff --git a/pcsx2/Apple/AppleEmbeddedStubs.cpp b/pcsx2/Apple/AppleEmbeddedStubs.cpp
+index dc8afd4..c905cf0 100644
+--- a/pcsx2/Apple/AppleEmbeddedStubs.cpp
++++ b/pcsx2/Apple/AppleEmbeddedStubs.cpp
+@@ -136,3 +136,24 @@ u32 IOCtlSrc::GetLayerBreakAddress() const
+ {
+ 	return 0;
+ }
++
++// Texel: this core is built with the Vulkan renderer on (upstream's iOS job turns it off), and three
++// CocoaTools functions the Vulkan sources name are AppKit on macOS and absent here. In a libretro core
++// the swapchain belongs to the frontend, so the two layer functions are never reached, and the Vulkan
++// library is opened by absolute path (LIBVULKAN_PATH), so there is no bundle to search.
++#include "common/CocoaTools.h"
++#include "common/WindowInfo.h"
++
++bool CocoaTools::CreateMetalLayer(WindowInfo* wi)
++{
++	return false;
++}
++
++void CocoaTools::DestroyMetalLayer(WindowInfo* wi)
++{
++}
++
++std::optional<std::string> CocoaTools::GetBundlePath()
++{
++	return std::nullopt;
++}
+diff --git a/pcsx2/CMakeLists.txt b/pcsx2/CMakeLists.txt
+index 75ced68..8772cfe 100644
+--- a/pcsx2/CMakeLists.txt
++++ b/pcsx2/CMakeLists.txt
+@@ -2120,7 +2120,9 @@ if (APPLE)
+ 	# Catalyst - and without the framework the link is short
+ 	# MTLFXSpatialScalerDescriptor, because the header is there and
+ 	# PCSX2_HAS_METALFX is 1.
++	# Texel: the libretro core is also built against the simulator SDK here, which has no MetalFX.
+ 	if(NOT CMAKE_SYSTEM_NAME STREQUAL "tvOS"
++	   AND NOT CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator"
+ 	   AND (ARMSX2_REAL_DEVICE OR ARMSX2_MAC_CATALYST OR ENABLE_LIBRETRO
+ 	        OR NOT CMAKE_SYSTEM_NAME STREQUAL "iOS"))
+ 		target_link_options(PCSX2_FLAGS INTERFACE "SHELL:-weak_framework MetalFX")
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 24210fb..98e65de 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -34,6 +34,7 @@
+ #include <thread>
+ #include <vector>
+ 
++#include "pcsx2/Counters.h"
+ #include "libretro.h"
+ 
+ // libretro_vulkan.h pulls in vulkan.h, which only declares a platform's surface
+@@ -63,6 +64,9 @@
+ #include "common/StringUtil.h"
+ #include "common/Threading.h"
+ #include "common/HostVFS.h"
++#ifdef __APPLE__
++#include "common/Darwin/DarwinMisc.h"
++#endif
+ 
+ #include "pcsx2/PrecompiledHeader.h"
+ 
+@@ -1042,6 +1046,13 @@ static struct retro_core_option_v2_definition kOptionDefinitions[] = {
+ 		"Loads .pnach cheat files from <system>/pcsx2/cheats for the running game.",
+ 		nullptr, "system",
+ 		{{"disabled", nullptr}, {"enabled", nullptr}, {nullptr, nullptr}}, "disabled"},
++	// Texel: a frontend that may not map executable pages (a stock iOS install) has to be able to
++	// ask for the interpreters up front, rather than find out from a failed allocation.
++	{"armsx2_cpu_mode", "CPU Emulation (restart)", "CPU Emulation (restart)",
++		"Recompiler translates PS2 code to native code and needs the process to be allowed to map "
++		"executable memory (JIT). Interpreter needs nothing from the system and is far slower.",
++		nullptr, "system",
++		{{"Recompiler", nullptr}, {"Interpreter", nullptr}, {nullptr, nullptr}}, "Recompiler"},
+ 	{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {{nullptr, nullptr}}, nullptr},
+ };
+ 
+@@ -1081,6 +1092,7 @@ static struct retro_variable kCoreVariables[] = {
+ 	{"armsx2_bios", "BIOS (restart); auto"},
+ 	{"armsx2_fast_boot", "Fast boot; enabled|disabled"},
+ 	{"armsx2_cheats", "Enable cheats; disabled|enabled"},
++	{"armsx2_cpu_mode", "CPU emulation (restart); Recompiler|Interpreter"},
+ 	{nullptr, nullptr},
+ };
+ 
+@@ -1142,6 +1154,25 @@ static void PopulateBiosOptions(retro_environment_t cb)
+ 	}
+ }
+ 
++// Texel: turns every recompiler (EE, IOP, VU0, VU1) and fastmem on or off in the base settings, the
++// same set the iOS app clears when it finds JIT unavailable (platforms/ios/Runtime/SceneDelegate.mm).
++// MTVU goes with them there, so it does here. Caller holds the settings lock.
++static void SetInterpreterOnly(bool interpreter)
++{
++	s_base_settings->SetBoolValue("EmuCore/CPU/Recompiler", "EnableEE", !interpreter);
++	s_base_settings->SetBoolValue("EmuCore/CPU/Recompiler", "EnableIOP", !interpreter);
++	s_base_settings->SetBoolValue("EmuCore/CPU/Recompiler", "EnableVU0", !interpreter);
++	s_base_settings->SetBoolValue("EmuCore/CPU/Recompiler", "EnableVU1", !interpreter);
++	s_base_settings->SetBoolValue("EmuCore/CPU/Recompiler", "EnableFastmem", !interpreter);
++	// Texel: MTVU is left to the armsx2_mtvu option. VU1 on its own thread works with the interpreter too,
++	// and on a phone without JIT it is the biggest single speed-up (ZETA runs it this way on an iPhone Air).
++#ifdef __APPLE__
++	// Memory.cpp reads this when it reserves memory: set, it maps no executable code area at all.
++	DarwinMisc::iPSX2_FORCE_EE_INTERP = interpreter ? 1 : 0;
++#endif
++	log_cb(RETRO_LOG_INFO, "CPU emulation: %s.\n", interpreter ? "interpreters only" : "recompilers");
++}
++
+ static void ApplyCoreOptions(bool startup)
+ {
+ 	if (!s_base_settings)
+@@ -1345,6 +1376,10 @@ static void ApplyCoreOptions(bool startup)
+ 		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+ 			s_base_settings->SetBoolValue("EmuCore/Speedhacks", "vuThread", !std::strcmp(var.value, "enabled"));
+ 
++		// Texel: the IOP stays on the EE thread. With two fast cores (iPhone Air), an IOP thread took the place
++		// of the MTVU thread and was slower; set it every start, as the INI file keeps whatever was stored last.
++		s_base_settings->SetBoolValue("EmuCore/Speedhacks", "iopThread", false);
++
+ 		var = {"armsx2_instant_vu1", nullptr};
+ 		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+ 			s_base_settings->SetBoolValue("EmuCore/Speedhacks", "vu1Instant", !std::strcmp(var.value, "enabled"));
+@@ -1360,6 +1395,11 @@ static void ApplyCoreOptions(bool startup)
+ 		var = {"armsx2_cheats", nullptr};
+ 		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+ 			s_base_settings->SetBoolValue("EmuCore", "EnableCheats", !std::strcmp(var.value, "enabled"));
++
++		// Texel: interpreter-only mode. Startup only - the providers are chosen when the VM is built.
++		var = {"armsx2_cpu_mode", nullptr};
++		if (startup && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++			SetInterpreterOnly(!std::strcmp(var.value, "Interpreter"));
+ 	}
+ 
+ 	if (startup)
+@@ -2067,6 +2107,20 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game)
+ 
+ 	SysMemory::ReserveMemory();
+ 
++#ifdef __APPLE__
++	// Texel: on a device the code area may fail to map or to execute, and Memory.cpp then sets this
++	// flag itself and carries on. The settings still name the recompilers at that point, so bring
++	// them in line before the CPU thread builds its providers from them.
++	if (DarwinMisc::iPSX2_FORCE_EE_INTERP &&
++		s_base_settings->GetBoolValue("EmuCore/CPU/Recompiler", "EnableEE", true))
++	{
++		log_cb(RETRO_LOG_WARN, "No executable memory from the system; falling back to the interpreters.\n");
++		auto lock = Host::GetSettingsLock();
++		SetInterpreterOnly(true);
++		VMManager::Internal::LoadStartupSettings();
++	}
++#endif
++
+ 	LibretroCore::s_cpu_thread = std::thread([params = std::move(params)]() mutable {
+ 		LibretroCore::CPUThreadMain(std::move(params));
+ 	});
+@@ -2126,6 +2180,12 @@ RETRO_API void retro_unload_game(void)
+ 	LibretroCore::s_cpu_thread_initialized.store(false, std::memory_order_release);
+ }
+ 
++// Texel: PS2 vertical blanks so far, the frontend's measure of emulated speed (60 a second is full speed).
++extern "C" RETRO_API unsigned texel_play_vblank_count(void)
++{
++	return g_FrameCount;
++}
++
+ RETRO_API void retro_run(void)
+ {
+ 	input_poll_cb();
+diff --git a/pcsx2-libretro/link.T b/pcsx2-libretro/link.T
+index 8fc8c89..37aa2d2 100644
+--- a/pcsx2-libretro/link.T
++++ b/pcsx2-libretro/link.T
+@@ -1,4 +1,4 @@
+ {
+-	global: retro_*;
++	global: retro_*; texel_*;
+ 	local: *;
+ };
+diff --git a/pcsx2/Config.h b/pcsx2/Config.h
+index 755577f..d5a3a2b 100644
+--- a/pcsx2/Config.h
++++ b/pcsx2/Config.h
+@@ -1860,7 +1860,8 @@ namespace EmuFolders
+ // take its `!REC_VU1` path and return the XGKICK packet size with the bit31 EOP flag set,
+ // which mVU_XGKICK_ then mis-reads as a multi-GB transfer (memcpy crash on the first kick).
+ #define REC_VU1 (EmuConfig.Cpu.Recompiler.EnableVU1)
+-#define THREAD_VU1 (REC_VU1 && EmuConfig.Speedhacks.vuThread)
++// Texel: the VU1 interpreter can run on the MTVU thread too (VU1microInterp.cpp, VUops.cpp).
++#define THREAD_VU1 (EmuConfig.Speedhacks.vuThread)
+ #define INSTANT_VU1 (EmuConfig.Speedhacks.vu1Instant)
+ #define CHECK_EEREC (EmuConfig.Cpu.Recompiler.EnableEE)
+ #define CHECK_CACHE (EmuConfig.Cpu.Recompiler.EnableEECache)
+diff --git a/pcsx2/Interpreter.cpp b/pcsx2/Interpreter.cpp
+index a90892a..572e794 100644
+--- a/pcsx2/Interpreter.cpp
++++ b/pcsx2/Interpreter.cpp
+@@ -188,6 +188,11 @@ void intCheckMemcheck()
+ 	}
+ }
+ 
++// Texel: the cached block hands the branch's delay slot to execI, so it is not fetched and decoded again.
++static u32 s_cachedDelayPc = 0xFFFFFFFFu;
++static u32 s_cachedDelayCode;
++static const OPCODE* s_cachedDelayOpcode;
++
+ static void execI()
+ {
+ 	// execI is called for every instruction so it must remains as light as possible.
+@@ -211,10 +216,20 @@ static void execI()
+ 	// and it expects the PC counter to be pre-incremented
+ 	cpuRegs.pc += 4;
+ 
+-	// interprete instruction
+-	cpuRegs.code = memRead32( pc );
++	const OPCODE* cached = nullptr;
++	if (pc == s_cachedDelayPc)
++	{
++		s_cachedDelayPc = 0xFFFFFFFFu;
++		cpuRegs.code = s_cachedDelayCode;
++		cached = s_cachedDelayOpcode;
++	}
++	else
++	{
++		// interprete instruction
++		cpuRegs.code = memRead32( pc );
++	}
+ 
+-	const OPCODE& opcode = GetCurrentInstruction();
++	const OPCODE& opcode = cached ? *cached : GetCurrentInstruction();
+ #if 0
+ 	static long int runs = 0;
+ 	//use this to find out what opcodes your game uses. very slow! (rama)
+@@ -265,7 +280,7 @@ static void execI()
+ #endif
+ }
+ 
+-static bool execCachedI(u32 pc, u32 code, const OPCODE& opcode)
++static __fi bool execCachedI(u32 pc, u32 code, const OPCODE& opcode)
+ {
+ 	// A previous instruction can redirect execution without using an opcode
+ 	// marked as a branch (for example, an exception). Stop at that boundary.
+@@ -631,6 +646,11 @@ CpuEventTestFn g_intEventTestShared = &_cpuEventTest_Shared<IopThreadMode::Off>;
+ 
+ void intEventTest()
+ {
++	// Texel: like the recompilers, only run the event test once the next scheduled event is due. The
++	// interpreter used to run it on every branch, which cost about a fifth of the time on an iPhone.
++	if (cpuRegs.cycle < cpuRegs.nextEventCycle && !intExitExecution) [[likely]]
++		return;
++
+ 	// Perform counters, ints, and IOP updates:
+ 	g_intEventTestShared();
+ 
+@@ -729,8 +749,43 @@ static void intExecute()
+ 		{
+ 			while (true)
+ 			{
+-				if (!NoJITImprovements::ExecuteEEBlock(cpuRegs.pc, execCachedI))
++				u32 count;
++				const u32* code;
++				const R5900::OPCODE* const* opcodes;
++				const u32* memory;
++				bool has_delay_slot;
++				const u32 pc = cpuRegs.pc;
++				s_cachedDelayPc = 0xFFFFFFFFu;
++				if (!NoJITImprovements::GetEEBlock(pc, count, code, opcodes, memory, has_delay_slot) || !memory)
++				{
+ 					execI();
++					continue;
++				}
++				// Texel: the block runs here so execCachedI inlines (one indirect call per instruction
++				// instead of two).
++				if (has_delay_slot)
++				{
++					s_cachedDelayPc = pc + (count * sizeof(u32));
++					s_cachedDelayCode = code[count];
++					s_cachedDelayOpcode = opcodes[count];
++				}
++				for (u32 i = 0; i < count; i++)
++				{
++					if (!execCachedI(pc + (i * sizeof(u32)), code[i], *opcodes[i]))
++						break;
++					// A store may have rewritten a later instruction of this block: stop at the first
++					// changed word, and the next lookup rebuilds the block from memory.
++					if (opcodes[i]->flags & IS_STORE) [[unlikely]]
++					{
++						bool changed = false;
++						for (u32 j = i + 1; j < count; j++)
++							changed |= memory[j] != code[j];
++						if (has_delay_slot && memory[count] != code[count])
++							s_cachedDelayPc = 0xFFFFFFFFu;
++						if (changed)
++							break;
++					}
++				}
+ 			}
+ 		}
+ 	}
+diff --git a/pcsx2/VMManager.cpp b/pcsx2/VMManager.cpp
+index b448471..de6a07b 100644
+--- a/pcsx2/VMManager.cpp
++++ b/pcsx2/VMManager.cpp
+@@ -3622,6 +3622,8 @@ void VMManager::InitializeCPUProviders()
+ 	if (!SysMemory::HasCodeMemory())
+ 	{
+ 		Console.Warning("Executable code memory is unavailable; skipping recompiler provider initialization");
++		// Texel: the VU1 interpreter can run on the MTVU thread, which microVU's Reserve() normally starts.
++		vu1Thread.Open();
+ 		return;
+ 	}
+ 
+@@ -3638,7 +3640,11 @@ void VMManager::InitializeCPUProviders()
+ void VMManager::ShutdownCPUProviders()
+ {
+ 	if (!s_cpu_providers_initialized)
++	{
++		// Texel: InitializeCPUProviders opens the MTVU thread on its own when there is no code memory.
++		vu1Thread.Close();
+ 		return;
++	}
+ 
+ 	if (newVifDynaRec)
+ 	{
+@@ -3720,20 +3726,19 @@ void VMManager::ClampRuntimeConfigToAvailableCPUProviders()
+ 		EmuConfig.Cpu.Recompiler.EnableIOP ||
+ 		EmuConfig.Cpu.Recompiler.EnableVU0 ||
+ 		EmuConfig.Cpu.Recompiler.EnableVU1 ||
+-		EmuConfig.Cpu.Recompiler.EnableFastmem ||
+-		EmuConfig.Speedhacks.vuThread;
++		EmuConfig.Cpu.Recompiler.EnableFastmem;
+ 
+ 	EmuConfig.Cpu.Recompiler.EnableEE = false;
+ 	EmuConfig.Cpu.Recompiler.EnableIOP = false;
+ 	EmuConfig.Cpu.Recompiler.EnableVU0 = false;
+ 	EmuConfig.Cpu.Recompiler.EnableVU1 = false;
+ 	EmuConfig.Cpu.Recompiler.EnableFastmem = false;
+-	EmuConfig.Speedhacks.vuThread = false;
++	// Texel: MTVU stays as configured. Its thread runs whichever VU1 engine is active, the interpreter too.
+ 
+ 	if (was_using_recompiler)
+ 	{
+ 		Console.Warning(
+-			"Executable code memory is unavailable; using EE, IOP, VU0, and VU1 interpreters with fastmem and MTVU disabled");
++			"Executable code memory is unavailable; using EE, IOP, VU0, and VU1 interpreters with fastmem disabled");
+ 	}
+ }
+ 
+diff --git a/pcsx2/VU1microInterp.cpp b/pcsx2/VU1microInterp.cpp
+index eb0b730..82e6c84 100644
+--- a/pcsx2/VU1microInterp.cpp
++++ b/pcsx2/VU1microInterp.cpp
+@@ -34,6 +34,12 @@ void _vu1ExecLower(VURegs* VU, u32* ptr)
+ 
+ int vu1branch = 0;
+ 
++// Texel: VU1 interpreter on the MTVU thread. There the EE's VPU_STAT, FBRST and interrupt controller
++// belong to the other thread, so (as microVU does under MTVU) the program runs until its own end, reads
++// FBRST from the copy the EE handed over, and reports an end or a D/T stop through mtvuInterrupts.
++static bool s_mtvuRunning = false;
++static bool s_mtvuStopIsInterrupt = false;
++
+ static void _vu1Exec(VURegs* VU)
+ {
+ 	_VURegsNum lregs;
+@@ -50,7 +56,15 @@ static void _vu1Exec(VURegs* VU)
+ 	}
+ 	if (ptr[1] & 0x10000000) // D flag
+ 	{
+-		if (VU0.VI[REG_FBRST].UL & 0x400)
++		if (THREAD_VU1)
++		{
++			if (vu1Thread.vuFBRST & 0x400)
++			{
++				s_mtvuStopIsInterrupt = true;
++				stopbit = true;
++			}
++		}
++		else if (VU0.VI[REG_FBRST].UL & 0x400)
+ 		{
+ 			VU0.VI[REG_VPU_STAT].UL |= 0x200;
+ 			hwIntcIrq(INTC_VU1);
+@@ -59,7 +73,15 @@ static void _vu1Exec(VURegs* VU)
+ 	}
+ 	if (ptr[1] & 0x08000000) // T flag
+ 	{
+-		if (VU0.VI[REG_FBRST].UL & 0x800)
++		if (THREAD_VU1)
++		{
++			if (vu1Thread.vuFBRST & 0x800)
++			{
++				s_mtvuStopIsInterrupt = true;
++				stopbit = true;
++			}
++		}
++		else if (VU0.VI[REG_FBRST].UL & 0x800)
+ 		{
+ 			VU0.VI[REG_VPU_STAT].UL |= 0x400;
+ 			hwIntcIrq(INTC_VU1);
+@@ -69,8 +91,34 @@ static void _vu1Exec(VURegs* VU)
+ 
+ 	//VUM_LOG("VU->cycle = %d (flags st=%x;mac=%x;clip=%x,q=%f)", VU->cycle, VU->statusflag, VU->macflag, VU->clipflag, VU->q.F);
+ 
++	// Texel: the register use of each instruction pair, worked out once per address and reused while the
++	// micro program there is unchanged (decoding reads only the instruction words).
++	struct DecodedPair
++	{
++		u64 words;
++		_VURegsNum upper;
++		_VURegsNum lower;
++		bool valid;
++	};
++	static DecodedPair s_decoded[VU1_PROGSIZE / 8];
++	DecodedPair& decoded = s_decoded[((VU->VI[REG_TPC].UL - 8) >> 3) & (VU1_PROGSIZE / 8 - 1)];
++	u64 words;
++	std::memcpy(&words, ptr, sizeof(words));
++	if (!decoded.valid || decoded.words != words)
++	{
++		VU->code = ptr[1];
++		VU1regs_UPPER_OPCODE[VU->code & 0x3f](&decoded.upper);
++		if (!(ptr[1] & 0x80000000))
++		{
++			VU->code = ptr[0];
++			decoded.lower.cycles = 0;
++			VU1regs_LOWER_OPCODE[VU->code >> 25](&decoded.lower);
++		}
++		decoded.words = words;
++		decoded.valid = true;
++	}
+ 	VU->code = ptr[1];
+-	VU1regs_UPPER_OPCODE[VU->code & 0x3f](&uregs);
++	uregs = decoded.upper;
+ 
+ 	u32 cyclesBeforeOp = VU1.cycle-1;
+ 
+@@ -102,8 +150,7 @@ static void _vu1Exec(VURegs* VU)
+ 		int discard = 0;
+ 
+ 		VU->code = ptr[0];
+-		lregs.cycles = 0;
+-		VU1regs_LOWER_OPCODE[VU->code >> 25](&lregs);
++		lregs = decoded.lower;
+ 
+ 		_vuTestLowerStalls(VU, &lregs);
+ 		_vuTestPipes(VU);
+@@ -203,6 +250,16 @@ static void _vu1Exec(VURegs* VU)
+ 		{
+ 			VU->VIBackupCycles = 0;
+ 			_vuFlushAll(VU);
++			if (THREAD_VU1)
++			{
++				if (VU1.xgkickenable)
++					_vuXGKICKTransfer(0, true);
++				s_mtvuRunning = false;
++				vu1Thread.mtvuInterrupts.fetch_or(s_mtvuStopIsInterrupt ? VU_Thread::InterruptFlagVUTBit : VU_Thread::InterruptFlagVUEBit,
++					std::memory_order_release);
++				s_mtvuStopIsInterrupt = false;
++				return;
++			}
+ 			VU0.VI[REG_VPU_STAT].UL &= ~0x100;
+ 			vif1Regs.stat.VEW = false;
+ 
+@@ -292,10 +349,16 @@ void InterpVU1::Execute(u32 cycles)
+ #endif
+ 
+ 	u64 startcycles = VU1.cycle;
++	const bool threaded = THREAD_VU1;
++	if (threaded)
++	{
++		s_mtvuRunning = true;
++		s_mtvuStopIsInterrupt = false;
++	}
+ 
+ 	while ((VU1.cycle - startcycles) < cycles)
+ 	{
+-		if (!(VU0.VI[REG_VPU_STAT].UL & 0x100))
++		if (!(threaded ? s_mtvuRunning : (VU0.VI[REG_VPU_STAT].UL & 0x100) != 0))
+ 		{
+ 			if (VU1.branch == 1)
+ 			{
+diff --git a/pcsx2/VUops.cpp b/pcsx2/VUops.cpp
+index dc142c1..496d95b 100644
+--- a/pcsx2/VUops.cpp
++++ b/pcsx2/VUops.cpp
+@@ -6,6 +6,7 @@
+ #include "GS.h"
+ #include "Gif_Unit.h"
+ #include "MTVU.h"
++#include <cstring>
+ #include "EeFpuModel.h"
+ #include "VuEfuModel.h"
+ #include "VuMulBand.h"
+@@ -553,6 +554,78 @@ static __fi float vuDouble(u32 f)
+ // One lane of an FMAC: the word, plus the two facts the flag registers need
+ // that the word cannot carry (VUflags.h). mulSticky is the multiply stage's
+ // own cause nibble on a MADD/MSUB, which the cause field does not show.
++// Texel: fast VU float arithmetic, the way microVU computes it: native single precision (round toward
++// zero and flush-to-zero come from the VU FPCR that Execute installs), with the PS2's lack of Inf, NaN and
++// denormals handled by clamping. The bit-exact model (EeFpuModel) took about a third of the VU1 interpreter's
++// time on an iPhone, which made God of War's combat VU-bound. Overflow and underflow are still reported for
++// the MAC and status flags.
++namespace VuFloat
++{
++	static bool g_exact = false;
++
++	static __fi float Load(u32 v)
++	{
++		const u32 exponent = v & 0x7F800000u;
++		if (exponent == 0)
++			v &= 0x80000000u; // no denormals on the PS2
++		else if (exponent == 0x7F800000u)
++			v = (v & 0x80000000u) | 0x7F7FFFFFu; // no Inf or NaN: the largest normal, as microVU clamps
++		float f;
++		std::memcpy(&f, &v, sizeof(f));
++		return f;
++	}
++
++	static __fi EeFpuModel::Result Store(float r, bool inputs_nonzero_product)
++	{
++		u32 bits;
++		std::memcpy(&bits, &r, sizeof(bits));
++		EeFpuModel::Result s{bits, false, false};
++		const u32 exponent = bits & 0x7F800000u;
++		if (exponent == 0x7F800000u)
++		{
++			s.bits = (bits & 0x80000000u) | 0x7FFFFFFFu; // saturates like the PS2
++			s.overflow = true;
++		}
++		else if (exponent == 0)
++		{
++			if ((bits & 0x7FFFFFu) != 0 || inputs_nonzero_product)
++				s.underflow = true;
++			s.bits = bits & 0x80000000u;
++		}
++		return s;
++	}
++
++	static __fi EeFpuModel::Result AddSub(u32 a, u32 b, bool issub)
++	{
++		if (g_exact)
++			return EeFpuModel::AddSub(a, b, issub);
++		const float fa = Load(a), fb = Load(b);
++		return Store(issub ? fa - fb : fa + fb, false);
++	}
++
++	static __fi EeFpuModel::Result Mul(u32 fs, u32 ft)
++	{
++		if (g_exact)
++			return EeFpuModel::Mul(fs, ft);
++		const float fa = Load(fs), fb = Load(ft);
++		return Store(fa * fb, fa != 0.0f && fb != 0.0f);
++	}
++
++	static __fi EeFpuModel::Accumulate MulAccumulate(u32 acc, u32 fs, u32 ft, bool issub)
++	{
++		if (g_exact)
++			return EeFpuModel::MulAccumulate(acc, fs, ft, issub);
++		const EeFpuModel::Result product = Mul(fs, ft);
++		if (product.overflow)
++		{
++			EeFpuModel::Result result = product;
++			result.bits ^= issub ? 0x80000000u : 0u;
++			return {product, result};
++		}
++		return {product, AddSub(acc, product.bits, issub)};
++	}
++} // namespace VuFloat
++
+ struct VuMacValue
+ {
+ 	u32 bits;
+@@ -641,7 +714,7 @@ static __fi void applyBinaryMACOpBroadcast(VURegs* VU, u32 bc)
+ 
+ static __fi VuMacValue _vuOpADD(u32 fs, u32 ft)
+ {
+-	return vuMacValue(EeFpuModel::AddSub(fs, ft, false));
++	return vuMacValue(VuFloat::AddSub(fs, ft, false));
+ }
+ 
+ static __fi void _vuADD(VURegs* VU)
+@@ -688,7 +761,7 @@ static __fi void _vuADDAw(VURegs* VU) { vuADDAbc(VU, VU->VF[_Ft_].i.w); }
+ 
+ static __fi VuMacValue _vuOpSUB(u32 fs, u32 ft)
+ {
+-	return vuMacValue(EeFpuModel::AddSub(fs, ft, true));
++	return vuMacValue(VuFloat::AddSub(fs, ft, true));
+ }
+ 
+ static __fi void _vuSUB(VURegs* VU)
+@@ -727,7 +800,7 @@ static __fi void _vuSUBAw(VURegs* VU) { vuSUBAbc(VU, VU->VF[_Ft_].i.w); }
+ 
+ static __fi VuMacValue _vuOpMUL(u32 fs, u32 ft)
+ {
+-	return vuMacValue(EeFpuModel::Mul(fs, ft));
++	return vuMacValue(VuFloat::Mul(fs, ft));
+ }
+ 
+ static __fi void _vuMUL(VURegs* VU)
+@@ -791,7 +864,7 @@ static __fi void applyTernaryMACOpBroadcast(VURegs* VU, u32 bc)
+ 
+ static __fi VuMacValue _vuOpMADD(u32 acc, u32 fs, u32 ft)
+ {
+-	const EeFpuModel::Accumulate r = EeFpuModel::MulAccumulate(acc, fs, ft, false);
++	const EeFpuModel::Accumulate r = VuFloat::MulAccumulate(acc, fs, ft, false);
+ 	return vuMacValue(r.result, vuProductSticky(r.product));
+ }
+ 
+@@ -831,7 +904,7 @@ static __fi void _vuMADDAw(VURegs* VU) { vuMADDAbc(VU, VU->VF[_Ft_].i.w); }
+ 
+ static __fi VuMacValue _vuOpMSUB(u32 acc, u32 fs, u32 ft)
+ {
+-	const EeFpuModel::Accumulate r = EeFpuModel::MulAccumulate(acc, fs, ft, true);
++	const EeFpuModel::Accumulate r = VuFloat::MulAccumulate(acc, fs, ft, true);
+ 	return vuMacValue(r.result, vuProductSticky(r.product));
+ }
+ 
+@@ -1781,9 +1854,9 @@ static __fi u32 _vuEfuDiv(u32 a, u32 b)
+ }
+ 
+ static __fi u32 _vuEfuRecip(u32 d) { return _vuEfuDiv(0x3F800000, d); }
+-static __fi u32 _vuEfuMul(u32 a, u32 b) { return EeFpuModel::Mul(a, b).bits; }
+-static __fi u32 _vuEfuAdd(u32 a, u32 b) { return EeFpuModel::AddSub(a, b, false).bits; }
+-static __fi u32 _vuEfuSub(u32 a, u32 b) { return EeFpuModel::AddSub(a, b, true).bits; }
++static __fi u32 _vuEfuMul(u32 a, u32 b) { return VuFloat::Mul(a, b).bits; }
++static __fi u32 _vuEfuAdd(u32 a, u32 b) { return VuFloat::AddSub(a, b, false).bits; }
++static __fi u32 _vuEfuSub(u32 a, u32 b) { return VuFloat::AddSub(a, b, true).bits; }
+ 
+ // x*x + y*y + z*z, accumulated left to right.
+ static __fi u32 _vuEfuSquareSum(u32 x, u32 y, u32 z)
+@@ -2070,19 +2143,22 @@ void _vuXGKICKTransfer(s32 cycles, bool flush)
+ 
+ 		// Would be "nicer" to do the copy until it's all up, however this really screws up PATH3 masking stuff
+ 		// So lets just do it the other way :)
+-		/*if (THREAD_VU1)
++		// Texel: on the MTVU thread, partial packets are copied into PATH1 and the last piece is transferred,
++		// as microVU does (FinishGSPacketMTVU closes the packet after the program).
++		if (THREAD_VU1)
+ 		{
+ 			if ((transfersize * 0x10) < VU1.xgkicksizeremaining)
+ 				gifUnit.gifPath[GIF_PATH_1].CopyGSPacketData(&VU1.Mem[VU1.xgkickaddr], transfersize * 0x10, true);
+ 			else
+ 				gifUnit.TransferGSPacketData(GIF_TRANS_XGKICK, &vuRegs[1].Mem[VU1.xgkickaddr], transfersize * 0x10, true);
+ 		}
+-		else*/
+-		//{
++		else
++		{
+ 			gifUnit.TransferGSPacketData(GIF_TRANS_XGKICK, &vuRegs[1].Mem[VU1.xgkickaddr], transfersize * 0x10, true);
+-		//}
++		}
+ 
+-		if ((VU0.VI[REG_VPU_STAT].UL & 0x100) && flush)
++		// Texel: microVU adds no cycles for the transfer on the MTVU thread either.
++		if (!THREAD_VU1 && (VU0.VI[REG_VPU_STAT].UL & 0x100) && flush)
+ 			VU1.cycle += transfersize * 2;
+ 
+ 		VU1.xgkickcyclecount -= transfersize * 2;
+@@ -2097,12 +2173,16 @@ void _vuXGKICKTransfer(s32 cycles, bool flush)
+ 		{
+ 			VUM_LOG("XGKICK transfer finished");
+ 			VU1.xgkickenable = false;
+-			VU0.VI[REG_VPU_STAT].UL &= ~(1 << 12);
+-			// Check if VIF is waiting for the GIF to not be busy
+-			if (vif1Regs.stat.VGW)
++			// Texel: EE-side state; on the MTVU thread the EE handles it (as with microVU).
++			if (!THREAD_VU1)
+ 			{
+-				vif1Regs.stat.VGW = false;
+-				CPU_INT(DMAC_VIF1, 8);
++				VU0.VI[REG_VPU_STAT].UL &= ~(1 << 12);
++				// Check if VIF is waiting for the GIF to not be busy
++				if (vif1Regs.stat.VGW)
++				{
++					vif1Regs.stat.VGW = false;
++					CPU_INT(DMAC_VIF1, 8);
++				}
+ 			}
+ 		}
+ 	}
+@@ -2131,6 +2211,13 @@ static __ri void _vuXGKICK(VURegs* VU)
+ 	// XGKick command counts as one cycle for the transfer.
+ 	// Can be tested with Resident Evil: Outbreak, Kingdom Hearts, CART Fury.
+ 	VU->xgkickcyclecount = 1;
++	if (VU == &VU1 && THREAD_VU1)
++	{
++		// Texel: on the MTVU thread, send the whole packet now, as microVU does, instead of a little after
++		// every following instruction (and leave VPU_STAT, which the EE thread owns, alone).
++		_vuXGKICKTransfer(0, true);
++		return;
++	}
+ 	VU0.VI[REG_VPU_STAT].UL |= (1 << 12);
+ 	VUM_LOG("XGKICK addr %x", addr);
+ }
+diff --git a/pcsx2/no-jit-improvements.cpp b/pcsx2/no-jit-improvements.cpp
+index 3e74095..9f943d8 100644
+--- a/pcsx2/no-jit-improvements.cpp
++++ b/pcsx2/no-jit-improvements.cpp
+@@ -17,7 +17,7 @@ namespace NoJITImprovements
+ 		// Short fixed blocks avoid runtime allocation on the EE execution path.
+ 		// Branch delay slots remain on the original interpreter path because the
+ 		// branch handlers execute them directly.
+-		static constexpr u32 BLOCK_INSTRUCTION_CAPACITY = 16;
++		static constexpr u32 BLOCK_INSTRUCTION_CAPACITY = 32;
+ 		static constexpr u32 BLOCK_CACHE_SIZE = 4096;
+ 		static constexpr u32 INVALID_PC = std::numeric_limits<u32>::max();
+ 
+@@ -25,8 +25,10 @@ namespace NoJITImprovements
+ 		{
+ 			u32 start_pc = INVALID_PC;
+ 			u8 instruction_count = 0;
+-			std::array<u32, BLOCK_INSTRUCTION_CAPACITY> code{};
+-			std::array<const R5900::OPCODE*, BLOCK_INSTRUCTION_CAPACITY> opcodes{};
++			// Texel: the branch delay slot after the last instruction, kept at index instruction_count.
++			bool has_delay_slot = false;
++			std::array<u32, BLOCK_INSTRUCTION_CAPACITY + 1> code{};
++			std::array<const R5900::OPCODE*, BLOCK_INSTRUCTION_CAPACITY + 1> opcodes{};
+ 		};
+ 
+ 		static std::array<EEBlock, BLOCK_CACHE_SIZE> s_ee_blocks;
+@@ -43,7 +45,23 @@ namespace NoJITImprovements
+ 			if (block.instruction_count == 0)
+ 				return false;
+ 
+-			const u32 byte_count = static_cast<u32>(block.instruction_count) * sizeof(u32);
++			const u32 byte_count = (static_cast<u32>(block.instruction_count) + (block.has_delay_slot ? 1 : 0)) * sizeof(u32);
++			using namespace vtlb_private;
++			// Texel: the usual case is a block inside one page of plain RAM. Compare it word by word from
++			// one page lookup instead of the general byte compare (a call into memcmp per block).
++			const u32 start = block.start_pc;
++			if ((start & VTLB_PAGE_MASK) + byte_count <= VTLB_PAGE_SIZE)
++			{
++				const auto vmv = vtlbdata.vmap[start >> VTLB_PAGE_BITS];
++				if (vmv.isHandler(start))
++					return false;
++				const u32* memory = reinterpret_cast<const u32*>(vmv.assumePtr(start));
++				u32 difference = 0;
++				const u32 words = byte_count / sizeof(u32);
++				for (u32 i = 0; i < words; i++)
++					difference |= memory[i] ^ block.code[i];
++				return difference == 0;
++			}
+ 			return vtlb_memSafeCmpBytes(block.start_pc, block.code.data(), byte_count) == 0;
+ 		}
+ 
+@@ -51,6 +69,7 @@ namespace NoJITImprovements
+ 		{
+ 			block.start_pc = INVALID_PC;
+ 			block.instruction_count = 0;
++			block.has_delay_slot = false;
+ 
+ 			u32 instruction_pc = pc;
+ 			for (u32 i = 0; i < BLOCK_INSTRUCTION_CAPACITY; i++, instruction_pc += sizeof(u32))
+@@ -65,13 +84,28 @@ namespace NoJITImprovements
+ 				block.opcodes[i] = &opcode;
+ 				block.instruction_count++;
+ 
+-				// A store can modify a later instruction in the current block.
+-				// COP0 operations can alter address translation. End immediately
+-				// after either so the next block validates the new memory view.
+-				const bool changes_memory_view =
+-					(opcode.flags & (IS_BRANCH | IS_STORE)) != 0 || (code >> 26) == 0x10;
+-				if (changes_memory_view || instruction_pc > (INVALID_PC - sizeof(u32)))
++				// COP0 operations can alter address translation; end after them and after branches.
++				// Texel: blocks no longer end at stores (most blocks were only a few instructions long).
++				// The interpreter re-checks the rest of the block after each store instead, which needs
++				// the block inside one page, so a block also ends at a page boundary.
++				const bool ends_block = (opcode.flags & IS_BRANCH) != 0 || (code >> 26) == 0x10;
++				const bool page_end = ((instruction_pc + sizeof(u32)) & vtlb_private::VTLB_PAGE_MASK) == 0;
++				if (ends_block || page_end || instruction_pc > (INVALID_PC - sizeof(u32)))
++				{
++					// Keep a branch's delay slot too, when it is on the same page, so it needs no fetch.
++					if ((opcode.flags & IS_BRANCH) && !page_end)
++					{
++						bool delay_valid = false;
++						const u32 delay_code = vtlb_ramRead<mem32_t>(instruction_pc + sizeof(u32), &delay_valid);
++						if (delay_valid)
++						{
++							block.code[block.instruction_count] = delay_code;
++							block.opcodes[block.instruction_count] = &R5900::GetInstruction(delay_code);
++							block.has_delay_slot = true;
++						}
++					}
+ 					break;
++				}
+ 			}
+ 
+ 			if (block.instruction_count == 0)
+@@ -119,6 +153,29 @@ namespace NoJITImprovements
+ 		return true;
+ 	}
+ 
++	bool GetEEBlock(u32 pc, u32& count, const u32*& code, const R5900::OPCODE* const*& opcodes, const u32*& memory, bool& has_delay_slot)
++	{
++		if (!IsCacheEnabled())
++			return false;
++
++		EEBlock& block = s_ee_blocks[GetCacheIndex(pc)];
++		if (block.start_pc != pc || !IsBlockCurrent(block))
++		{
++			if (!BuildBlock(block, pc))
++				return false;
++		}
++		count = block.instruction_count;
++		has_delay_slot = block.has_delay_slot;
++		code = block.code.data();
++		{
++			using namespace vtlb_private;
++			const auto vmv = vtlbdata.vmap[pc >> VTLB_PAGE_BITS];
++			memory = vmv.isHandler(pc) ? nullptr : reinterpret_cast<const u32*>(vmv.assumePtr(pc));
++		}
++		opcodes = block.opcodes.data();
++		return true;
++	}
++
+ 	void ResetEEBlockCache()
+ 	{
+ 		for (EEBlock& block : s_ee_blocks)
+diff --git a/pcsx2/no-jit-improvements.h b/pcsx2/no-jit-improvements.h
+index de231a8..ca9b990 100644
+--- a/pcsx2/no-jit-improvements.h
++++ b/pcsx2/no-jit-improvements.h
+@@ -18,6 +18,10 @@ namespace NoJITImprovements
+ 	// Returns false when the current address cannot be cached safely.
+ 	bool ExecuteEEBlock(u32 pc, ExecuteInstruction execute_instruction);
+ 
++	// Texel: the validated block for pc, or false when it cannot be cached. The caller runs the
++	// instructions itself, which lets the per-instruction step be inlined.
++	bool GetEEBlock(u32 pc, u32& count, const u32*& code, const R5900::OPCODE* const*& opcodes, const u32*& memory, bool& has_delay_slot);
++
+ 	// Drops all cached blocks without releasing the fixed cache allocation.
+ 	void ResetEEBlockCache();
+ 

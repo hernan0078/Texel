@@ -1,0 +1,222 @@
+diff --git a/common/boost_spsc_queue.hpp b/common/boost_spsc_queue.hpp
+index 8468d9f..c125bf5 100644
+--- a/common/boost_spsc_queue.hpp
++++ b/common/boost_spsc_queue.hpp
+@@ -48,9 +48,20 @@
+ #include "AlignedMalloc.h"
+ #include "Pcsx2Defs.h"
+ 
+-template <typename T, size_t max_size>
++template <typename T, size_t max_size, bool signal_reader = false>
+ class ringbuffer_base
+ {
++    // A consumer can arm the next publication only while the SPSC ring is empty.
++    // The high bit and the producer index share a modification order.
++    static constexpr size_t waiter_bit = size_t{1} << (sizeof(size_t) * 8 - 1);
++    static_assert(max_size < waiter_bit);
++    static size_t untag(size_t index)
++    {
++        if constexpr (signal_reader)
++            return index & ~waiter_bit;
++        return index;
++    }
++
+     static const int padding_size = __cachelinesize - sizeof(size_t);
+ 
+     std::atomic<size_t> write_index_;
+@@ -100,9 +111,26 @@ public:
+         return ret;
+     }
+ 
+-    bool push(T const & t)
++    bool reader_has_item() const
++    {
++        const size_t written = untag(write_index_.load(std::memory_order_acquire));
++        return written != read_index_.load(std::memory_order_relaxed);
++    }
++
++    // False means a packet arrived before the reservation. The failed acquire
++    // observes the producer's release in that case.
++    bool request_reader_signal()
+     {
+-        const size_t write_index = write_index_.load(std::memory_order_relaxed);  // only written from push thread
++        static_assert(signal_reader);
++        size_t read = read_index_.load(std::memory_order_relaxed);
++        const size_t requested = read | waiter_bit;
++        return write_index_.compare_exchange_strong(read, requested,
++            std::memory_order_acq_rel, std::memory_order_acquire);
++    }
++
++    bool push(T const & t, bool* wake_reader = nullptr)
++    {
++        const size_t write_index = untag(write_index_.load(std::memory_order_relaxed));  // only written from push thread
+         const size_t next = next_index(write_index);
+ 
+         if (next == read_index_.load(std::memory_order_acquire))
+@@ -110,6 +138,15 @@ public:
+ 
+         new (buffer + write_index) T(t); // copy-construct
+ 
++        if constexpr (signal_reader)
++        {
++            if (wake_reader)
++            {
++                const size_t previous = write_index_.exchange(next, std::memory_order_acq_rel);
++                *wake_reader = (previous & waiter_bit) != 0;
++                return true;
++            }
++        }
+         write_index_.store(next, std::memory_order_release);
+ 
+         return true;
+@@ -117,7 +154,7 @@ public:
+ 
+     bool pop (T & ret)
+     {
+-        const size_t write_index = write_index_.load(std::memory_order_acquire);
++        const size_t write_index = untag(write_index_.load(std::memory_order_acquire));
+         const size_t read_index  = read_index_.load(std::memory_order_relaxed); // only written from pop thread
+         if (empty(write_index, read_index))
+             return false;
+@@ -148,7 +185,7 @@ public:
+     template <typename Functor>
+     bool consume_one(Functor & f)
+     {
+-        const size_t write_index = write_index_.load(std::memory_order_acquire);
++        const size_t write_index = untag(write_index_.load(std::memory_order_acquire));
+         const size_t read_index  = read_index_.load(std::memory_order_relaxed); // only written from pop thread
+         if (empty(write_index, read_index))
+             return false;
+@@ -179,7 +216,7 @@ public:
+      * */
+     bool empty(void)
+     {
+-        return empty(write_index_.load(std::memory_order_relaxed), read_index_.load(std::memory_order_relaxed));
++        return empty(untag(write_index_.load(std::memory_order_relaxed)), read_index_.load(std::memory_order_relaxed));
+     }
+ 
+     /**
+@@ -193,7 +230,7 @@ public:
+ 
+     size_t size() const
+     {
+-        const size_t write_index =  write_index_.load(std::memory_order_relaxed);
++        const size_t write_index =  untag(write_index_.load(std::memory_order_relaxed));
+         const size_t read_index = read_index_.load(std::memory_order_relaxed);
+         if (read_index > write_index) {
+             return (write_index + max_size) - read_index;
+diff --git a/pcsx2/Gif_Unit.h b/pcsx2/Gif_Unit.h
+index 26160db..5b59f22 100644
+--- a/pcsx2/Gif_Unit.h
++++ b/pcsx2/Gif_Unit.h
+@@ -213,6 +213,18 @@ namespace gif_test_hooks
+ }
+ #endif
+ 
++enum class TexelPacketNotification { Ordinary, Spin, Park };
++inline TexelPacketNotification TexelPacketMode()
++{
++	static const auto value = [] {
++		const char* mode = std::getenv("TEXEL_GS_QUEUE_MODE");
++		if (mode && std::strcmp(mode, "park") == 0) return TexelPacketNotification::Park;
++		if (mode && std::strcmp(mode, "spin") == 0) return TexelPacketNotification::Spin;
++		return TexelPacketNotification::Ordinary;
++	}();
++	return value;
++}
++
+ struct Gif_Path_MTVU
+ {
+ 	u32 fakePackets; // Fake packets pending to be sent to MTGS
+@@ -220,7 +232,7 @@ struct Gif_Path_MTVU
+ 	// Set a size based on MTGS but keep a factor 2 to avoid too waste to much
+ 	// memory overhead. Note the struct is instantied 3 times (for each gif
+ 	// path)
+-	ringbuffer_base<GS_Packet, MTGS::RingBufferSize / 2> gsPackQueue;
++	ringbuffer_base<GS_Packet, MTGS::RingBufferSize / 2, true> gsPackQueue;
+ 	Gif_Path_MTVU() { Reset(); }
+ 	void Reset()
+ 	{
+@@ -521,16 +533,19 @@ struct Gif_Path
+ 	}
+ 
+ 	// MTVU: Gets called after VU1 execution on MTVU thread
+-	void FinishGSPacketMTVU()
++	bool FinishGSPacketMTVU()
+ 	{
+ 		// Performance note: fetch_add atomic operation might create some stall for atomic
+ 		// operation in gsPack.push
+ 		readAmount.fetch_add(gsPack.size + gsPack.readAmount, std::memory_order_acq_rel);
+-		while (!mtvu.gsPackQueue.push(gsPack))
++		bool wake = true;
++		bool* const reservation = TexelPacketMode() == TexelPacketNotification::Ordinary ? nullptr : &wake;
++		while (!mtvu.gsPackQueue.push(gsPack, reservation))
+ 			;
+ 
+ 		gsPack.Reset();
+ 		gsPack.offset = curOffset;
++		return wake;
+ 	}
+ 
+ 	// MTVU: Gets called by MTGS thread
+diff --git a/pcsx2/MTGS.cpp b/pcsx2/MTGS.cpp
+index 239f070..ce1016e 100644
+--- a/pcsx2/MTGS.cpp
++++ b/pcsx2/MTGS.cpp
+@@ -555,15 +555,36 @@ void MTGS::MainLoop()
+ 
+ 				case Command::MTVUGSPacket:
+ 				{
+-					MTVU_LOG("MTGS - Waiting on semaXGkick!");
+-					if (!vu1Thread.semaXGkick.TryWait())
++					Gif_Path& path = gifUnit.gifPath[GIF_PATH_1];
++					auto& queue = path.mtvu.gsPackQueue;
++					const auto mode = TexelPacketMode();
++					static u64 total = 0, reserved = 0;
++					if ((++total & 131071) == 0 || total == 1024)
++						std::fprintf(stderr, "texel-packet-queue mode=%u packets=%llu reserved=%llu\n",
++							unsigned(mode), static_cast<unsigned long long>(total - 1), static_cast<unsigned long long>(reserved));
++					if (mode == TexelPacketNotification::Ordinary)
++					{
++						if (!vu1Thread.semaXGkick.TryWait())
++						{
++							mtvu_lock.unlock();
++							++reserved;
++							vu1Thread.semaXGkick.WaitWithSpin();
++							mtvu_lock.lock();
++						}
++					}
++					else if (!queue.reader_has_item())
+ 					{
+ 						mtvu_lock.unlock();
+-						// Wait for MTVU to complete vu1 program
+-						vu1Thread.semaXGkick.WaitWithSpin();
++						if (queue.request_reader_signal())
++						{
++							++reserved;
++							if (mode == TexelPacketNotification::Park)
++								vu1Thread.semaXGkick.Wait();
++							else
++								vu1Thread.semaXGkick.WaitWithSpin();
++						}
+ 						mtvu_lock.lock();
+ 					}
+-					Gif_Path& path = gifUnit.gifPath[GIF_PATH_1];
+ 					GS_Packet gsPack = path.GetGSPacketMTVU(); // Get vu1 program's xgkick packet(s)
+ 					if (gsPack.size)
+ 						GSgifTransfer((u8*)&path.buffer[gsPack.offset], gsPack.size / 16);
+diff --git a/pcsx2/MTVU.cpp b/pcsx2/MTVU.cpp
+index f4e3230..1c22129 100644
+--- a/pcsx2/MTVU.cpp
++++ b/pcsx2/MTVU.cpp
+@@ -157,8 +157,8 @@ void VU_Thread::ExecuteRingBuffer()
+ 						VU1.VI[REG_TPC].UL = addr & 0x7FF;
+ 					CpuVU1->SetStartPC(VU1.VI[REG_TPC].UL << 3);
+ 					CpuVU1->Execute(vu1RunCycles);
+-					gifUnit.gifPath[GIF_PATH_1].FinishGSPacketMTVU();
+-					semaXGkick.Post(); // Tell MTGS a path1 packet is complete
++					if (gifUnit.gifPath[GIF_PATH_1].FinishGSPacketMTVU())
++						semaXGkick.Post();
+ 					vuCycles[vuCycleIdx].store(VU1.cycle, std::memory_order_release);
+ 					vuCycleIdx = (vuCycleIdx + 1) & 3;
+ 					break;

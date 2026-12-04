@@ -1,0 +1,96 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 89d675a..a334cb5 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -2513,6 +2513,9 @@ RETRO_API bool retro_unserialize(const void* data, size_t size)
+ 			return;
+ 		Error error;
+ 		ok = SaveState_UnzipFromBuffer(zip_data, static_cast<size_t>(zip_size), &error);
++		const char* audit = std::getenv("TEXEL_IOP_IDLE_AUDIT");
++		if (ok && audit && std::strcmp(audit, "1") == 0 && VMManager::GetDiscSerial() == "SCUS-97399")
++			IopIdleLoop::ArmAudit();
+ 		if (!ok)
+ 			Console.ErrorFmt("retro_unserialize failed: {}", error.GetDescription());
+ 	}, true);
+diff --git a/pcsx2/IopIdleLoop.h b/pcsx2/IopIdleLoop.h
+index 4eb39d3..0300f06 100644
+--- a/pcsx2/IopIdleLoop.h
++++ b/pcsx2/IopIdleLoop.h
+@@ -4,4 +4,5 @@
+ namespace IopIdleLoop
+ {
+ 	void SetGameEnabled(bool enabled);
++	void ArmAudit();
+ } // namespace IopIdleLoop
+diff --git a/pcsx2/R3000AInterpreter.cpp b/pcsx2/R3000AInterpreter.cpp
+index b0d6d26..782eac9 100644
+--- a/pcsx2/R3000AInterpreter.cpp
++++ b/pcsx2/R3000AInterpreter.cpp
+@@ -369,10 +369,66 @@ namespace IopIdleLoop
+ 		psxRegs.iopCycleEE -= 16;
+ 	}
+ 
++	static std::atomic_bool s_audit_armed{false};
++	void ArmAudit()
++	{
++		s_audit_armed.store(true, std::memory_order_relaxed);
++	}
+ 	static void Run()
+ 	{
+-		if (const u32 count = Iterations())
++		const u32 count = Iterations();
++		if (!count)
++			return;
++		static u32 opportunities = 0, checks = 0;
++		static u64 skipped = 0;
++		if (!s_audit_armed.load(std::memory_order_relaxed) || checks >= 2048 || (++opportunities & 127))
++		{
+ 			Advance(count);
++			return;
++		}
++		const psxRegisters before = psxRegs;
++		const bool oldBranch = branch2, oldDelay = iopIsDelaySlot, oldAction = iopEventAction;
++		const u32 oldTarget = branchPC;
++		const u64 oldNextEE = cpuRegs.nextEventCycle, oldTimer = psxNextStartCounter;
++		const s32 oldDelta = psxNextDeltaCounter;
++		const u32 oldIstat = psxHu32(HW_ISTAT), oldImask = psxHu32(HW_IMASK), oldIctrl = psxHu32(HW_ICTRL);
++		Advance(count);
++		const psxRegisters candidate = psxRegs;
++		const bool nextBranch = branch2, nextDelay = iopIsDelaySlot, nextAction = iopEventAction;
++		const u32 nextTarget = branchPC;
++		if (oldNextEE != cpuRegs.nextEventCycle || oldTimer != psxNextStartCounter || oldDelta != psxNextDeltaCounter ||
++			oldIstat != psxHu32(HW_ISTAT) || oldImask != psxHu32(HW_IMASK) || oldIctrl != psxHu32(HW_ICTRL) ||
++			oldAction != nextAction)
++		{
++			std::fprintf(stderr, "texel-iop-audit unexpected device event\n");
++			std::abort();
++		}
++		psxRegs = before;
++		branch2 = oldBranch;
++		iopIsDelaySlot = oldDelay;
++		branchPC = oldTarget;
++		iopEventAction = oldAction;
++		for (u32 i = 0; i < count; ++i)
++		{
++			const u64 start = psxRegs.cycle;
++			branch2 = false;
++			while (!branch2)
++				execI();
++			psxRegs.iopCycleEE -= static_cast<s32>((psxRegs.cycle - start) * 8);
++		}
++		const bool same = std::memcmp(&candidate, &psxRegs, sizeof(psxRegs)) == 0 && branch2 == nextBranch &&
++		                  iopIsDelaySlot == nextDelay && branchPC == nextTarget && iopEventAction == nextAction &&
++		                  oldNextEE == cpuRegs.nextEventCycle && oldTimer == psxNextStartCounter && oldDelta == psxNextDeltaCounter &&
++		                  oldIstat == psxHu32(HW_ISTAT) && oldImask == psxHu32(HW_IMASK) && oldIctrl == psxHu32(HW_ICTRL);
++		if (!same)
++		{
++			std::fprintf(stderr, "texel-iop-audit mismatch check=%u pc=%d cycles=%d deadline=%d eeDebt=%d\n",
++				checks, candidate.pc == psxRegs.pc, candidate.cycle == psxRegs.cycle, candidate.iopNextEventCycle == psxRegs.iopNextEventCycle, candidate.iopCycleEE == psxRegs.iopCycleEE);
++			std::abort();
++		}
++		skipped += count;
++		if (++checks == 512 || checks == 2048)
++			std::fprintf(stderr, "texel-iop-audit batches=%u iterations=%llu mismatch=0\n", checks, static_cast<unsigned long long>(skipped));
+ 	}
+ }
+ 

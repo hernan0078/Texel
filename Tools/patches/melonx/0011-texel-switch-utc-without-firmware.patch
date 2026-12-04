@@ -1,0 +1,25 @@
+From: Texel
+Subject: [PATCH] Texel Switch: UTC when the firmware time zone data is missing
+
+Without installed firmware, LoadTimeZoneRule threw InvalidSystemResourceException on a service thread and the
+whole app aborted (Teenage Mutant Ninja Turtles: Shredder's Revenge, 1 Dec 2026). The location list already falls
+back to UTC in that case; the rule now does too.
+---
+diff --git a/src/Ryujinx.HLE/HOS/Services/Time/TimeZone/TimeZoneContentManager.cs b/src/Ryujinx.HLE/HOS/Services/Time/TimeZone/TimeZoneContentManager.cs
+index 764fb51..2a45ac5 100644
+--- a/src/Ryujinx.HLE/HOS/Services/Time/TimeZone/TimeZoneContentManager.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Time/TimeZone/TimeZoneContentManager.cs
+@@ -284,7 +284,12 @@ namespace Ryujinx.HLE.HOS.Services.Time.TimeZone
+ 
+             if (!HasTimeZoneBinaryTitle())
+             {
+-                throw new InvalidSystemResourceException(TimeZoneSystemTitleMissingErrorMessage);
++                // Texel: without the firmware's time zone data, answer every location with UTC (as the location list
++                // already does) instead of throwing. The exception ended the whole app, for example in Teenage
++                // Mutant Ninja Turtles: Shredder's Revenge on a phone without firmware.
++                Logger.Warning?.Print(LogClass.ServiceTime, $"{TimeZoneSystemTitleMissingErrorMessage} Using UTC for {locationName}.");
++
++                return TimeZone.ParsePosixName("UTC0", ref rules) ? ResultCode.Success : ResultCode.TimeZoneConversionFailed;
+             }
+ 
+             ResultCode result = GetTimeZoneBinary(locationName, out Stream timeZoneBinaryStream, out LocalStorage ncaFile);

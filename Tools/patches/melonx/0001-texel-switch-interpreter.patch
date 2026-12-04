@@ -1,0 +1,915 @@
+diff --git a/Directory.Packages.props b/Directory.Packages.props
+index c17a879..710300e 100644
+--- a/Directory.Packages.props
++++ b/Directory.Packages.props
+@@ -41,7 +41,7 @@
+     <PackageVersion Include="Ryujinx.Audio.OpenAL.Dependencies" Version="1.21.0.1" />
+     <PackageVersion Include="Ryujinx.Graphics.Nvdec.Dependencies.AllArch" Version="6.1.2-build3" />
+     <PackageVersion Include="Ryujinx.Graphics.Vulkan.Dependencies.MoltenVK" Version="1.2.0" />
+-    <PackageVersion Include="Ryujinx.LibHac" Version="0.21.0-alpha.129" />
++    <PackageVersion Include="Ryujinx.LibHac" Version="0.21.0-alpha.133" />
+     <PackageVersion Include="Ryujinx.UpdateClient" Version="1.0.44" />
+     <PackageVersion Include="Ryujinx.Systems.Update.Common" Version="1.0.44" />
+     <PackageVersion Include="Gommon" Version="2.8.0.1" />
+diff --git a/src/Ryujinx.Cpu/Interpreter/InterpreterEngine.cs b/src/Ryujinx.Cpu/Interpreter/InterpreterEngine.cs
+new file mode 100644
+index 0000000..3571649
+--- /dev/null
++++ b/src/Ryujinx.Cpu/Interpreter/InterpreterEngine.cs
+@@ -0,0 +1,32 @@
++using ARMeilleure.Memory;
++using Ryujinx.Cpu.AppleHv;
++using Ryujinx.Cpu.Jit;
++using System;
++using System.Threading;
++
++namespace Ryujinx.Cpu.Interpreter
++{
++    public sealed class InterpreterEngine(ITickSource ticks, int cacheMiB = 4) : ICpuEngine
++    {
++        public ICpuContext CreateCpuContext(IMemoryManager memoryManager, bool for64Bit)
++            => new InterpreterCpuContext((MemoryManager)memoryManager, ticks, for64Bit, cacheMiB);
++    }
++
++    internal sealed class InterpreterCpuContext(MemoryManager memory, ITickSource ticks, bool a64, int cacheMiB) : ICpuContext
++    {
++        internal int CacheMiB => cacheMiB;
++        private long _codeGeneration;
++        internal long CodeGeneration => Volatile.Read(ref _codeGeneration);
++        internal MemoryManager Memory => memory;
++        internal ITickSource Ticks => ticks;
++        public IExecutionContext CreateExecutionContext(ExceptionCallbacks callbacks)
++            => new InterpreterExecutionContext(this, a64, callbacks);
++        public void Execute(IExecutionContext context, ulong address)
++            => ((InterpreterExecutionContext)context).Execute(address);
++        public void InvalidateCacheRegion(ulong address, ulong size) => Interlocked.Increment(ref _codeGeneration);
++        public void PrepareCodeRange(ulong address, ulong size) { }
++        public IDiskCacheLoadState LoadDiskCache(string title, string version, bool enabled, string selector)
++            => new DummyDiskCacheLoadState();
++        public void Dispose() { }
++    }
++}
+diff --git a/src/Ryujinx.Cpu/Interpreter/InterpreterExecutionContext.cs b/src/Ryujinx.Cpu/Interpreter/InterpreterExecutionContext.cs
+new file mode 100644
+index 0000000..20c0c1f
+--- /dev/null
++++ b/src/Ryujinx.Cpu/Interpreter/InterpreterExecutionContext.cs
+@@ -0,0 +1,195 @@
++using ARMeilleure.State;
++using System;
++using System.Runtime.InteropServices;
++using System.Threading;
++
++namespace Ryujinx.Cpu.Interpreter
++{
++    internal sealed unsafe class InterpreterExecutionContext : IExecutionContext
++    {
++        private const string Library = "texel_switch_cpu";
++        [DllImport(Library)] private static extern int nx_cpu_create_with_windows(out nint cpu, int a64, nint ram, ulong size,
++            nint table, int bits, int leafBits, int cacheMiB, nint owner, delegate* unmanaged<nint, ulong, int, byte> track,
++            delegate* unmanaged<nint, int, ulong> counter, uint windowShift, delegate* unmanaged<nint, nuint, ulong*, nuint*, byte> resolve);
++        [DllImport(Library)] private static extern void nx_cpu_destroy(nint cpu);
++        [DllImport(Library)] private static extern int nx_cpu_run(nint cpu, ulong pc, uint limit, out uint trap, out ulong fault);
++        [DllImport(Library)] private static extern int nx_cpu_reg(nint cpu, int index, void* value, int write);
++        [DllImport(Library)] private static extern int nx_cpu_flush(nint cpu, int code);
++
++        private const int PcReg = 32, StateReg = 33, ControlReg = 34, StatusReg = 35,
++            TlsReg = 36, ReadOnlyTlsReg = 37, VectorReg = 64;
++        private readonly InterpreterCpuContext _process;
++        private readonly ExceptionCallbacks _callbacks;
++        private readonly bool _a64;
++        private GCHandle _owner;
++        private nint _cpu;
++        private volatile bool _running = true;
++        private int _interrupted;
++        private int _step;
++        private Exception _memoryError;
++
++        public InterpreterExecutionContext(InterpreterCpuContext process, bool a64, ExceptionCallbacks callbacks)
++        {
++            _process = process;
++            _a64 = a64;
++            _callbacks = callbacks;
++            _owner = GCHandle.Alloc(this);
++            try
++            {
++                var memory = process.Memory;
++                var ram = memory.InterpreterRam;
++                uint shift = (uint)ram.GuestWindowShift;
++                Check(nx_cpu_create_with_windows(out _cpu, a64 ? 1 : 0, shift == 0 ? ram.Pointer : 0, ram.Size,
++                    memory.InterpreterTablePointer, memory.AddressSpaceBits, memory.SparsePageTable ? Jit.MemoryManager.InterpreterLeafBits : 0, process.CacheMiB, GCHandle.ToIntPtr(_owner), &Track, &Counter, shift, shift == 0 ? null : &ResolveWindow));
++                Pstate = a64 ? 0u : 0x10u;
++            }
++            catch
++            {
++                Dispose();
++                throw;
++            }
++        }
++
++        private static void Check(int error)
++        {
++            if (error != 0) throw new InvalidOperationException($"Switch interpreter error {error}");
++        }
++
++        [UnmanagedCallersOnly]
++        private static byte ResolveWindow(nint owner, nuint host, ulong* physical, nuint* window)
++        {
++            var thread = (InterpreterExecutionContext)GCHandle.FromIntPtr(owner).Target;
++            try
++            {
++                var ram = thread._process.Memory.InterpreterRam;
++                if (!ram.TryGetOffset(host, out ulong offset)) return 0;
++                ulong size = 1UL << ram.GuestWindowShift;
++                ulong start = offset & ~(size - 1);
++                *physical = offset;
++                *window = (nuint)ram.GetPointer(start, Math.Min(size, ram.Size - start));
++                return 1;
++            }
++            catch (Exception ex)
++            {
++                thread._memoryError = ex;
++                return 0;
++            }
++        }
++
++        [UnmanagedCallersOnly]
++        private static byte Track(nint owner, ulong address, int write)
++        {
++            var thread = (InterpreterExecutionContext)GCHandle.FromIntPtr(owner).Target;
++            try
++            {
++                thread._process.Memory.SignalInterpreterAccess(address, write != 0);
++                return 1;
++            }
++            catch (Exception ex)
++            {
++                thread._memoryError = ex;
++                return 0;
++            }
++        }
++
++        [UnmanagedCallersOnly]
++        private static ulong Counter(nint owner, int frequency)
++        {
++            var ticks = ((InterpreterExecutionContext)GCHandle.FromIntPtr(owner).Target)._process.Ticks;
++            return frequency != 0 ? ticks.Frequency : ticks.Counter;
++        }
++
++        private T Read<T>(int index) where T : unmanaged
++        {
++            T value = default;
++            Check(nx_cpu_reg(_cpu, index, &value, 0));
++            return value;
++        }
++
++        private void Write<T>(int index, T value) where T : unmanaged
++            => Check(nx_cpu_reg(_cpu, index, &value, 1));
++
++        public ulong Pc => Read<ulong>(PcReg);
++        public ulong DebugPc { get; set; }
++        public ulong ThreadUid { get; set; }
++        public bool Running => _running;
++        public bool IsAarch32
++        {
++            get => !_a64;
++            set { if (value == _a64) throw new InvalidOperationException("CPU mode differs from process architecture"); }
++        }
++        public uint Pstate { get => (uint)Read<ulong>(StateReg); set => Write(StateReg, (ulong)value); }
++        public long TpidrEl0 { get => Read<long>(TlsReg); set => Write(TlsReg, value); }
++        public long TpidrroEl0 { get => Read<long>(ReadOnlyTlsReg); set => Write(ReadOnlyTlsReg, value); }
++        private const uint FpcrMask = 0x07F79F00;
++        private const uint FpsrMask = 0xF800009F;
++        public uint Fpcr
++        {
++            get => (uint)Read<ulong>(ControlReg) & FpcrMask;
++            set => Write(ControlReg, (ulong)((value & FpcrMask) | (_a64 ? 0 : Fpsr)));
++        }
++        public uint Fpsr
++        {
++            get => (uint)Read<ulong>(StatusReg) & FpsrMask;
++            set => Write(StatusReg, (ulong)((value & FpsrMask) | (_a64 ? 0 : Fpcr)));
++        }
++        public ulong GetX(int index) => Read<ulong>(index);
++        public void SetX(int index, ulong value) => Write(index, value);
++        public V128 GetV(int index) => Read<V128>(VectorReg + index);
++        public void SetV(int index, V128 value) => Write(VectorReg + index, value);
++        public void RequestInterrupt() => Interlocked.Exchange(ref _interrupted, 1);
++        public void StopRunning() => _running = false;
++        public void RequestDebugStep() => Interlocked.Exchange(ref _step, 1);
++
++        internal void Execute(ulong address)
++        {
++            long mapping = -1, tracking = -1, code = -1;
++            while (_running)
++            {
++                if (Interlocked.Exchange(ref _interrupted, 0) != 0)
++                {
++                    _callbacks.InterruptCallback?.Invoke(this);
++                    if (!_running) break;
++                }
++                var memory = _process.Memory;
++                long nextMapping = memory.MappingGeneration, nextTracking = memory.TrackingGeneration,
++                    nextCode = _process.CodeGeneration;
++                if (mapping != nextMapping || tracking != nextTracking || code != nextCode)
++                {
++                    Check(nx_cpu_flush(_cpu, mapping != nextMapping || code != nextCode ? 1 : 0));
++                    (mapping, tracking, code) = (nextMapping, nextTracking, nextCode);
++                }
++                bool step = Interlocked.Exchange(ref _step, 0) != 0;
++                int error = nx_cpu_run(_cpu, address, step ? 1u : 4096u, out uint trap, out ulong fault);
++                ulong pc = Pc;
++                if (_memoryError != null) throw new InvalidOperationException("Guest memory tracking failed", _memoryError);
++                if (error != 0) throw new InvalidOperationException($"Guest CPU error {error} at PC 0x{pc:X}, address 0x{fault:X}");
++                bool thumb = !_a64 && (Pstate & 0x20) != 0;
++                if (trap == 2)
++                {
++                    ulong svcPc = pc - (thumb ? 2u : 4u);
++                    int immediate = thumb ? memory.Read<ushort>(svcPc) & 0xFF :
++                        _a64 ? (int)((memory.Read<uint>(svcPc) >> 5) & 0xFFFF) :
++                               (int)(memory.Read<uint>(svcPc) & 0xFFFFFF);
++                    _callbacks.SupervisorCallback?.Invoke(this, svcPc, immediate);
++                }
++                else if (trap != 0)
++                {
++                    throw new InvalidOperationException($"Guest exception {trap} at PC 0x{pc:X}, op 0x{memory.Read<uint>(pc):X8}, PSTATE 0x{Pstate:X8}, A64 {_a64}");
++                }
++                if (step) _callbacks.StepCallback?.Invoke(this);
++                address = pc | (thumb ? 1ul : 0ul);
++            }
++        }
++
++        public void Dispose()
++        {
++            if (_cpu != 0)
++            {
++                nx_cpu_destroy(_cpu);
++                _cpu = 0;
++            }
++            if (_owner.IsAllocated) _owner.Free();
++        }
++    }
++}
+diff --git a/src/Ryujinx.Cpu/Jit/MemoryManager.cs b/src/Ryujinx.Cpu/Jit/MemoryManager.cs
+index 8cc786a..b20a1fb 100644
+--- a/src/Ryujinx.Cpu/Jit/MemoryManager.cs
++++ b/src/Ryujinx.Cpu/Jit/MemoryManager.cs
+@@ -17,6 +17,10 @@ namespace Ryujinx.Cpu.Jit
+     public sealed class MemoryManager : VirtualMemoryManagerRefCountedBase, IMemoryManager, IVirtualMemoryManagerTracked
+     {
+         private const int PteSize = 8;
++        // Each interpreter leaf covers 16 MiB of guest addresses (4096 page entries).
++        internal const int InterpreterLeafBits = 12;
++        private const ulong LeafEntries = 1UL << InterpreterLeafBits;
++        internal bool SparsePageTable { get; }
+ 
+         private const int PointerTagBit = 62;
+ 
+@@ -38,7 +42,40 @@ namespace Ryujinx.Cpu.Jit
+         /// <summary>
+         /// Page table base pointer.
+         /// </summary>
+-        public nint PageTablePointer => _pageTable.Pointer;
++        internal MemoryBlock InterpreterRam => _backingMemory;
++        private long _mappingGeneration;
++        private long _trackingGeneration;
++        internal long MappingGeneration => Volatile.Read(ref _mappingGeneration);
++        internal long TrackingGeneration => Volatile.Read(ref _trackingGeneration);
++
++        public nint PageTablePointer => !SparsePageTable ? _pageTable.Pointer :
++            throw new InvalidOperationException("This address space uses interpreter page tables.");
++        internal nint InterpreterTablePointer => _pageTable.Pointer;
++
++        private unsafe ref long PageEntry(ulong page, bool create = false)
++        {
++            if (!SparsePageTable)
++                return ref _pageTable.GetRef<long>(page * PteSize);
++
++            ref nint slot = ref _pageTable.GetRef<nint>((page >> InterpreterLeafBits) * (ulong)nint.Size);
++            nint leaf = Volatile.Read(ref slot);
++            if (leaf == 0)
++            {
++                if (!create) return ref Unsafe.NullRef<long>();
++                nint candidate = (nint)NativeMemory.AllocZeroed((nuint)(LeafEntries * PteSize));
++                nint existing = Interlocked.CompareExchange(ref slot, candidate, 0);
++                if (existing != 0) NativeMemory.Free((void*)candidate);
++                leaf = existing != 0 ? existing : candidate;
++            }
++
++            return ref ((long*)leaf)[page & (LeafEntries - 1)];
++        }
++
++        private ulong ReadPage(ulong page)
++        {
++            ref long entry = ref PageEntry(page);
++            return Unsafe.IsNullRef(ref entry) ? 0 : (ulong)Volatile.Read(ref entry);
++        }
+ 
+         public MemoryManagerType Type => MemoryManagerType.SoftwarePageTable;
+ 
+@@ -54,7 +91,7 @@ namespace Ryujinx.Cpu.Jit
+         /// <param name="backingMemory">Physical backing memory where virtual memory will be mapped to</param>
+         /// <param name="addressSpaceSize">Size of the address space</param>
+         /// <param name="invalidAccessHandler">Optional function to handle invalid memory accesses</param>
+-        public MemoryManager(MemoryBlock backingMemory, ulong addressSpaceSize, InvalidAccessHandler invalidAccessHandler = null)
++        public MemoryManager(MemoryBlock backingMemory, ulong addressSpaceSize, InvalidAccessHandler invalidAccessHandler = null, bool sparsePageTable = false)
+         {
+             _backingMemory = backingMemory;
+             _invalidAccessHandler = invalidAccessHandler;
+@@ -70,9 +107,12 @@ namespace Ryujinx.Cpu.Jit
+ 
+             AddressSpaceBits = asBits;
+             AddressSpaceSize = asSize;
+-            _pageTable = new MemoryBlock((asSize / PageSize) * PteSize);
++            SparsePageTable = sparsePageTable;
++            ulong pages = asSize / PageSize;
++            _pageTable = new MemoryBlock(sparsePageTable ?
++                ((pages + LeafEntries - 1) / LeafEntries) * (ulong)nint.Size : pages * PteSize);
+ 
+-            _pages = new ManagedPageFlags(AddressSpaceBits);
++            _pages = new ManagedPageFlags(AddressSpaceBits, sparsePageTable);
+ 
+             Tracking = new MemoryTracking(this, PageSize);
+         }
+@@ -86,7 +126,7 @@ namespace Ryujinx.Cpu.Jit
+             ulong oVa = va;
+             while (remainingSize != 0)
+             {
+-                _pageTable.Write((va / PageSize) * PteSize, PaToPte(pa));
++                Volatile.Write(ref PageEntry(va / PageSize, create: true), (long)PaToPte(pa));
+ 
+                 va += PageSize;
+                 pa += PageSize;
+@@ -95,6 +135,7 @@ namespace Ryujinx.Cpu.Jit
+ 
+             _pages.AddMapping(oVa, size);
+             Tracking.Map(oVa, size);
++            Interlocked.Increment(ref _mappingGeneration);
+         }
+ 
+         /// <inheritdoc/>
+@@ -115,11 +156,13 @@ namespace Ryujinx.Cpu.Jit
+             ulong remainingSize = size;
+             while (remainingSize != 0)
+             {
+-                _pageTable.Write((va / PageSize) * PteSize, 0UL);
++                ref long entry = ref PageEntry(va / PageSize);
++                if (!Unsafe.IsNullRef(ref entry)) Volatile.Write(ref entry, 0L);
+ 
+                 va += PageSize;
+                 remainingSize -= PageSize;
+             }
++            Interlocked.Increment(ref _mappingGeneration);
+         }
+ 
+         public override T ReadTracked<T>(ulong va)
+@@ -355,12 +398,12 @@ namespace Ryujinx.Cpu.Jit
+                 return false;
+             }
+ 
+-            return _pageTable.Read<ulong>((va / PageSize) * PteSize) != 0;
++            return ReadPage(va / PageSize) != 0;
+         }
+ 
+         private nuint GetPhysicalAddressInternal(ulong va)
+         {
+-            return (nuint)(PteToPa(_pageTable.Read<ulong>((va / PageSize) * PteSize) & ~(0xffffUL << 48)) + (va & PageMask));
++            return (nuint)(PteToPa(ReadPage(va / PageSize) & ~(0xffffUL << 48)) + (va & PageMask));
+         }
+ 
+         /// <inheritdoc/>
+@@ -392,7 +435,12 @@ namespace Ryujinx.Cpu.Jit
+ 
+                 for (int page = 0; page < pages; page++)
+                 {
+-                    ref long pageRef = ref _pageTable.GetRef<long>(pageStart * PteSize);
++                    ref long pageRef = ref PageEntry(pageStart);
++                    if (Unsafe.IsNullRef(ref pageRef))
++                    {
++                        pageStart++;
++                        continue;
++                    }
+ 
+                     long pte;
+ 
+@@ -404,6 +452,7 @@ namespace Ryujinx.Cpu.Jit
+ 
+                     pageStart++;
+                 }
++                Interlocked.Increment(ref _trackingGeneration);
+             }
+             else
+             {
+@@ -429,6 +478,9 @@ namespace Ryujinx.Cpu.Jit
+             return Tracking.BeginSmartGranularTracking(address, size, granularity, id);
+         }
+ 
++        internal void SignalInterpreterAccess(ulong va, bool write)
++            => SignalMemoryTrackingImpl(va, PageSize, write, true);
++
+         private void SignalMemoryTrackingImpl(ulong va, ulong size, bool write, bool guest, bool precise = false, int? exemptId = null)
+         {
+             AssertValidAddressAndSize(va, size);
+@@ -455,9 +507,7 @@ namespace Ryujinx.Cpu.Jit
+ 
+                 for (int page = 0; page < pages; page++)
+                 {
+-                    ref long pageRef = ref _pageTable.GetRef<long>(pageStart * PteSize);
+-
+-                    long pte = Volatile.Read(ref pageRef);
++                    long pte = (long)ReadPage(pageStart);
+ 
+                     if ((pte & tag) != 0)
+                     {
+@@ -487,13 +537,23 @@ namespace Ryujinx.Cpu.Jit
+ 
+         private ulong PteToPa(ulong pte)
+         {
+-            return (ulong)((long)pte - _backingMemory.Pointer.ToInt64());
++            return _backingMemory.PhysicalOffset((nuint)pte);
+         }
+ 
+         /// <summary>
+         /// Disposes of resources used by the memory manager.
+         /// </summary>
+-        protected override void Destroy() => _pageTable.Dispose();
++        protected override unsafe void Destroy()
++        {
++            // Readers retain the process memory manager. Published leaves stay valid
++            // across unmaps and are released only after the last reference is gone.
++            if (SparsePageTable)
++            {
++                for (ulong offset = 0; offset < _pageTable.Size; offset += (ulong)nint.Size)
++                    NativeMemory.Free((void*)_pageTable.Read<nint>(offset));
++            }
++            _pageTable.Dispose();
++        }
+ 
+         protected override Memory<byte> GetPhysicalAddressMemory(nuint pa, int size)
+             => _backingMemory.GetMemory(pa, size);
+diff --git a/src/Ryujinx.Cpu/ManagedPageFlags.cs b/src/Ryujinx.Cpu/ManagedPageFlags.cs
+index a839dae..0445b88 100644
+--- a/src/Ryujinx.Cpu/ManagedPageFlags.cs
++++ b/src/Ryujinx.Cpu/ManagedPageFlags.cs
+@@ -17,6 +17,9 @@ namespace Ryujinx.Cpu
+         public const int PageMask = PageSize - 1;
+ 
+         private readonly ulong[] _pageBitmap;
++        private readonly ulong[][] _chunks;
++        private const int ChunkBits = 9;
++        private const int ChunkEntries = 1 << ChunkBits;
+ 
+         public const int PageToPteShift = 5; // 32 pages (2 bits each) in one ulong page table entry.
+         public const ulong BlockMappedMask = 0x5555555555555555; // First bit of each table entry set.
+@@ -33,10 +36,28 @@ namespace Ryujinx.Cpu
+             ReadWriteTrackedReplicated = ulong.MaxValue,
+         }
+ 
+-        public ManagedPageFlags(int addressSpaceBits)
++        public ManagedPageFlags(int addressSpaceBits, bool sparse = false)
+         {
+             int bits = Math.Max(0, addressSpaceBits - (PageBits + PageToPteShift));
+-            _pageBitmap = new ulong[1 << bits];
++            int entries = 1 << bits;
++            if (sparse && entries > ChunkEntries)
++                _chunks = new ulong[entries / ChunkEntries][];
++            else
++                _pageBitmap = new ulong[entries];
++        }
++
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private ref ulong Entry(int index)
++        {
++            if (_chunks == null) return ref _pageBitmap[index];
++            ref ulong[] slot = ref _chunks[index >> ChunkBits];
++            ulong[] chunk = Volatile.Read(ref slot);
++            if (chunk == null)
++            {
++                var candidate = new ulong[ChunkEntries];
++                chunk = Interlocked.CompareExchange(ref slot, candidate, null) ?? candidate;
++            }
++            return ref chunk[index & (ChunkEntries - 1)];
+         }
+ 
+         /// <summary>
+@@ -69,7 +90,7 @@ namespace Ryujinx.Cpu
+             int bit = (int)((page & 31) << 1);
+ 
+             int pageIndex = (int)(page >> PageToPteShift);
+-            ref ulong pageRef = ref _pageBitmap[pageIndex];
++            ref ulong pageRef = ref Entry(pageIndex);
+ 
+             ulong pte = Volatile.Read(ref pageRef);
+ 
+@@ -118,7 +139,7 @@ namespace Ryujinx.Cpu
+                     mask &= endMask;
+                 }
+ 
+-                ref ulong pageRef = ref _pageBitmap[pageIndex++];
++                ref ulong pageRef = ref Entry(pageIndex++);
+                 ulong pte = Volatile.Read(ref pageRef);
+ 
+                 pte |= pte >> 1;
+@@ -164,7 +185,7 @@ namespace Ryujinx.Cpu
+                 ulong tag = protTag << bit;
+ 
+                 int pageIndex = (int)(pageStart >> PageToPteShift);
+-                ref ulong pageRef = ref _pageBitmap[pageIndex];
++                ref ulong pageRef = ref Entry(pageIndex);
+ 
+                 ulong pte;
+ 
+@@ -196,7 +217,7 @@ namespace Ryujinx.Cpu
+                         mask &= endMask;
+                     }
+ 
+-                    ref ulong pageRef = ref _pageBitmap[pageIndex++];
++                    ref ulong pageRef = ref Entry(pageIndex++);
+ 
+                     ulong pte;
+                     ulong mappedMask;
+@@ -244,7 +265,7 @@ namespace Ryujinx.Cpu
+                 int bit = (int)((pageStart & 31) << 1);
+ 
+                 int pageIndex = (int)(pageStart >> PageToPteShift);
+-                ref ulong pageRef = ref _pageBitmap[pageIndex];
++                ref ulong pageRef = ref Entry(pageIndex);
+ 
+                 ulong pte = Volatile.Read(ref pageRef);
+                 ulong state = ((pte >> bit) & 3);
+@@ -276,7 +297,7 @@ namespace Ryujinx.Cpu
+                         mask &= endMask;
+                     }
+ 
+-                    ref ulong pageRef = ref _pageBitmap[pageIndex++];
++                    ref ulong pageRef = ref Entry(pageIndex++);
+ 
+                     ulong pte = Volatile.Read(ref pageRef);
+                     ulong mappedMask = mask & BlockMappedMask;
+@@ -326,7 +347,7 @@ namespace Ryujinx.Cpu
+                     mask &= endMask;
+                 }
+ 
+-                ref ulong pageRef = ref _pageBitmap[pageIndex++];
++                ref ulong pageRef = ref Entry(pageIndex++);
+ 
+                 ulong pte;
+                 ulong mappedMask;
+@@ -371,7 +392,7 @@ namespace Ryujinx.Cpu
+                     mask |= endMask;
+                 }
+ 
+-                ref ulong pageRef = ref _pageBitmap[pageIndex++];
++                ref ulong pageRef = ref Entry(pageIndex++);
+                 ulong pte;
+ 
+                 do
+diff --git a/src/Ryujinx.Graphics.Gpu/Engine/MME/Macro.cs b/src/Ryujinx.Graphics.Gpu/Engine/MME/Macro.cs
+index 0cf1f30..e4b102f 100644
+--- a/src/Ryujinx.Graphics.Gpu/Engine/MME/Macro.cs
++++ b/src/Ryujinx.Graphics.Gpu/Engine/MME/Macro.cs
+@@ -52,10 +52,6 @@ namespace Ryujinx.Graphics.Gpu.Engine.MME
+                 {
+                     _executionEngine = new MacroHLE(processor, _hleFunction);
+                 }
+-                else if (GraphicsConfig.EnableMacroJit)
+-                {
+-                    _executionEngine = new MacroJit();
+-                }
+                 else
+                 {
+                     _executionEngine = new MacroInterpreter();
+diff --git a/src/Ryujinx.HLE/HOS/ArmProcessContextFactory.cs b/src/Ryujinx.HLE/HOS/ArmProcessContextFactory.cs
+index 28f7ef2..96179ad 100644
+--- a/src/Ryujinx.HLE/HOS/ArmProcessContextFactory.cs
++++ b/src/Ryujinx.HLE/HOS/ArmProcessContextFactory.cs
+@@ -1,7 +1,7 @@
+ using Ryujinx.Common.Configuration;
+ using Ryujinx.Common.Logging;
+ using Ryujinx.Cpu;
+-using Ryujinx.Cpu.AppleHv;
++using Ryujinx.Cpu.Interpreter;
+ using Ryujinx.Cpu.Jit;
+ using Ryujinx.Cpu.LightningJit;
+ using Ryujinx.Graphics.Gpu;
+@@ -18,6 +18,7 @@ namespace Ryujinx.HLE.HOS
+         private readonly ITickSource _tickSource;
+         private readonly GpuContext _gpu;
+         private readonly string _titleIdText;
++        private readonly string _mainBuildId;
+         private readonly string _displayVersion;
+         private readonly bool _diskCacheEnabled;
+         private readonly string _diskCacheSelector;
+@@ -25,6 +26,8 @@ namespace Ryujinx.HLE.HOS
+         private readonly ulong _codeSize;
+ 
+         public IDiskCacheLoadState DiskCacheLoadState { get; private set; }
++        public bool IsShovelKnightV300 => _titleIdText == "010057d0021e8000" &&
++            _mainBuildId == "885BD0A59757D18633585C71692A5EB300000000000000000000000000000000";
+ 
+         public ArmProcessContextFactory(
+             ITickSource tickSource,
+@@ -34,11 +37,13 @@ namespace Ryujinx.HLE.HOS
+             bool diskCacheEnabled,
+             string diskCacheSelector,
+             ulong codeAddress,
+-            ulong codeSize)
++            ulong codeSize,
++            string mainBuildId = null)
+         {
+             _tickSource = tickSource;
+             _gpu = gpu;
+             _titleIdText = titleIdText;
++            _mainBuildId = mainBuildId;
+             _displayVersion = displayVersion;
+             _diskCacheEnabled = diskCacheEnabled;
+             _diskCacheSelector = diskCacheSelector;
+@@ -48,75 +53,13 @@ namespace Ryujinx.HLE.HOS
+ 
+         public IProcessContext Create(KernelContext context, ulong pid, ulong addressSpaceSize, InvalidAccessHandler invalidAccessHandler, bool for64Bit)
+         {
+-            IArmProcessContext processContext;
+-
+-            bool isArm64Host = RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
+-
+-            if (OperatingSystem.IsMacOS() && isArm64Host && for64Bit && context.Device.Configuration.UseHypervisor)
+-            {
+-                HvEngine cpuEngine = new(_tickSource);
+-                HvMemoryManager memoryManager = new(context.Memory, addressSpaceSize, invalidAccessHandler);
+-                processContext = new ArmProcessContext<HvMemoryManager>(pid, cpuEngine, _gpu, memoryManager, addressSpaceSize, for64Bit);
+-            }
+-            else
+-            {
+-                MemoryManagerMode mode = context.Device.Configuration.MemoryManagerMode;
+-
+-                if (!MemoryBlock.SupportsFlags(MemoryAllocationFlags.ViewCompatible))
+-                {
+-                    Logger.Warning?.Print(LogClass.Cpu, "Host system doesn't support views, falling back to software page table");
+-
+-                    mode = MemoryManagerMode.SoftwarePageTable;
+-                }
+-
+-                ICpuEngine cpuEngine = isArm64Host && (mode == MemoryManagerMode.HostMapped || mode == MemoryManagerMode.HostMappedUnsafe) && !context.Device.Configuration.EnableGdbStub
+-                    ? new LightningJitEngine(_tickSource)
+-                    : new JitEngine(_tickSource);
+-
+-                AddressSpace addressSpace = null;
+-
+-                // We want to use host tracked mode if the host page size is > 4KB.
+-                if ((mode == MemoryManagerMode.HostMapped || mode == MemoryManagerMode.HostMappedUnsafe) && MemoryBlock.GetPageSize() <= 0x1000)
+-                {
+-                    if (!AddressSpace.TryCreate(context.Memory, addressSpaceSize, out addressSpace))
+-                    {
+-                        Logger.Warning?.Print(LogClass.Cpu, "Address space creation failed, falling back to software page table");
+-
+-                        mode = MemoryManagerMode.SoftwarePageTable;
+-                    }
+-                }
+-
+-                switch (mode)
+-                {
+-                    case MemoryManagerMode.SoftwarePageTable:
+-                        MemoryManager memoryManager = new(context.Memory, addressSpaceSize, invalidAccessHandler);
+-                        processContext = new ArmProcessContext<MemoryManager>(pid, cpuEngine, _gpu, memoryManager, addressSpaceSize, for64Bit);
+-                        break;
+-
+-                    case MemoryManagerMode.HostMapped:
+-                    case MemoryManagerMode.HostMappedUnsafe:
+-                        if (addressSpace == null)
+-                        {
+-                            MemoryManagerHostTracked memoryManagerHostTracked = new(context.Memory, addressSpaceSize, mode == MemoryManagerMode.HostMappedUnsafe, invalidAccessHandler);
+-                            processContext = new ArmProcessContext<MemoryManagerHostTracked>(pid, cpuEngine, _gpu, memoryManagerHostTracked, addressSpaceSize, for64Bit);
+-                        }
+-                        else
+-                        {
+-                            if (addressSpaceSize != addressSpace.AddressSpaceSize)
+-                            {
+-                                Logger.Warning?.Print(LogClass.Emulation, $"Allocated address space (0x{addressSpace.AddressSpaceSize:X}) is smaller than guest application requirements (0x{addressSpaceSize:X})");
+-                            }
+-
+-                            MemoryManagerHostMapped memoryManagerHostMapped = new(addressSpace, mode == MemoryManagerMode.HostMappedUnsafe, invalidAccessHandler);
+-                            processContext = new ArmProcessContext<MemoryManagerHostMapped>(pid, cpuEngine, _gpu, memoryManagerHostMapped, addressSpace.AddressSpaceSize, for64Bit);
+-                        }
+-
+-                        break;
+-
+-                    default:
+-                        throw new InvalidOperationException($"{nameof(mode)} contains an invalid value: {mode}");
+-                }
+-            }
++            var memory = new MemoryManager(context.Memory, addressSpaceSize, invalidAccessHandler, sparsePageTable: true);
++            // Compare the identity read from the imported executable, independent of its file name.
++            int cacheMiB = IsShovelKnightV300 ? 32 : 4;
++            if (IsShovelKnightV300)
++                Logger.Info?.Print(LogClass.Cpu, $"Shovel Knight v3.00 interpreter cache: {cacheMiB} MiB per guest thread");
++            var engine = new InterpreterEngine(_tickSource, cacheMiB);
++            IArmProcessContext processContext = new ArmProcessContext<MemoryManager>(pid, engine, _gpu, memory, addressSpaceSize, for64Bit);
+ 
+             DiskCacheLoadState = processContext.Initialize(_titleIdText, _displayVersion, _diskCacheEnabled, _codeAddress, _codeSize, _diskCacheSelector ?? "default");
+ 
+diff --git a/src/Ryujinx.HLE/Loaders/Processes/ProcessLoaderHelper.cs b/src/Ryujinx.HLE/Loaders/Processes/ProcessLoaderHelper.cs
+index afee07b..c71eeb0 100644
+--- a/src/Ryujinx.HLE/Loaders/Processes/ProcessLoaderHelper.cs
++++ b/src/Ryujinx.HLE/Loaders/Processes/ProcessLoaderHelper.cs
+@@ -252,6 +252,7 @@ namespace Ryujinx.HLE.Loaders.Processes
+             uint codeSize = 0;
+ 
+             string[] buildIds = new string[executables.Length];
++            string mainBuildId = null;
+ 
+             for (int i = 0; i < executables.Length; i++)
+             {
+@@ -261,6 +262,7 @@ namespace Ryujinx.HLE.Loaders.Processes
+                     NroExecutable nro => Convert.ToHexString(nro.Header.BuildId),
+                     _ => string.Empty
+                 }).ToUpper();
++                if (executables[i] is NsoExecutable { Name: "main" }) mainBuildId = buildIds[i];
+             }
+ 
+             ulong[] nsoBase = new ulong[executables.Length];
+@@ -381,7 +383,8 @@ namespace Ryujinx.HLE.Loaders.Processes
+                 diskCacheEnabled,
+                 diskCacheSelector,
+                 codeStart,
+-                codeSize);
++                codeSize,
++                mainBuildId);
+ 
+             result = process.Initialize(
+                 creationInfo,
+@@ -438,7 +441,10 @@ namespace Ryujinx.HLE.Loaders.Processes
+                 process.Pid,
+                 meta.MainThreadPriority,
+                 meta.MainThreadStackSize,
+-                device.System.State.DesiredTitleLanguage);
++                device.System.State.DesiredTitleLanguage)
++            {
++                PreferFrameImages = processContextFactory.IsShovelKnightV300
++            };
+ 
+             // Register everything in arp service.
+             device.System.ServiceTable.ArpWriter.AcquireRegistrar(out IRegistrar registrar);
+diff --git a/src/Ryujinx.HLE/Loaders/Processes/ProcessResult.cs b/src/Ryujinx.HLE/Loaders/Processes/ProcessResult.cs
+index d6e4923..3c729a6 100644
+--- a/src/Ryujinx.HLE/Loaders/Processes/ProcessResult.cs
++++ b/src/Ryujinx.HLE/Loaders/Processes/ProcessResult.cs
+@@ -29,6 +29,7 @@ namespace Ryujinx.HLE.Loaders.Processes
+         public readonly bool Is64Bit;
+         public readonly bool DiskCacheEnabled;
+         public readonly bool AllowCodeMemoryForJit;
++        public bool PreferFrameImages { get; init; }
+ 
+         public ProcessResult(
+             MetaLoader metaLoader,
+diff --git a/src/Texel.InterpreterCheck/Program.cs b/src/Texel.InterpreterCheck/Program.cs
+new file mode 100644
+index 0000000..8b3f6ee
+--- /dev/null
++++ b/src/Texel.InterpreterCheck/Program.cs
+@@ -0,0 +1,136 @@
++using System;
++using Ryujinx.Cpu;
++using Ryujinx.Cpu.Interpreter;
++using Ryujinx.Cpu.Jit;
++using Ryujinx.Memory;
++
++if (OperatingSystem.IsMacOS())
++{
++    const ulong size = 4UL << 30;
++    const ulong boundary = 32UL << 20;
++    using var ram = MemoryBlock.CreateDarwinGuestRam(size);
++    ram.Write<byte>(boundary - 1, 0x12);
++    ram.Write<byte>(boundary, 0x34);
++    var crossing = ram.GetSpan(boundary - 2, 4);
++    if (crossing[1] != 0x12 || crossing[2] != 0x34) throw new Exception("Guest RAM aliases lost a write");
++    crossing[2] = 0x56;
++    if (ram.Read<byte>(boundary) != 0x56) throw new Exception("Guest RAM primary view is stale");
++    var alias = (nuint)ram.GetPointer(boundary - 2, 4) + 2;
++    if (!ram.TryGetOffset(alias, out ulong physical) || physical != boundary ||
++        ram.PhysicalOffset((nuint)ram.GetPointer(boundary, 1)) != physical)
++        throw new Exception("Guest RAM reverse translation failed");
++
++    byte[] pattern = new byte[4096];
++    new Random(17).NextBytes(pattern);
++    foreach (bool backwards in new[] { true, false })
++    {
++        ulong at = boundary - 2048;
++        ram.Write(at, pattern);
++        byte[] expected = (byte[])pattern.Clone();
++        int src = backwards ? 0 : 31, dst = backwards ? 31 : 0;
++        Array.Copy(expected, src, expected, dst, pattern.Length - 31);
++        ram.Copy(at + (uint)dst, at + (uint)src, (uint)(pattern.Length - 31));
++        if (!ram.GetSpan(at, pattern.Length).SequenceEqual(expected))
++            throw new Exception("Overlapping guest RAM copy failed");
++    }
++
++    var serviceMemory = new AddressSpaceManager(ram, 1UL << 32);
++    serviceMemory.Map(0x20000, size - 4096, 4096, MemoryMapFlags.None);
++    var regions = System.Linq.Enumerable.ToArray(serviceMemory.GetPhysicalRegions(0x20000, 4096));
++    if (regions.Length != 1 || regions[0].Address != size - 4096 || regions[0].Size != 4096)
++        throw new Exception("Kernel service physical range mismatch");
++    serviceMemory.Unmap(0x20000, 4096);
++
++    var mem = new MemoryManager(ram, 1UL << 39, sparsePageTable: true);
++    mem.Map(0x10000, size - 4096, 4096, MemoryMapFlags.None);
++    mem.Write<uint>(0x10ffc, 0x1234abcd);
++    if (ram.Read<uint>(size - 4) != 0x1234abcd || mem.Read<uint>(0x10ffc) != 0x1234abcd)
++        throw new Exception("Last page of 4 GiB guest RAM is unavailable");
++    mem.Unmap(0x10000, 4096);
++
++    const ulong bitmapBoundary = 64UL << 20;
++    mem.Map(bitmapBoundary - 4096, 0, 8192, MemoryMapFlags.None);
++    if (!mem.IsRangeMapped(bitmapBoundary - 4096, 8192)) throw new Exception("Mapped range crosses tracking chunks");
++    mem.Unmap(bitmapBoundary, 4096);
++    if (!mem.IsMapped(bitmapBoundary - 4096) || mem.IsRangeMapped(bitmapBoundary - 4096, 8192))
++        throw new Exception("Partial unmap corrupted a tracking chunk boundary");
++    mem.Unmap(bitmapBoundary - 4096, 4096);
++
++    System.Threading.Tasks.Parallel.For(0, 64, i =>
++    {
++        ulong offset = (ulong)i << 26;
++        ram.Write<uint>(offset, (uint)(i + 1));
++        if (ram.Read<uint>(offset) != i + 1) throw new Exception("Concurrent guest RAM window mismatch");
++    });
++    Console.WriteLine("4 GiB guest RAM: aliases, reverse translation, last page and concurrent first maps passed");
++}
++
++bool[] windowModes = OperatingSystem.IsMacOS() ? [false, true] : [false];
++foreach (bool windowed in windowModes)
++foreach (bool sparse in new[] { false, true })
++foreach (bool a64 in new[] { true, false })
++{
++    using var ram = windowed ? MemoryBlock.CreateDarwinGuestRam(4UL << 30) : new MemoryBlock(16384);
++    ulong size = sparse ? 1UL << (a64 ? 39 : 32) : 1UL << 20;
++    ulong dataAddress = sparse ? size - 4096 : 0x11000;
++    var memory = new MemoryManager(ram, size, sparsePageTable: sparse);
++    var engine = new InterpreterEngine(new TickSource(19200000));
++    using var process = engine.CreateCpuContext(memory, a64);
++    memory.Map(0x10000, 0, 4096, MemoryMapFlags.None);
++    if (memory.IsMapped(dataAddress)) throw new Exception("Unmapped page was present");
++    memory.Map(dataAddress, windowed ? ram.Size - 4096 : 4096, 4096, MemoryMapFlags.None);
++    memory.Unmap(dataAddress, 4096);
++    if (memory.IsMapped(dataAddress)) throw new Exception("Unmap preserved a stale entry");
++    memory.Map(dataAddress, windowed ? ram.Size - 4096 : 4096, 4096, MemoryMapFlags.None);
++    uint[] code = a64
++        ? [0xD28000E0, 0x91008C00, 0xD40000E1, 0xF9000020, 0xF9400022, 0xD4000101]
++        : [0xE3A00007, 0xE2800023, 0xEF000007, 0xE5810000, 0xE5912000, 0xEF000008];
++    for (int i = 0; i < code.Length; i++) memory.Write(0x10000ul + (uint)i * 4, code[i]);
++    int calls = 0;
++    var callbacks = new ExceptionCallbacks(supervisorCallback: (thread, address, imm) => {
++        if (calls == 0 && imm == 7 && thread.GetX(0) == 42 && address == 0x10008)
++            thread.SetX(0, 99);
++        else if (calls == 1 && imm == 8 && thread.GetX(2) == 99 && memory.Read<uint>(dataAddress) == 99)
++            thread.StopRunning();
++        else throw new Exception($"Unexpected supervisor call {imm} at {address:X}");
++        calls++;
++    });
++    using var thread = process.CreateExecutionContext(callbacks);
++    thread.SetX(1, dataAddress);
++    process.Execute(thread, 0x10000);
++    if (calls != 2) throw new Exception("Expected two supervisor calls");
++    Console.WriteLine($"{(a64 ? "AArch64" : "AArch32")}: SVC, resume, and shared guest RAM passed");
++}
++
++// Horizon can schedule several emulated CPUs that contend on one guest lock.
++foreach (bool windowed in windowModes)
++foreach (bool wide in new[] { false, true })
++{
++    using var ram = windowed ? MemoryBlock.CreateDarwinGuestRam(4UL << 30) : new MemoryBlock(8192);
++    var memory = new MemoryManager(ram, 1 << 20, sparsePageTable: true);
++    memory.Map(0x10000, 0, 8192, MemoryMapFlags.None);
++    using var process = new InterpreterEngine(new TickSource(19200000)).CreateCpuContext(memory, true);
++    // LDAXR, ADD, STLXR, retry on failure, decrement remaining count, loop, SVC.
++    uint[] code = [0x885ffc22, 0x11000442, 0x8803fc22, 0x35ffffa3, 0x71000400, 0x54ffff61, 0xd4000101];
++    if (wide) { code[0] |= 1u << 30; code[1] |= 1u << 31; code[2] |= 1u << 30; }
++    for (int i = 0; i < code.Length; i++) memory.Write(0x10000ul + (uint)i * 4, code[i]);
++    const int workers = 4, increments = 20000;
++    using var start = new System.Threading.Barrier(workers);
++    using var timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(15));
++    var tasks = new System.Threading.Tasks.Task[workers];
++    for (int i = 0; i < workers; i++) tasks[i] = System.Threading.Tasks.Task.Factory.StartNew(() =>
++    {
++        using var thread = process.CreateExecutionContext(new ExceptionCallbacks(
++            supervisorCallback: (cpu, _, _) => cpu.StopRunning()));
++        using var cancellation = timeout.Token.Register(thread.StopRunning);
++        thread.SetX(0, increments);
++        thread.SetX(1, 0x11000);
++        start.SignalAndWait();
++        process.Execute(thread, 0x10000);
++    }, System.Threading.CancellationToken.None, System.Threading.Tasks.TaskCreationOptions.LongRunning, System.Threading.Tasks.TaskScheduler.Default);
++    System.Threading.Tasks.Task.WaitAll(tasks);
++    ulong actual = wide ? memory.Read<ulong>(0x11000) : memory.Read<uint>(0x11000);
++    if (actual != workers * increments)
++        throw new Exception($"Concurrent ARM atomic increments: expected {workers * increments}, got {actual}");
++    Console.WriteLine($"AArch64: {actual} concurrent {(wide ? 64 : 32)}-bit atomic increments passed");
++}
+diff --git a/src/Texel.InterpreterCheck/Texel.InterpreterCheck.csproj b/src/Texel.InterpreterCheck/Texel.InterpreterCheck.csproj
+new file mode 100644
+index 0000000..a48ca22
+--- /dev/null
++++ b/src/Texel.InterpreterCheck/Texel.InterpreterCheck.csproj
+@@ -0,0 +1,4 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
++  <ItemGroup><ProjectReference Include="../Ryujinx.Cpu/Ryujinx.Cpu.csproj" /></ItemGroup>
++</Project>

@@ -1,0 +1,117 @@
+diff --git a/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp b/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
+index 7d5bbbb2..b5d82868 100644
+--- a/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
++++ b/src/Cafe/HW/Latte/Core/LatteCommandProcessor.cpp
+@@ -146,6 +146,7 @@ void LatteCP_signalEnterWait()
+ uint32 LatteCP_readU32Deprc()
+ {
+ 	// no display list active
++	uint64 idleStretchStart = 0; // Texel: when this run of empty reads began (set on the first empty read)
+ 	while (true)
+ 	{
+ 		uint32 cmdWord;
+@@ -156,6 +157,8 @@ uint32 LatteCP_readU32Deprc()
+ 		}
+ 
+ 		LatteWait::Set("idle: the game is not sending GPU commands", LatteWait::Kind::GuestIdle);
++		if (idleStretchStart == 0)
++			idleStretchStart = PerfTelemetry::NowNs();
+ 		g_renderer->NotifyLatteCommandProcessorIdle(); // let the renderer know in case it wants to flush any commands
+ 		const uint64 idleIterationStart = PerfTelemetry::NowNs();
+ 		performanceMonitor.gpuTime_idleTime.beginMeasuring();
+@@ -179,7 +182,12 @@ uint32 LatteCP_readU32Deprc()
+ 		// still no command data available, do some other tasks
+ 		LatteTiming_HandleTimedVsync();
+ 		LatteAsyncCommands_checkAndExecute();
+-		std::this_thread::yield();
++		// Texel: spin as before for the first 0.2 ms of an idle stretch (commands often follow within microseconds),
++		// then sleep until the game writes a command, at most 0.5 ms at a time so timed vsync and async work still run.
++		if (TCL::TCLGPUWaitBlocks() && PerfTelemetry::NowNs() - idleStretchStart > 200000)
++			TCL::TCLGPUWaitForRBWord(500000);
++		else
++			std::this_thread::yield();
+ 		performanceMonitor.gpuTime_idleTime.endMeasuring();
+ 		PerfTelemetry::Get().gpuIdleNs.fetch_add(PerfTelemetry::NowNs() - idleIterationStart, std::memory_order_relaxed);
+ 	}
+diff --git a/src/Cafe/OS/libs/TCL/TCL.cpp b/src/Cafe/OS/libs/TCL/TCL.cpp
+index 6d4a5684..b2a0d81d 100644
+--- a/src/Cafe/OS/libs/TCL/TCL.cpp
++++ b/src/Cafe/OS/libs/TCL/TCL.cpp
+@@ -4,6 +4,11 @@
+ #include "HW/Latte/Core/LattePM4.h"
+ #include "OS/libs/coreinit/coreinit_Time.h"
+ 
++#include <chrono>
++#include <condition_variable>
++#include <cstdlib>
++#include <mutex>
++
+ namespace TCL
+ {
+ 	SysAllocator<coreinit::OSEvent> s_updateRetirementEvent;
+@@ -69,6 +74,35 @@ namespace TCL
+ 	std::atomic<uint32> tclRingBufferA_readIndex{0};
+ 	std::atomic<uint32> tclRingBufferA_writeIndex{0};
+ 
++	// Texel: lets the GPU thread sleep while the ring is empty instead of spinning on a core (on an iPhone it takes one of
++	// the two performance cores away from the PPC thread).
++	std::atomic<bool> s_gpuSleeping{false};
++	std::mutex s_gpuWakeMutex;
++	std::condition_variable s_gpuWake;
++
++	bool TCLGPUWaitBlocks()
++	{
++		static const bool blocks = [] {
++			const char* v = std::getenv("TEXEL_CEMU_GPUWAIT");
++			return !(v && std::string_view(v) == "spin");
++		}();
++		return blocks;
++	}
++
++	void TCLGPUWaitForRBWord(uint64 timeoutNs)
++	{
++		if (!TCLGPUWaitBlocks())
++			return;
++		auto ringHasWord = [] {
++			return tclRingBufferA_readIndex.load(std::memory_order::relaxed) != tclRingBufferA_writeIndex.load(std::memory_order::seq_cst);
++		};
++		std::unique_lock<std::mutex> lock(s_gpuWakeMutex);
++		s_gpuSleeping.store(true, std::memory_order::seq_cst);
++		if (!ringHasWord())
++			s_gpuWake.wait_for(lock, std::chrono::nanoseconds(timeoutNs), ringHasWord);
++		s_gpuSleeping.store(false, std::memory_order::relaxed);
++	}
++
+ 	// GPU code calls this to grab the next command word
+ 	bool TCLGPUReadRBWord(uint32& cmdWord)
+ 	{
+@@ -119,6 +153,14 @@ namespace TCL
+ 		}
+ 
+ 		tclRingBufferA_writeIndex.store(writeIndex, std::memory_order::release);
++		// Texel: wake the GPU thread if it went to sleep waiting for commands. The fence orders the index store before
++		// the flag load; TCLGPUWaitForRBWord sets the flag before re-checking the index, so one of the two sees the other.
++		std::atomic_thread_fence(std::memory_order::seq_cst);
++		if (s_gpuSleeping.load(std::memory_order::relaxed))
++		{
++			std::lock_guard<std::mutex> lock(s_gpuWakeMutex);
++			s_gpuWake.notify_one();
++		}
+ 	}
+ 
+ 	#define EVENT_TYPE_TS		5
+diff --git a/src/Cafe/OS/libs/TCL/TCL.h b/src/Cafe/OS/libs/TCL/TCL.h
+index 71dad8c8..6c459484 100644
+--- a/src/Cafe/OS/libs/TCL/TCL.h
++++ b/src/Cafe/OS/libs/TCL/TCL.h
+@@ -20,6 +20,10 @@ namespace TCL
+ 
+ 	// called from Latte code
+ 	bool TCLGPUReadRBWord(uint32& cmdWord);
++	// Texel: blocks the GPU thread until the ring has a word or `timeoutNs` passes, instead of spinning. Returns
++	// right away when a word is already there. TEXEL_CEMU_GPUWAIT=spin makes it a no-op (the old busy wait).
++	void TCLGPUWaitForRBWord(uint64 timeoutNs);
++	bool TCLGPUWaitBlocks();
+ 	void TCLResetRing(); // drops commands nobody read; only for the end of a title, when neither the PPC nor the GPU thread is running
+ 	void TCLGPUNotifyNewRetirementTimestamp();
+ 

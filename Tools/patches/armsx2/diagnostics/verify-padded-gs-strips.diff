@@ -1,0 +1,110 @@
+diff --git a/tests/ctest/core/gs/gs_kick_kernel_tests.cpp b/tests/ctest/core/gs/gs_kick_kernel_tests.cpp
+index 7325ba6..d826434 100644
+--- a/tests/ctest/core/gs/gs_kick_kernel_tests.cpp
++++ b/tests/ctest/core/gs/gs_kick_kernel_tests.cpp
+@@ -410,6 +410,8 @@ namespace
+ 		{
+ 			switch (l)
+ 			{
++				case GSVertexKernels::PackedLayout::NopTripleXYZ2:
++					return LayoutShipsFor<GSVertexKernels::PackedLayout::NopTripleXYZ2>(prim);
+ 				case GSVertexKernels::PackedLayout::NopTripleXYZF2:
+ 					return LayoutShipsFor<GSVertexKernels::PackedLayout::NopTripleXYZF2>(prim);
+ 				case GSVertexKernels::PackedLayout::PairSTQXYZ2:
+@@ -3112,3 +3114,96 @@ TEST(GsKickKernel, DecideVectorWorkedExample)
+ 	EXPECT_EQ(out.maxy, 300 * 16);
+ }
+ #endif
++
++extern void TexelSelectPaddedStrip(bool);
++TEST(TexelPaddedStrip, MatchesIndividualRegisters)
++{
++	setenv("TEXEL_GS_PADDED_STRIP", "on", 1);
++	TexelSelectPaddedStrip(true);
++	const LayoutCase strip = {"ST NOP RGBA XYZ2", {2, 15, 1, 5}, {4, 0, 2, 3}, GSVertexKernels::PackedLayout::NopTripleXYZ2};
++	ASSERT_TRUE(KickProbe::LayoutShipsForDyn(strip.layout, GS_TRIANGLESTRIP));
++	ASSERT_FALSE(KickProbe::LayoutShipsForDyn(strip.layout, GS_SPRITE));
++	u32 seed = 54665;
++	u32 runs = 0;
++	for (bool buffering : {false, true})
++	for (auto autoflush : {GSHWAutoFlushLevel::Disabled, GSHWAutoFlushLevel::Enabled})
++	for (auto adc : {AdcPattern::None, AdcPattern::Stuntman, AdcPattern::Katamari})
++	for (u32 length : {1u, 2u, 5u, 6u, 9u, 57u, 129u})
++	{
++		KickSetup setup{};
++		setup.draw_buffering = buffering;
++		setup.autoflush = autoflush;
++		auto vertices = MakeStream(length, adc, seed++);
++		const u32 qwords[]{0u, 0x80000000u, 0x7fc12345u, 0x3fc00000u};
++		for (u32 i=0; i<length && i<4; ++i) std::memcpy(&vertices[i].q, &qwords[i], 4);
++		for (bool kernel : {false, true})
++		{
++			RunAndCompareLayout<GSVertexKernels::PackedLayout::NopTripleXYZ2>(setup, GS_TRIANGLESTRIP, strip, vertices, {1, 7, 11}, kernel);
++			++runs;
++		}
++		for (bool writes : {false, true})
++		{
++			RunAndComparePacket(setup, GS_TRIANGLESTRIP, strip, vertices, 8, writes);
++			++runs;
++		}
++	}
++	const auto packet = BuildPacket(strip, MakeStream(23, AdcPattern::Stuntman, seed++), 9, true);
++	for (u32 split=1; split<packet.size(); ++split)
++	{
++		auto run = [&](bool fuse) {
++			auto p = MakeProbe(KickSetup{}, GS_TRIANGLESTRIP, true);
++			SeedLatchedState(*p);
++			if (!fuse) p->UnpublishLayoutHandlers();
++			p->FeedPacketPath3(packet.data(), split);
++			p->FeedPacketPath3(packet.data()+split, static_cast<u32>(packet.size())-split);
++			return p;
++		};
++		auto reference=run(false), candidate=run(true);
++		ExpectSameKickResult(*reference,*candidate);
++		++runs;
++	}
++	std::fprintf(stderr, "texel-padded-strip-oracle comparisons=%u failure=%u\n", runs, static_cast<unsigned>(HasFailure()));
++}
++#include <fstream>
++TEST(TexelPaddedStrip, MatchesCapturedFightRegisters)
++{
++	const char* path = std::getenv("TEXEL_REAL_PACKED_INPUT");
++	if (!path) GTEST_SKIP();
++	std::ifstream in(path, std::ios::binary);
++	ASSERT_TRUE(in.good());
++	setenv("TEXEL_GS_PADDED_STRIP","on",1);
++	TexelSelectPaddedStrip(true);
++	const std::vector<u8> descriptors{2,15,1,5};
++	u32 packets=0, vertices=0, comparisons=0;
++	for (u32 n; in.read(reinterpret_cast<char*>(&n), sizeof(n));)
++	{
++		ASSERT_GT(n,0u);
++		ASSERT_LE(n,1024u);
++		ASSERT_EQ(n%4,0u);
++		std::vector<GIFPackedReg> packet;
++		AppendTag(packet, descriptors, n/4);
++		const size_t header=packet.size();
++		packet.resize(header+n);
++		ASSERT_TRUE(in.read(reinterpret_cast<char*>(packet.data()+header),n*sizeof(GIFPackedReg)).good());
++		for (bool split : {false, true})
++		{
++			auto run=[&](bool fuse) {
++				auto p=MakeProbe(KickSetup{},GS_TRIANGLESTRIP,true);
++				SeedLatchedState(*p);
++				if (!fuse) p->UnpublishLayoutHandlers();
++				const u32 size=static_cast<u32>(packet.size());
++				const u32 initial=split ? std::min<u32>(7, size) : size;
++				p->FeedPacketPath3(packet.data(),initial);
++				if (initial < size) p->FeedPacketPath3(packet.data()+initial,size-initial);
++				return p;
++			};
++			auto original=run(false), fused=run(true);
++			ExpectSameKickResult(*original,*fused);
++			++comparisons;
++		}
++		++packets; vertices+=n/4;
++	}
++	EXPECT_EQ(packets,128u);
++	std::fprintf(stderr,"texel-real-strip-oracle tags=%u vertices=%u comparisons=%u failure=%u\n",
++		packets,vertices,comparisons,static_cast<unsigned>(HasFailure()));
++}

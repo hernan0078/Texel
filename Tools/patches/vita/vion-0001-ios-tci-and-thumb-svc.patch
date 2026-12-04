@@ -1,0 +1,94 @@
+diff --git a/external/CMakeLists.txt b/external/CMakeLists.txt
+index 99af7b9..d3b593f 100644
+--- a/external/CMakeLists.txt
++++ b/external/CMakeLists.txt
+@@ -133,8 +133,8 @@ add_subdirectory(dynarmic)
+ 
+ if(APPLE AND IOS)
+ 	set(BUILD_SHARED_LIBS OFF)
+-	set(UNICORN_ARCH "arm")
+-	set(UNICORN_INTERPRETER ON)
++	set(UNICORN_ARCH "arm" CACHE STRING "Vita guest architecture" FORCE)
++	set(UNICORN_TCG_INTERPRETER ON CACHE BOOL "Interpret ARM bytecode on iOS" FORCE)
+ 	add_subdirectory(unicorn EXCLUDE_FROM_ALL)
+ endif()
+ 
+diff --git a/vita3k/cpu/CMakeLists.txt b/vita3k/cpu/CMakeLists.txt
+index a550d0a..9b78eef 100644
+--- a/vita3k/cpu/CMakeLists.txt
++++ b/vita3k/cpu/CMakeLists.txt
+@@ -2,22 +2,20 @@ set(SOURCE_LIST
+ include/cpu/state.h
+ include/cpu/common.h
+ include/cpu/functions.h
+-include/cpu/impl/dynarmic_cpu.h
+ include/cpu/impl/interface.h
+ include/cpu/disasm/functions.h
+ include/cpu/disasm/state.h
+ 
+ src/disasm.cpp
+ src/cpu.cpp
+-src/dynarmic_cpu.cpp
+ )
+ 
+ if(APPLE AND IOS)
+     list(APPEND SOURCE_LIST
+-        include/cpu/impl/unicorn_cpu.h
+-
+-        src/unicorn_cpu.cpp
++        include/cpu/impl/unicorn_cpu.h src/unicorn_cpu.cpp
+     )
++else()
++    list(APPEND SOURCE_LIST include/cpu/impl/dynarmic_cpu.h src/dynarmic_cpu.cpp)
+ endif()
+ 
+ add_library(
+@@ -30,7 +28,9 @@ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SOURCE_LIST})
+ 
+ target_include_directories(cpu PUBLIC include)
+ target_link_libraries(cpu PUBLIC mem util)
+-target_link_libraries(cpu PRIVATE dynarmic capstone merry::mcl)
++target_link_libraries(cpu PRIVATE capstone)
+ if(APPLE AND IOS)
+     target_link_libraries(cpu PRIVATE unicorn)
+-endif()
+\ No newline at end of file
++else()
++    target_link_libraries(cpu PRIVATE dynarmic merry::mcl)
++endif()
+diff --git a/vita3k/cpu/src/cpu.cpp b/vita3k/cpu/src/cpu.cpp
+index 7a2efbf..0c04dec 100644
+--- a/vita3k/cpu/src/cpu.cpp
++++ b/vita3k/cpu/src/cpu.cpp
+@@ -15,6 +15,9 @@
+ // with this program; if not, write to the Free Software Foundation, Inc.,
+ // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ 
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
+ #include <cpu/disasm/functions.h>
+ #include <cpu/functions.h>
+ #if TARGET_OS_IPHONE
+diff --git a/vita3k/cpu/src/unicorn_cpu.cpp b/vita3k/cpu/src/unicorn_cpu.cpp
+index 5d6ac62..96c3d5b 100644
+--- a/vita3k/cpu/src/unicorn_cpu.cpp
++++ b/vita3k/cpu/src/unicorn_cpu.cpp
+@@ -91,12 +91,13 @@ void UnicornCPU::intr_hook(uc_engine *uc, uint32_t intno, void *user_data) {
+     uint32_t pc = state.get_pc();
+     state.is_inside_intr_hook = true;
+     if (intno == INT_SVC) {
+-        assert(!state.is_thumb_mode());
+-        const Address svc_address = pc - 4;
++        const bool thumb = state.is_thumb_mode();
++        const uint32_t size = thumb ? 2 : 4;
++        const Address svc_address = pc - size;
+         uint32_t svc_instruction = 0;
+-        const auto err = uc_mem_read(uc, svc_address, &svc_instruction, sizeof(svc_instruction));
++        const auto err = uc_mem_read(uc, svc_address, &svc_instruction, size);
+         assert(err == UC_ERR_OK);
+-        const uint32_t svc = state.is_thumb_mode() ? (svc_instruction & 0xff0000) >> 16 : svc_instruction & 0xffffff;
++        const uint32_t svc = svc_instruction & (thumb ? 0xff : 0xffffff);
+         state.parent->svc_called = true;
+         state.parent->svc = svc;
+         state.stop();

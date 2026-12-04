@@ -1,0 +1,128 @@
+diff --git a/pcsx2/VUops.cpp b/pcsx2/VUops.cpp
+index 64918dd..93cf95f 100644
+--- a/pcsx2/VUops.cpp
++++ b/pcsx2/VUops.cpp
+@@ -743,7 +743,7 @@ namespace VuNeon
+ 	}
+ 
+ 	// VU_MACx..w_UPDATE / _CLEAR for all lanes, then VU_STAT_UPDATE; stores the enabled lanes.
+-	static __fi void Finish(VURegs* VU, VECTOR* dst, const Res& r, uint32x4_t en, u32 sticky)
++	static __fi uint32x4_t MacLanes(const Res& r,uint32x4_t en)
+ 	{
+ 		const uint32x4_t z = vceqzq_u32(vandq_u32(r.bits, vdupq_n_u32(0x7FFFFFFFu)));
+ 		const uint32x4_t s = vtstq_u32(r.bits, vdupq_n_u32(0x80000000u));
+@@ -752,9 +752,14 @@ namespace VuNeon
+ 		m = vorrq_u32(m, vandq_u32(r.under, vld1q_u32(kMacU)));
+ 		m = vorrq_u32(m, vandq_u32(r.over, vld1q_u32(kMacO)));
+ 		m = vandq_u32(m, en);
+-		const u32 mac = vaddvq_u32(m);
+-		VU->macflag = mac;
+-		const u32 nf = ((mac & 0x000F) ? 1u : 0u) | ((mac & 0x00F0) ? 2u : 0u) | ((mac & 0x0F00) ? 4u : 0u) | ((mac & 0xF000) ? 8u : 0u);
++		return m;
++	}
++	static __fi u32 FlagNibble(u32 mac) { return ((mac & 0x000F) ? 1u : 0u) | ((mac & 0x00F0) ? 2u : 0u) | ((mac & 0x0F00) ? 4u : 0u) | ((mac & 0xF000) ? 8u : 0u); }
++	static __fi void Finish(VURegs* VU, VECTOR* dst, const Res& r, uint32x4_t en, u32 sticky)
++	{
++		const u32 mac=vaddvq_u32(MacLanes(r,en));
++		VU->macflag=mac;
++		const u32 nf=FlagNibble(mac);
+ 		VU->statusflag = (VU->statusflag & 0xFC0) | nf | ((nf | sticky) << 6);
+ 		u32* d = &dst->i.x;
+ 		vst1q_u32(d, vbslq_u32(en, r.bits, vld1q_u32(d)));
+@@ -4509,8 +4514,7 @@ static __fi void SYNCMSFLAGS()
+ 
+ namespace EEVu0Sequences
+ {
+-	template <void (*Operation)(VURegs*), bool Sync = true>
+-	static __fi bool Step(u32 address, u32 expected, u32 charge, u32& cycles)
++	static __fi bool BeginMacro(u32 address, u32 expected, u32 charge, u32& cycles)
+ 	{
+ 		if (cpuRegs.pc != address || (VU0.VI[REG_VPU_STAT].UL & 1))
+ 			return false;
+@@ -4521,13 +4525,86 @@ namespace EEVu0Sequences
+ 		cpuRegs.pc = address + 4;
+ 		cpuRegs.code = VU0.code = expected;
+ 		cycles += charge;
++		return true;
++	}
++	template <void (*Operation)(VURegs*), bool Sync = true>
++	static __fi bool Step(u32 address, u32 expected, u32 charge, u32& cycles)
++	{
++		if (!BeginMacro(address,expected,charge,cycles)) return false;
+ 		Operation(&VU0);
+ 		if constexpr (Sync)
+ 			SYNCMSFLAGS();
+ 		return true;
+ 	}
++
++#ifdef TEXEL_VU_NEON
++	struct PendingFlags
++	{
++		uint32x4_t allMac = vdupq_n_u32(0), lastMac = vdupq_n_u32(0);
++		u32 productSticky = 0;
++		unsigned complete = 0;
++	};
++	template <VuNeon::Op Op,int Lane,MACOpDst Dst>
++	static __fi bool ReducedStep(PendingFlags& flags,u32 pc,u32 word,u32 charge,u32& cycles)
++	{
++		if (!BeginMacro(pc,word,charge,cycles)) return false;
++		VURegs* VU=&VU0;
++		const auto en=VuNeon::Mask(_XYZW);
++		const auto fs=VuNeon::Vec(VU->VF[_Fs_]);
++		uint32x4_t ft;
++		if constexpr (Lane<0) ft=VuNeon::Vec(VU->VF[_Ft_]);
++		else ft=vdupq_n_u32(VU->VF[_Ft_].UL[Lane]);
++		VuNeon::Res r;
++		if constexpr (Op==VuNeon::Op::MAdd)
++		{
++			u32 sticky=0;
++			r=VuNeon::Ternary<Op>(VuNeon::Vec(VU->ACC),fs,ft,en,sticky);
++			flags.productSticky |= sticky;
++		}
++		else r=VuNeon::Binary<Op>(fs,ft);
++		VuNeon::StoreLanes(_getDst<Dst>(VU),r.bits,en);
++		flags.lastMac=VuNeon::MacLanes(r,en);
++		flags.allMac=vorrq_u32(flags.allMac,flags.lastMac);
++		++flags.complete;
++		return true;
++	}
++	static __fi unsigned RunReduced(Shape shape,u32 pc,const u32* words,u32 charge,u32& cycles)
++	{
++		using Op=VuNeon::Op;
++		PendingFlags flags;
++		switch (shape)
++		{
++		case Shape::Matrix:
++			if(!ReducedStep<Op::Mul,0,MACOpDst::Acc>(flags,pc,words[0],charge,cycles))break;
++			if(!ReducedStep<Op::MAdd,1,MACOpDst::Acc>(flags,pc+4,words[1],charge,cycles))break;
++			if(!ReducedStep<Op::MAdd,2,MACOpDst::Acc>(flags,pc+8,words[2],charge,cycles))break;
++			ReducedStep<Op::MAdd,3,MACOpDst::Fd>(flags,pc+12,words[3],charge,cycles);break;
++		case Shape::MultiplyAdd:
++			if(!ReducedStep<Op::Mul,-1,MACOpDst::Fd>(flags,pc,words[0],charge,cycles))break;
++			if(!ReducedStep<Op::Add,1,MACOpDst::Fd>(flags,pc+4,words[1],charge,cycles))break;
++			ReducedStep<Op::Add,2,MACOpDst::Fd>(flags,pc+8,words[2],charge,cycles);break;
++		case Shape::Add:
++			if(!ReducedStep<Op::Add,1,MACOpDst::Fd>(flags,pc,words[0],charge,cycles))break;
++			ReducedStep<Op::Add,2,MACOpDst::Fd>(flags,pc+4,words[1],charge,cycles);break;
++		default:break;
++		}
++		if(flags.complete)
++		{
++			VU0.macflag=vaddvq_u32(flags.lastMac);
++			const u32 sticky=VuNeon::FlagNibble(vaddvq_u32(flags.allMac)) | flags.productSticky;
++			VU0.statusflag=(VU0.statusflag&0xFC0) | VuNeon::FlagNibble(VU0.macflag) | (sticky<<6);
++			SYNCMSFLAGS();
++		}
++		return flags.complete;
++	}
++#endif
+ 	unsigned Run(Shape shape, u32 pc, const u32* words, u32 charge, u32& cycles)
+ 	{
++#ifdef TEXEL_VU_NEON
++		if (shape!=Shape::Convert && VuNeon::g_enabled && !VuFloat::g_exact)
++			return RunReduced(shape,pc,words,charge,cycles);
++#endif
++
+ 		// A busy VU0 can advance guest time. In that case Step hands the next
+ 		// instruction back to COP2_SPECIAL, which waits for the microprogram.
+ 		switch (shape)

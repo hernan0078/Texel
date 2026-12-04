@@ -1,0 +1,17 @@
+diff --git a/src/Ryujinx.Graphics.Nvdec.FFmpeg/Native/FFmpegApi.cs b/src/Ryujinx.Graphics.Nvdec.FFmpeg/Native/FFmpegApi.cs
+index 0d2490a..0375c58 100644
+--- a/src/Ryujinx.Graphics.Nvdec.FFmpeg/Native/FFmpegApi.cs
++++ b/src/Ryujinx.Graphics.Nvdec.FFmpeg/Native/FFmpegApi.cs
+@@ -42,6 +42,12 @@ namespace Ryujinx.Graphics.Nvdec.FFmpeg.Native
+ 
+             if (_librariesWhitelist.TryGetValue(libraryName, out (int, int) value))
+             {
++                if (OperatingSystem.IsIOS() &&
++                    NativeLibrary.TryLoad($"@rpath/lib{libraryName}.framework/lib{libraryName}", out handle))
++                {
++                    return true;
++                }
++
+                 (int minVersion, int maxVersion) = value;
+ 
+                 for (int version = maxVersion; version >= minVersion; version--)

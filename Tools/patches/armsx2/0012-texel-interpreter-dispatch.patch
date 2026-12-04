@@ -1,0 +1,233 @@
+diff --git a/pcsx2/EEWordFetch.inl b/pcsx2/EEWordFetch.inl
+index b4ffda5..89342d2 100644
+--- a/pcsx2/EEWordFetch.inl
++++ b/pcsx2/EEWordFetch.inl
+@@ -13,36 +13,64 @@ namespace NoJITImprovements
+ 		word_fetch_enabled.store(allowed && enabled, std::memory_order_relaxed);
+ 	}
+ 
+-	// Blocks end at the page boundary. Read the current mapping for each fetch so a
+-	// guest store or a mapping change cannot expose a stale decoded instruction.
+-	static __fi void RunWordCheckedBlock(u32 pc, u32 count, const u32* code,
+-		const R5900::OPCODE* const* opcodes, bool has_delay_slot)
++	template <bool HasDelay>
++	static __fi bool RunFetchedWord(u32 blockPc, u32 address, const u32* expected,
++		const R5900::OPCODE* const* decoded, u32 cycleScale)
+ 	{
+ 		using namespace vtlb_private;
+-		for (u32 i = 0; i < count; ++i)
++		// Every instruction in this block is on the same guest page. Reload the
++		// descriptor before each fetch so a changed mapping or a store is visible.
++		const auto mapping = vtlbdata.vmap[blockPc >> VTLB_PAGE_BITS];
++		if (mapping.isHandler(address))
+ 		{
+-			const u32 at = pc + i * sizeof(u32);
+-			const auto page = vtlbdata.vmap[at >> VTLB_PAGE_BITS];
+-			if (page.isHandler(at))
+-			{
+-				DiscardEEBlock(pc);
+-				return;
+-			}
+-			const u32* words = reinterpret_cast<const u32*>(page.assumePtr(at));
+-			if (words[0] != code[i])
+-			{
+-				DiscardEEBlock(pc);
+-				return;
+-			}
+-			// A mismatching slot is fetched by execI inside the branch handler.
+-			if (has_delay_slot && i + 1 == count && words[1] == code[count])
++			DiscardEEBlock(blockPc);
++			return false;
++		}
++		const auto* words = reinterpret_cast<const u32*>(mapping.assumePtr(address));
++		const u32 word = *expected;
++		if (*words != word)
++		{
++			DiscardEEBlock(blockPc);
++			return false;
++		}
++		if constexpr (HasDelay)
++		{
++			if (words[1] == expected[1])
+ 			{
+-				s_cachedDelayPc = at + sizeof(u32);
+-				s_cachedDelayCode = code[count];
+-				s_cachedDelayOpcode = opcodes[count];
++				s_cachedDelayPc = address + sizeof(u32);
++				s_cachedDelayCode = expected[1];
++				s_cachedDelayOpcode = decoded[1];
+ 			}
+-			if (!execCachedI(at, code[i], *opcodes[i]))
++		}
++
++		const R5900::OPCODE& opcode = **decoded;
++		cpuRegs.pc = address + sizeof(u32);
++		cpuRegs.code = word;
++		cpuBlockCycles += opcode.cycles * cycleScale;
++		if (word != 0)
++			opcode.interpret();
++#ifdef PCSX2_RECOMPILER_TESTS
++		if (ee_divtrace::g_enabled.load(std::memory_order_relaxed))
++			ee_divtrace::RecordSample(cpuRegs.pc);
++#endif
++		return cpuRegs.pc == address + sizeof(u32);
++	}
++
++	static __fi void RunWordCheckedBlock(u32 pc, u32 count, const u32* words,
++		const R5900::OPCODE* const* opcodes, bool hasDelay)
++	{
++		if (cpuRegs.pc != pc)
++			return;
++		// The decoder ends a block at every branch and every COP0 instruction.
++		// An instruction that changes the multiplier is therefore the last one.
++		const u32 cycleScale = 2 - ((cpuRegs.CP0.n.Config >> 18) & 1);
++		const u32 ordinary = count - static_cast<unsigned>(hasDelay);
++		for (u32 i = 0; i < ordinary; ++i)
++		{
++			if (!RunFetchedWord<false>(pc, pc + i * sizeof(u32), words + i, opcodes + i, cycleScale))
+ 				return;
+ 		}
++		if (hasDelay)
++			RunFetchedWord<true>(pc, pc + ordinary * sizeof(u32), words + ordinary, opcodes + ordinary, cycleScale);
+ 	}
+ }
+diff --git a/pcsx2/VU1Pipeline.inl b/pcsx2/VU1Pipeline.inl
+index 150097b..6bd1775 100644
+--- a/pcsx2/VU1Pipeline.inl
++++ b/pcsx2/VU1Pipeline.inl
+@@ -359,7 +359,7 @@ namespace VU1Pipeline
+ 				op.cl = m.cFlag.lastWrite;
+ 				op.upperSource = VU1.VF[u.fs].UL;
+ 				op.upperTarget = VU1.VF[u.ft].UL;
+-				op.upperScalar = &VU1.VF[u.ft].UL[u.bc];
++				op.upperScalar = u.form == FtForm::I ? &VU1.VI[REG_I].UL : &VU1.VF[u.ft].UL[u.bc];
+ 				op.upperDest = u.cls == UClass::Fmac2 ? VU1.VF[u.ft].UL : u.isAcc ? VU1.ACC.UL :
+ 				                                                                    VU1.VF[u.fd].UL;
+ 				op.lowerSource = VU1.VF[l.fs].UL;
+@@ -607,6 +607,10 @@ namespace VU1Pipeline
+ 		SubReg,
+ 		MaddReg,
+ 		MsubReg,
++		MinReg,
++		MaxReg,
++		MinScalar,
++		MaxScalar,
+ 		Other
+ 	};
+ 	enum class LowerKernel
+@@ -618,6 +622,10 @@ namespace VU1Pipeline
+ 		AddImmediate,
+ 		Move,
+ 		UpperImmediate,
++		RawCall,
++		Equal,
++		NotEqual,
++		Always,
+ 		Other
+ 	};
+ 
+@@ -721,6 +729,25 @@ namespace VU1Pipeline
+ 			return;
+ 		else if constexpr (K == UpperKernel::Other)
+ 			Upper(op, state);
++		else if constexpr (K == UpperKernel::MinReg || K == UpperKernel::MaxReg ||
++						   K == UpperKernel::MinScalar || K == UpperKernel::MaxScalar)
++		{
++			VU1.code = op.uc;
++			if (op.dst)
++			{
++				constexpr bool scalar = K == UpperKernel::MinScalar || K == UpperKernel::MaxScalar;
++				constexpr bool high = K == UpperKernel::MaxReg || K == UpperKernel::MaxScalar;
++				const auto a = vreinterpretq_s32_u32(ReadVector(op.upperSource));
++				const auto b = vreinterpretq_s32_u32(scalar ? vdupq_n_u32(*op.upperScalar) : ReadVector(op.upperTarget));
++				// The guest orders integer bit patterns so signed zero, denormals
++				// and exponent-255 inputs keep their original bits.
++				const auto lower = vminq_s32(a, b);
++				const auto upper = vmaxq_s32(a, b);
++				const auto bothNegative = vreinterpretq_u32_s32(vshrq_n_s32(vandq_s32(a, b), 31));
++				const auto result = vbslq_s32(bothNegative, high ? lower : upper, high ? upper : lower);
++				WriteMasked(op.upperDest, vreinterpretq_u32_s32(result), op.mask);
++			}
++		}
+ 		else if constexpr (K == UpperKernel::ConvertInt || K == UpperKernel::ConvertFloat)
+ 		{
+ 			const auto source = ReadVector(op.upperSource);
+@@ -773,6 +800,19 @@ namespace VU1Pipeline
+ 			VU1.VI[REG_I].UL = op.lc;
+ 		else if constexpr (K == LowerKernel::Other)
+ 			Lower(op, state, op.pc);
++		else if constexpr (K == LowerKernel::RawCall)
++		{
++			VU1.code = op.lc;
++			op.lower();
++		}
++		else if constexpr (K == LowerKernel::Always)
++			state.taken = true;
++		else if constexpr (K == LowerKernel::Equal || K == LowerKernel::NotEqual)
++		{
++			const u16 is = (op.bits & ReadOldIs) ? state.backup : VU1.VI[op.is].US[0];
++			const u16 it = (op.bits & ReadOldIt) ? state.backup : VU1.VI[op.it].US[0];
++			state.taken = (is == it) == (K == LowerKernel::Equal);
++		}
+ 		else if constexpr (K == LowerKernel::Move)
+ 			WriteMasked(op.lowerDest, ReadVector(op.lowerSource), op.lmask);
+ 		else if constexpr (K == LowerKernel::Add || K == LowerKernel::AddImmediate)
+@@ -795,7 +835,10 @@ namespace VU1Pipeline
+ 	template <UpperKernel U, LowerKernel L>
+ 	static void RunPair(const Op& op, State& state, u64 start)
+ 	{
+-		if constexpr (L == LowerKernel::Other)
++		// These handlers came from the generic lower path. Preserve the issue
++		// timestamp in case a lower instruction observes the current cycle.
++		if constexpr (L == LowerKernel::Other || L == LowerKernel::RawCall || L == LowerKernel::Equal ||
++					  L == LowerKernel::NotEqual || L == LowerKernel::Always)
+ 			VU1.cycle = start + op.time;
+ 		RunUpper<U>(op, state);
+ 		if constexpr (U != UpperKernel::Other)
+@@ -856,7 +899,20 @@ namespace VU1Pipeline
+ 			case LOp::ISUBIU:
+ 				return op.viWrite ? RunPair<U, LowerKernel::AddImmediate> : RunPair<U, LowerKernel::Idle>;
+ 			default:
+-				return RunPair<U, LowerKernel::Other>;
++			{
++				const auto kind = static_cast<LOp>(op.lop);
++				if (op.bits & (BackVI | NoLowerVF | LowerQ | LowerP))
++					return RunPair<U, LowerKernel::Other>;
++				if (kind == LOp::IBEQ)
++					return RunPair<U, LowerKernel::Equal>;
++				if (kind == LOp::IBNE)
++					return RunPair<U, LowerKernel::NotEqual>;
++				if (kind == LOp::B)
++					return RunPair<U, LowerKernel::Always>;
++				if ((kind >= LOp::B && kind <= LOp::IBGEZ) || (kind >= LOp::FCEQ && kind <= LOp::FCGET) || kind == LOp::MFP)
++					return RunPair<U, LowerKernel::Other>;
++				return RunPair<U, LowerKernel::RawCall>;
++			}
+ 		}
+ 	}
+ 	static PairHandler SelectPair(const Op& op, const UpperInst& upper)
+@@ -867,6 +923,24 @@ namespace VU1Pipeline
+ 			return SelectLower<UpperKernel::Other>(op);
+ 		if (!op.upper)
+ 			return SelectLower<UpperKernel::Idle>(op);
++		if (!(op.bits & (SetMac | SetStatus | CaptureFinalMac | UpperQ)))
++		{
++			switch (upper.op)
++			{
++				case UOp::MAX:
++					return SelectLower<UpperKernel::MaxReg>(op);
++				case UOp::MINI:
++					return SelectLower<UpperKernel::MinReg>(op);
++				case UOp::MAXi:
++				case UOp::MAXbc:
++					return SelectLower<UpperKernel::MaxScalar>(op);
++				case UOp::MINIi:
++				case UOp::MINIbc:
++					return SelectLower<UpperKernel::MinScalar>(op);
++				default:
++					break;
++			}
++		}
+ 		if (upper.op >= UOp::FTOI0 && upper.op <= UOp::ITOF15)
+ 		{
+ 			if (!op.ft || !op.mask)

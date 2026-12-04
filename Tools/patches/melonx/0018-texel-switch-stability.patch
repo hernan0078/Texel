@@ -1,0 +1,29 @@
+diff --git a/src/Texel.Switch/Core.cs b/src/Texel.Switch/Core.cs
+index 480e98c..3a1584a 100644
+--- a/src/Texel.Switch/Core.cs
++++ b/src/Texel.Switch/Core.cs
+@@ -174,6 +174,8 @@ namespace Texel.SwitchCore
+                 Exception guestFault = null;
+                 device.GuestFaulted += ex =>
+                 {
++                    // Logged here too: the message below is only delivered after the teardown, which can take long.
++                    Logger.Error?.Print(LogClass.Application, $"The guest program stopped: {ex}");
+                     Interlocked.CompareExchange(ref guestFault, ex, null);
+                     _stop = true;
+                 };
+@@ -268,8 +270,15 @@ namespace Texel.SwitchCore
+                         }
+                     }
+                     if (paused) device.System.TogglePauseEmulation(false);
++                    Logger.Notice.Print(LogClass.Application, $"Run loop ended: stop requested {_stop}, guest fault {guestFault != null}, application exited {device.ApplicationExited(applicationPid)}.");
+                     if (guestFault != null) throw new InvalidOperationException("The guest program stopped unexpectedly.", guestFault);
+                 }
++                catch (Exception ex) when (guestFault == null)
++                {
++                    // Logged before the teardown for the same reason (a renderer error ends up here).
++                    Logger.Error?.Print(LogClass.Application, $"The Switch session failed: {ex}");
++                    throw;
++                }
+                 finally
+                 {
+                     // Kernel services can still submit GPU work until their threads have joined.

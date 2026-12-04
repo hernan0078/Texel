@@ -1,0 +1,53 @@
+diff --git a/pcsx2/MTGS.cpp b/pcsx2/MTGS.cpp
+index 239f070..795bb49 100644
+--- a/pcsx2/MTGS.cpp
++++ b/pcsx2/MTGS.cpp
+@@ -4,6 +4,8 @@
+ #include "EECycleRateSampler.h"
+ #include "GS.h"
+ #include "Gif_Unit.h"
++#include <chrono>
++#include <thread>
+ #include "MTGS.h"
+ #include "MTVU.h"
+ #include "Host.h"
+@@ -556,11 +558,37 @@ void MTGS::MainLoop()
+ 				case Command::MTVUGSPacket:
+ 				{
+ 					MTVU_LOG("MTGS - Waiting on semaXGkick!");
++					static const unsigned batchDelay = [] {
++						const char* option = std::getenv("TEXEL_GS_PACKET_BATCH_US");
++						if (option && std::strcmp(option, "60") == 0) return 60u;
++						if (option && std::strcmp(option, "120") == 0) return 120u;
++						return 0u;
++					}();
++					static u64 total = 0, waited = 0, queued = 0;
++					if ((++total & 32767) == 0 || total == 1024)
++						std::fprintf(stderr, "texel-packet-backlog us=%u packets=%llu waits=%llu consecutive=%llu\n",
++							batchDelay, static_cast<unsigned long long>(total - 1), static_cast<unsigned long long>(waited),
++							static_cast<unsigned long long>(queued));
+ 					if (!vu1Thread.semaXGkick.TryWait())
+ 					{
+ 						mtvu_lock.unlock();
+-						// Wait for MTVU to complete vu1 program
+-						vu1Thread.semaXGkick.WaitWithSpin();
++						// Read only the next published command. Each MTVU reservation
++						// occupies exactly one ring entry. The consumer keeps ownership of
++						// the head throughout the wait, including across a ring wrap.
++						const uint next = (local_ReadPos + 1) & RingBufferMask;
++						const bool consecutive = next != s_WritePos.load(std::memory_order_acquire) &&
++							static_cast<Command>(reinterpret_cast<const PacketTagType&>(RingBuffer[next]).command) == Command::MTVUGSPacket;
++						++waited;
++						queued += static_cast<unsigned>(consecutive);
++						if (batchDelay && consecutive)
++						{
++							// A short sleep lets several submitted packets reach the same wake.
++							// Completion of this packet alone is sufficient to resume.
++							std::this_thread::sleep_for(std::chrono::microseconds(batchDelay));
++							vu1Thread.semaXGkick.Wait();
++						}
++						else
++							vu1Thread.semaXGkick.WaitWithSpin();
+ 						mtvu_lock.lock();
+ 					}
+ 					Gif_Path& path = gifUnit.gifPath[GIF_PATH_1];

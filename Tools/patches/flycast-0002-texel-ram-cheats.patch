@@ -1,0 +1,82 @@
+diff --git a/shell/libretro/libretro.cpp b/shell/libretro/libretro.cpp
+index c5f781a..56b9473 100644
+--- a/shell/libretro/libretro.cpp
++++ b/shell/libretro/libretro.cpp
+@@ -2441,10 +2441,67 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info *i
+ 	return false;
+ }
+ 
++// Texel's frontend supplies fixed-width writes relative to RETRO_MEMORY_SYSTEM_RAM.
++// Flycast can run the SH-4 on a worker. Apply on its VBlank callback and change
++// the subscription with the worker stopped, like the libretro save-state path.
++struct FrontendRamWrite {
++    unsigned offset;
++    unsigned width;
++    unsigned value;
++};
++static std::vector<FrontendRamWrite> frontendRamWrites;
++
++static void applyFrontendRamWrites(Event, void *)
++{
++    auto *ram = static_cast<uint8_t *>(retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM));
++    const size_t size = retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM);
++    if (ram == nullptr)
++        return;
++    for (const auto& write : frontendRamWrites) {
++        if (write.width > size || write.offset > size - write.width)
++            continue;
++        for (unsigned byte = 0; byte < write.width; ++byte)
++            ram[write.offset + byte] = uint8_t(write.value >> (8 * byte));
++    }
++}
++
++extern "C" RETRO_API void retro_texel_set_dreamcast_ram_cheats(const uint32_t *triples, unsigned count)
++{
++    if (count > 256 || (count != 0 && triples == nullptr) || (count == 0 && frontendRamWrites.empty()))
++        return;
++    std::vector<FrontendRamWrite> next;
++    const size_t size = retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM);
++    for (unsigned i = 0; i < count; ++i) {
++        const auto *fields = triples + 3 * i;
++        const unsigned width = fields[1];
++        if ((width != 1 && width != 2 && width != 4) || width > size || fields[0] > size - width)
++            return;
++        next.push_back({fields[0], width, fields[2]});
++    }
++    const bool running = emu.running();
++    try {
++        if (running)
++            emu.stop();
++        if (!frontendRamWrites.empty())
++            EventManager::unlisten(Event::VBlank, applyFrontendRamWrites);
++        frontendRamWrites.swap(next);
++        if (!frontendRamWrites.empty())
++            EventManager::listen(Event::VBlank, applyFrontendRamWrites);
++        if (running)
++            emu.start();
++    } catch (const FlycastException& e) {
++        WARN_LOG(COMMON, "Could not update Dreamcast RAM cheats: %s", e.what());
++    }
++}
++
+ void retro_unload_game()
+ {
+ 	INFO_LOG(COMMON, "Flycast unloading game");
+ 	emu.unloadGame();
++    if (!frontendRamWrites.empty()) {
++        EventManager::unlisten(Event::VBlank, applyFrontendRamWrites);
++        frontendRamWrites.clear();
++    }
+ 	dreampotato::term();
+ 	game_data.clear();
+ 	disk_paths.clear();
+diff --git a/shell/libretro/libretro.osx.def b/shell/libretro/libretro.osx.def
+index 53a556a..c4fa063 100644
+--- a/shell/libretro/libretro.osx.def
++++ b/shell/libretro/libretro.osx.def
+@@ -25,3 +25,5 @@ _retro_unload_game
+ _retro_get_region
+ _retro_get_memory_data
+ _retro_get_memory_size
++
++_retro_texel_set_dreamcast_ram_cheats

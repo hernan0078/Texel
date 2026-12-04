@@ -1,0 +1,130 @@
+diff --git a/Texel/Emulation/EmulatorSession.swift b/Texel/Emulation/EmulatorSession.swift
+index aef3409..b5cc812 100644
+--- a/Texel/Emulation/EmulatorSession.swift
++++ b/Texel/Emulation/EmulatorSession.swift
+@@ -5,2 +5,3 @@ import QuartzCore
+ import UIKit
++import ZIPFoundation
+ 
+@@ -131,2 +132,3 @@ final class EmulatorSession {
+     @ObservationIgnored fileprivate var usesHardwareRender = false
++    @ObservationIgnored private var usesDirectPS2Metal = false
+     /// True while the running core takes touches on the game picture (a console with a touch screen).
+@@ -200,2 +202,3 @@ final class EmulatorSession {
+             let directMetal = kind == .armsx2 && core.setPS2MetalLayer != nil
++                && core.pausePS2Metal != nil && core.capturePS2Metal != nil
+                 && environment["TEXEL_DIRECT_METAL"] == "1"
+@@ -206,3 +209,3 @@ final class EmulatorSession {
+             #endif
+-            let layer = kind.usesHardwareRender ? LibretroHost.makeLayer(fixedPS2Output: fixedPS2Output) : nil
++            let layer = kind.usesHardwareRender ? LibretroHost.makeLayer(fixedPS2Output: fixedPS2Output, followsViewAspect: directMetal) : nil
+             if directMetal, let layer {
+@@ -237,2 +240,3 @@ final class EmulatorSession {
+                 usesHardwareRender = true
++                usesDirectPS2Metal = true
+                 NSLog("texel-native displaying direct Metal layer")
+@@ -278,2 +282,3 @@ final class EmulatorSession {
+         pauseFlag = true
++        if usesDirectPS2Metal { withCore { self.core?.pausePS2Metal?(true) } }
+         phase = .paused
+@@ -285,2 +290,3 @@ final class EmulatorSession {
+         guard phase == .paused else { return }
++        if usesDirectPS2Metal { withCore { self.core?.pausePS2Metal?(false) } }
+         pauseFlag = false
+@@ -302,2 +308,3 @@ final class EmulatorSession {
+             core.setPS2MetalLayer?(nil)
++            usesDirectPS2Metal = false
+             if usesHardwareRender {
+@@ -401,3 +408,3 @@ final class EmulatorSession {
+                 windowFrames = 0
+-                if usesHardwareRender { refreshHardwareSnapshot() }
++                if usesHardwareRender && !usesDirectPS2Metal { refreshHardwareSnapshot() }
+                 #if DEBUG
+@@ -497,3 +504,4 @@ final class EmulatorSession {
+     private func writeDebugSnapshot() {
+-        guard let image = lastImage, let data = UIImage(cgImage: image).pngData() else { return }
++        let image = usesDirectPS2Metal ? currentImage : lastImage
++        guard let image, let data = UIImage(cgImage: image).pngData() else { return }
+         let file = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("snapshot.png")
+@@ -589,3 +597,32 @@ final class EmulatorSession {
+     /// The most recent frame, for save thumbnails and the rewind timeline.
+-    var currentImage: CGImage? { lastImage }
++    var currentImage: CGImage? {
++        guard usesDirectPS2Metal, let capture = core?.capturePS2Metal else { return lastImage }
++        return withCore {
++            var data = Data(count: 320 * 240 * 4)
++            var width: UInt32 = 0, height: UInt32 = 0
++            let ok = data.withUnsafeMutableBytes { capture($0.baseAddress, $0.count, &width, &height) }
++            guard ok, width > 0, height > 0, width <= 320, height <= 240,
++                  let provider = CGDataProvider(data: data as CFData) else { return nil }
++            return CGImage(width: Int(width), height: Int(height), bitsPerComponent: 8, bitsPerPixel: 32,
++                           bytesPerRow: Int(width) * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
++                           bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
++                           provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
++        }
++    }
++
++    // ARMSX2 serializes an eight-byte little-endian ZIP length followed by the archive.
++    // A manual save already contains its own screenshot of the suspended machine.
++    private func ps2StateThumbnail(_ state: Data) -> CGImage? {
++        let header = MemoryLayout<UInt64>.size
++        guard state.count > header else { return nil }
++        let length = state.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self).littleEndian }
++        guard length > 0, length <= UInt64(state.count - header),
++              let archive = try? Archive(data: state.subdata(in: header..<(header + Int(length))), accessMode: .read),
++              let entry = archive["Screenshot.png"], entry.type == .file, entry.uncompressedSize <= 4_194_304 else { return nil }
++        var png = Data()
++        do {
++            try archive.extract(entry) { png.append($0) }
++        } catch { return nil }
++        return UIImage(data: png)?.cgImage
++    }
+ 
+@@ -623,3 +660,4 @@ final class EmulatorSession {
+         guard let state = saveState() else { return nil }
+-        return SaveStateStore.write(state, thumbnail: lastImage, gameID: gameID, kind: kind, index: index)
++        let image = usesDirectPS2Metal ? (ps2StateThumbnail(state) ?? currentImage) : lastImage
++        return SaveStateStore.write(state, thumbnail: image, gameID: gameID, kind: kind, index: index)
+     }
+diff --git a/Texel/Emulation/LibretroCore.swift b/Texel/Emulation/LibretroCore.swift
+index 55d5ff6..c38b98e 100644
+--- a/Texel/Emulation/LibretroCore.swift
++++ b/Texel/Emulation/LibretroCore.swift
+@@ -133,2 +133,4 @@ final class LibretroCore {
+     let setPS2MetalLayer: (@convention(c) (UnsafeMutableRawPointer?) -> Void)?
++    let pausePS2Metal: (@convention(c) (Bool) -> Void)?
++    let capturePS2Metal: (@convention(c) (UnsafeMutableRawPointer?, Int, UnsafeMutablePointer<UInt32>?, UnsafeMutablePointer<UInt32>?) -> Bool)?
+     /// Port, then a device id from the core's own list. Only some cores need it called.
+@@ -174,2 +176,4 @@ final class LibretroCore {
+         setPS2MetalLayer = optional("texel_ps2_set_direct_layer")
++        pausePS2Metal = optional("texel_ps2_pause_direct")
++        capturePS2Metal = optional("texel_ps2_direct_thumbnail")
+         setControllerPortDevice = dlsym(handle, "retro_set_controller_port_device").map {
+diff --git a/Texel/Emulation/LibretroHost.swift b/Texel/Emulation/LibretroHost.swift
+index bf83c95..069b0b5 100644
+--- a/Texel/Emulation/LibretroHost.swift
++++ b/Texel/Emulation/LibretroHost.swift
+@@ -7,2 +7,9 @@ private final class PS2RendererComparisonLayer: CAMetalLayer {
+     static let output = CGSize(width: 640, height: 480)
++    var followsViewAspect = false
++
++    func outputSize(for pixels: CGSize) -> CGSize {
++        guard followsViewAspect else { return Self.output }
++        let scale = min(1, 640 / max(1, max(pixels.width, pixels.height)))
++        return CGSize(width: max(1, (pixels.width * scale).rounded()), height: max(1, (pixels.height * scale).rounded()))
++    }
+ }
+@@ -302,4 +309,5 @@ enum LibretroHost {
+     /// core needs a surface while it loads.
+-    static func makeLayer(fixedPS2Output: Bool = false) -> CAMetalLayer {
++    static func makeLayer(fixedPS2Output: Bool = false, followsViewAspect: Bool = false) -> CAMetalLayer {
+         let layer = fixedPS2Output ? PS2RendererComparisonLayer() : CAMetalLayer()
++        (layer as? PS2RendererComparisonLayer)?.followsViewAspect = followsViewAspect
+         layer.isOpaque = true
+@@ -348,4 +356,4 @@ final class GameSurfaceView: UIView {
+         metal.contentsScale = scale
+-        metal.drawableSize = metal is PS2RendererComparisonLayer ? PS2RendererComparisonLayer.output
+-            : CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
++        let pixels = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
++        metal.drawableSize = (metal as? PS2RendererComparisonLayer)?.outputSize(for: pixels) ?? pixels
+         CATransaction.commit()

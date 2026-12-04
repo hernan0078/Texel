@@ -1,0 +1,371 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 6c3ba4c..208eb57 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -103,6 +103,13 @@
+ #include "pcsx2/VU1Pipeline.h"
+ #include "pcsx2/EECountedLoop.h"
+ #include "pcsx2/IopIdleLoop.h"
++#include "pcsx2/Gif_Unit.h"
++
++extern void TexelSetEENativeFpu(bool native);
++
++enum class TexelSpeedupsMode { Auto, Enabled, Disabled };
++static std::atomic<TexelSpeedupsMode> s_texel_speedups_mode{TexelSpeedupsMode::Auto};
++static std::atomic<bool> s_port_connected[2] = {true, false};
+ 
+ #include "svnrev.h"
+ 
+@@ -250,6 +257,8 @@ bool LibretroCore::InitializeConfig()
+ 		// Audio goes out through retro_run pulling the stream ring; the Null
+ 		// backend keeps SPU2 mixing into the ring with no device thread.
+ 		s_base_settings->SetStringValue("SPU2/Output", "Backend", "Null");
++		s_base_settings->SetStringValue("Pad1", "Type", s_port_connected[0].load(std::memory_order_acquire) ? "DualShock2" : "None");
++		s_base_settings->SetStringValue("Pad2", "Type", s_port_connected[1].load(std::memory_order_acquire) ? "DualShock2" : "None");
+ 	}
+ 
+ 	Error save_error;
+@@ -509,6 +518,9 @@ void Host::OnVMDestroyed()
+ #if defined(__aarch64__)
+ 	VU1Pipeline::SetGameEnabled(false);
+ #endif
++	s_texel_speedups_mode.store(TexelSpeedupsMode::Auto, std::memory_order_relaxed);
++	TexelSetEENativeFpu(true);
++	TexelSetPacketMode(TexelPacketNotification::Park);
+ }
+ 
+ void Host::OnVMPaused()
+@@ -522,15 +534,33 @@ void Host::OnVMResumed()
+ void Host::OnGameChanged(const std::string& title, const std::string& elf_override, const std::string& disc_path,
+ 	const std::string& disc_serial, u32 disc_crc, u32 current_crc)
+ {
+-	// Texel: these speed-ups were validated on God of War US. TEXEL_PS2_SPEEDUPS=all enables them for any disc,
+-	// for testing other games before adding their serials here.
+-	static const bool all_discs = [] {
+-		const char* value = std::getenv("TEXEL_PS2_SPEEDUPS");
+-		return value && std::strcmp(value, "all") == 0;
+-	}();
+-	// SCUS-97399 God of War (US); SCUS-97472 Shadow of the Colossus (US): +45% PS2 frames/s in its opening scene on an
+-	// iPhone 18 Pro (20.4-20.9 -> 28.1-30.6), picture checked.
+-	const bool tested_disc = all_discs || disc_serial == "SCUS-97399" || disc_serial == "SCUS-97472";
++	// Texel: per-game interpreter speed-ups (armsx2_speedups core option, with TEXEL_PS2_SPEEDUPS env override).
++	const bool serial_tested = disc_serial == "SCUS-97399" || disc_serial == "SCUS-97472";
++	bool tested_disc = serial_tested;
++	const char* env_speedups = std::getenv("TEXEL_PS2_SPEEDUPS");
++	if (env_speedups && env_speedups[0] != '\0')
++	{
++		if (std::strcmp(env_speedups, "all") == 0)
++			tested_disc = true;
++		else if (std::strcmp(env_speedups, "off") == 0)
++			tested_disc = false;
++	}
++	else
++	{
++		switch (s_texel_speedups_mode.load(std::memory_order_relaxed))
++		{
++			case TexelSpeedupsMode::Enabled:
++				tested_disc = true;
++				break;
++			case TexelSpeedupsMode::Disabled:
++				tested_disc = false;
++				break;
++			case TexelSpeedupsMode::Auto:
++			default:
++				tested_disc = serial_tested;
++				break;
++		}
++	}
+ 	INFO_LOG("Texel speed-ups {} for serial {}", tested_disc ? "on" : "off", disc_serial);
+ 	NoJITImprovements::SetWordFetchGameEnabled(tested_disc);
+ 	EECountedLoop::SetGameEnabled(tested_disc);
+@@ -1160,6 +1190,18 @@ static struct retro_core_option_v2_definition kOptionDefinitions[] = {
+ 		"executable memory (JIT). Interpreter needs nothing from the system and is far slower.",
+ 		nullptr, "system",
+ 		{{"Recompiler", nullptr}, {"Interpreter", nullptr}, {nullptr, nullptr}}, "Recompiler"},
++	{"armsx2_ee_fpu", "EE Floating Point (restart)", "EE Floating Point (restart)",
++		"Native uses hardware single-precision math with PS2 clamping for speed. Exact uses the bit-exact EE model.",
++		nullptr, "performance",
++		{{"Native", nullptr}, {"Exact", nullptr}, {nullptr, nullptr}}, "Native"},
++	{"armsx2_gs_queue_mode", "GS Packet Queue (restart)", "GS Packet Queue (restart)",
++		"Controls how the graphics thread waits for VU1 packets. Park reduces heat and power.",
++		nullptr, "performance",
++		{{"Park", nullptr}, {"Spin", nullptr}, {"Ordinary", nullptr}, {nullptr, nullptr}}, "Park"},
++	{"armsx2_speedups", "Interpreter Speed-Ups (restart)", "Interpreter Speed-Ups (restart)",
++		"Auto enables validated interpreter optimizations per disc serial. Enabled forces them on for this title.",
++		nullptr, "performance",
++		{{"Auto", nullptr}, {"Enabled", nullptr}, {"Disabled", nullptr}, {nullptr, nullptr}}, "Auto"},
+ 	{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {{nullptr, nullptr}}, nullptr},
+ };
+ 
+@@ -1200,6 +1242,9 @@ static struct retro_variable kCoreVariables[] = {
+ 	{"armsx2_fast_boot", "Fast boot; enabled|disabled"},
+ 	{"armsx2_cheats", "Enable cheats; disabled|enabled"},
+ 	{"armsx2_cpu_mode", "CPU emulation (restart); Recompiler|Interpreter"},
++	{"armsx2_ee_fpu", "EE floating point (restart); Native|Exact"},
++	{"armsx2_gs_queue_mode", "GS packet queue (restart); Park|Spin|Ordinary"},
++	{"armsx2_speedups", "Interpreter speed-ups (restart); Auto|Enabled|Disabled"},
+ 	{nullptr, nullptr},
+ };
+ 
+@@ -1511,6 +1556,38 @@ static void ApplyCoreOptions(bool startup)
+ 		var = {"armsx2_cpu_mode", nullptr};
+ 		if (startup && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+ 			SetInterpreterOnly(!std::strcmp(var.value, "Interpreter"));
++
++		// Texel: per-game execution options applied before VM start and reset on VM destroy.
++		if (startup)
++		{
++			bool native_fpu = true;
++			var = {"armsx2_ee_fpu", nullptr};
++			if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++				native_fpu = (std::strcmp(var.value, "Exact") != 0);
++			TexelSetEENativeFpu(native_fpu);
++
++			TexelPacketNotification queue_mode = TexelPacketNotification::Park;
++			var = {"armsx2_gs_queue_mode", nullptr};
++			if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++			{
++				if (!std::strcmp(var.value, "Ordinary"))
++					queue_mode = TexelPacketNotification::Ordinary;
++				else if (!std::strcmp(var.value, "Spin"))
++					queue_mode = TexelPacketNotification::Spin;
++			}
++			TexelSetPacketMode(queue_mode);
++
++			TexelSpeedupsMode speedups_mode = TexelSpeedupsMode::Auto;
++			var = {"armsx2_speedups", nullptr};
++			if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++			{
++				if (!std::strcmp(var.value, "Enabled"))
++					speedups_mode = TexelSpeedupsMode::Enabled;
++				else if (!std::strcmp(var.value, "Disabled"))
++					speedups_mode = TexelSpeedupsMode::Disabled;
++			}
++			s_texel_speedups_mode.store(speedups_mode, std::memory_order_relaxed);
++		}
+ 	}
+ 
+ 	if (startup)
+@@ -1913,6 +1990,30 @@ RETRO_API void retro_get_system_av_info(struct retro_system_av_info* info)
+ 
+ RETRO_API void retro_set_controller_port_device(unsigned port, unsigned device)
+ {
++	if (port >= 2)
++		return;
++	const bool connected = (device != RETRO_DEVICE_NONE);
++	s_port_connected[port].store(connected, std::memory_order_release);
++	const char* section = (port == 0) ? "Pad1" : "Pad2";
++	const char* type = connected ? "DualShock2" : "None";
++	if (s_base_settings)
++	{
++		auto lock = Host::GetSettingsLock();
++		s_base_settings->SetStringValue(section, "Type", type);
++	}
++	if (LibretroCore::s_vm_thread_running.load(std::memory_order_acquire) && VMManager::HasValidVM())
++	{
++		Host::RunOnCPUThread([port, connected]() {
++			if (!VMManager::HasValidVM() || !s_base_settings)
++				return;
++			{
++				auto lock = Host::GetSettingsLock();
++				Pad::LoadConfig(*s_base_settings);
++			}
++			if (!connected)
++				Pad::ResetControllerInputs(port);
++		}, true);
++	}
+ }
+ 
+ RETRO_API void retro_reset(void)
+@@ -2286,6 +2387,11 @@ RETRO_API void retro_unload_game(void)
+ 	s_disk_images.clear();
+ 	s_disk_index = 0;
+ 	s_disk_ejected = false;
++	s_port_connected[0].store(true, std::memory_order_release);
++	s_port_connected[1].store(false, std::memory_order_release);
++	s_texel_speedups_mode.store(TexelSpeedupsMode::Auto, std::memory_order_relaxed);
++	TexelSetEENativeFpu(true);
++	TexelSetPacketMode(TexelPacketNotification::Park);
+ #ifdef ENABLE_VULKAN
+ 	VKLibretro::Shutdown();
+ 	VKLibretro::Active = false;
+@@ -2312,46 +2418,63 @@ RETRO_API void retro_run(void)
+ 	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &options_updated) && options_updated)
+ 		ApplyCoreOptions(false);
+ 
+-	// M3 input: forward the libretro joypad straight into the DualShock2
+-	// bind slots (bypasses InputManager entirely).
++	// M3 input: forward the libretro joypads on ports 0 and 1 straight into the
++	// DualShock2 bind slots (bypasses InputManager entirely).
+ 	if (VMManager::HasValidVM())
+ 	{
+-		if (PadBase* pad = Pad::GetPad(0))
++		static constexpr struct
++		{
++			unsigned retro;
++			u32 ds2;
++		} bmap[] = {
++			{RETRO_DEVICE_ID_JOYPAD_UP, PadDualshock2::Inputs::PAD_UP},
++			{RETRO_DEVICE_ID_JOYPAD_RIGHT, PadDualshock2::Inputs::PAD_RIGHT},
++			{RETRO_DEVICE_ID_JOYPAD_DOWN, PadDualshock2::Inputs::PAD_DOWN},
++			{RETRO_DEVICE_ID_JOYPAD_LEFT, PadDualshock2::Inputs::PAD_LEFT},
++			{RETRO_DEVICE_ID_JOYPAD_X, PadDualshock2::Inputs::PAD_TRIANGLE},
++			{RETRO_DEVICE_ID_JOYPAD_A, PadDualshock2::Inputs::PAD_CIRCLE},
++			{RETRO_DEVICE_ID_JOYPAD_B, PadDualshock2::Inputs::PAD_CROSS},
++			{RETRO_DEVICE_ID_JOYPAD_Y, PadDualshock2::Inputs::PAD_SQUARE},
++			{RETRO_DEVICE_ID_JOYPAD_SELECT, PadDualshock2::Inputs::PAD_SELECT},
++			{RETRO_DEVICE_ID_JOYPAD_START, PadDualshock2::Inputs::PAD_START},
++			{RETRO_DEVICE_ID_JOYPAD_L, PadDualshock2::Inputs::PAD_L1},
++			{RETRO_DEVICE_ID_JOYPAD_L2, PadDualshock2::Inputs::PAD_L2},
++			{RETRO_DEVICE_ID_JOYPAD_R, PadDualshock2::Inputs::PAD_R1},
++			{RETRO_DEVICE_ID_JOYPAD_R2, PadDualshock2::Inputs::PAD_R2},
++			{RETRO_DEVICE_ID_JOYPAD_L3, PadDualshock2::Inputs::PAD_L3},
++			{RETRO_DEVICE_ID_JOYPAD_R3, PadDualshock2::Inputs::PAD_R3},
++		};
++		const auto axis = [](s16 v, bool positive) {
++			const float f = std::clamp(static_cast<float>(v) / 32767.0f, -1.0f, 1.0f);
++			return positive ? std::max(f, 0.0f) : std::max(-f, 0.0f);
++		};
++		for (u32 port = 0; port < 2; ++port)
+ 		{
+-			static constexpr struct
++			PadBase* pad = Pad::GetPad(static_cast<u8>(port));
++			if (!pad || pad->GetType() != Pad::ControllerType::DualShock2)
++				continue;
++			const bool connected = s_port_connected[port].load(std::memory_order_acquire);
++			if (!connected)
+ 			{
+-				unsigned retro;
+-				u32 ds2;
+-			} bmap[] = {
+-				{RETRO_DEVICE_ID_JOYPAD_UP, PadDualshock2::Inputs::PAD_UP},
+-				{RETRO_DEVICE_ID_JOYPAD_RIGHT, PadDualshock2::Inputs::PAD_RIGHT},
+-				{RETRO_DEVICE_ID_JOYPAD_DOWN, PadDualshock2::Inputs::PAD_DOWN},
+-				{RETRO_DEVICE_ID_JOYPAD_LEFT, PadDualshock2::Inputs::PAD_LEFT},
+-				{RETRO_DEVICE_ID_JOYPAD_X, PadDualshock2::Inputs::PAD_TRIANGLE},
+-				{RETRO_DEVICE_ID_JOYPAD_A, PadDualshock2::Inputs::PAD_CIRCLE},
+-				{RETRO_DEVICE_ID_JOYPAD_B, PadDualshock2::Inputs::PAD_CROSS},
+-				{RETRO_DEVICE_ID_JOYPAD_Y, PadDualshock2::Inputs::PAD_SQUARE},
+-				{RETRO_DEVICE_ID_JOYPAD_SELECT, PadDualshock2::Inputs::PAD_SELECT},
+-				{RETRO_DEVICE_ID_JOYPAD_START, PadDualshock2::Inputs::PAD_START},
+-				{RETRO_DEVICE_ID_JOYPAD_L, PadDualshock2::Inputs::PAD_L1},
+-				{RETRO_DEVICE_ID_JOYPAD_L2, PadDualshock2::Inputs::PAD_L2},
+-				{RETRO_DEVICE_ID_JOYPAD_R, PadDualshock2::Inputs::PAD_R1},
+-				{RETRO_DEVICE_ID_JOYPAD_R2, PadDualshock2::Inputs::PAD_R2},
+-				{RETRO_DEVICE_ID_JOYPAD_L3, PadDualshock2::Inputs::PAD_L3},
+-				{RETRO_DEVICE_ID_JOYPAD_R3, PadDualshock2::Inputs::PAD_R3},
+-			};
++				for (const auto& m : bmap)
++					pad->Set(m.ds2, 0.0f);
++				pad->Set(PadDualshock2::Inputs::PAD_L_RIGHT, 0.0f);
++				pad->Set(PadDualshock2::Inputs::PAD_L_LEFT, 0.0f);
++				pad->Set(PadDualshock2::Inputs::PAD_L_DOWN, 0.0f);
++				pad->Set(PadDualshock2::Inputs::PAD_L_UP, 0.0f);
++				pad->Set(PadDualshock2::Inputs::PAD_R_RIGHT, 0.0f);
++				pad->Set(PadDualshock2::Inputs::PAD_R_LEFT, 0.0f);
++				pad->Set(PadDualshock2::Inputs::PAD_R_DOWN, 0.0f);
++				pad->Set(PadDualshock2::Inputs::PAD_R_UP, 0.0f);
++				continue;
++			}
+ 			for (const auto& m : bmap)
+-				pad->Set(m.ds2, input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, m.retro) ? 1.0f : 0.0f);
+-
+-			// Analog sticks: split each axis into the two directional slots.
+-			const auto axis = [](s16 v, bool positive) {
+-				const float f = std::clamp(static_cast<float>(v) / 32767.0f, -1.0f, 1.0f);
+-				return positive ? std::max(f, 0.0f) : std::max(-f, 0.0f);
+-			};
+-			const s16 lx = input_state_cb(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X);
+-			const s16 ly = input_state_cb(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y);
+-			const s16 rx = input_state_cb(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X);
+-			const s16 ry = input_state_cb(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y);
++				pad->Set(m.ds2, input_state_cb(port, RETRO_DEVICE_JOYPAD, 0, m.retro) ? 1.0f : 0.0f);
++
++			const s16 lx = input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X);
++			const s16 ly = input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y);
++			const s16 rx = input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X);
++			const s16 ry = input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y);
+ 			pad->Set(PadDualshock2::Inputs::PAD_L_RIGHT, axis(lx, true));
+ 			pad->Set(PadDualshock2::Inputs::PAD_L_LEFT, axis(lx, false));
+ 			pad->Set(PadDualshock2::Inputs::PAD_L_DOWN, axis(ly, true));
+diff --git a/pcsx2/FPU.cpp b/pcsx2/FPU.cpp
+index 14248a8..8d687ec 100644
+--- a/pcsx2/FPU.cpp
++++ b/pcsx2/FPU.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include "common/FPControl.h"
+ 
++#include <atomic>
+ #include <cmath>
+ #include <cstdlib>
+ #include <cstring>
+@@ -325,13 +326,19 @@ bool checkDivideByZero(u32& xReg, u32 yDivisorReg, u32 zDividendReg, u32 cFlagsT
+ 	and is rounded to nearest, and the result is saturated or flushed the same way. The O/U flags still come from
+ 	raiseOrClearOU(). It skips this file's bit-exact model of the EE's truncating adder and multiplier, which cost
+ 	about 6% of the CPU thread in God of War's fight on an iPhone 18 Pro. TEXEL_EE_FPU=exact restores the model. */
+-static bool eeNativeFpu()
++static std::atomic<bool> g_texel_ee_native_fpu{true};
++
++void TexelSetEENativeFpu(bool native)
++{
++	const char* env = std::getenv("TEXEL_EE_FPU");
++	if (env && env[0] != '\0')
++		native = (std::strcmp(env, "exact") != 0);
++	g_texel_ee_native_fpu.store(native, std::memory_order_relaxed);
++}
++
++static __fi bool eeNativeFpu()
+ {
+-	static const bool native = [] {
+-		const char* value = std::getenv("TEXEL_EE_FPU");
+-		return !(value && std::strcmp(value, "exact") == 0);
+-	}();
+-	return native;
++	return g_texel_ee_native_fpu.load(std::memory_order_relaxed);
+ }
+ 
+ static __fi double eeNativeIn(u32 bits)
+diff --git a/pcsx2/Gif_Unit.h b/pcsx2/Gif_Unit.h
+index 22a739e..f7a2552 100644
+--- a/pcsx2/Gif_Unit.h
++++ b/pcsx2/Gif_Unit.h
+@@ -214,18 +214,28 @@ namespace gif_test_hooks
+ #endif
+ 
+ enum class TexelPacketNotification { Ordinary, Spin, Park };
++inline std::atomic<TexelPacketNotification>& TexelPacketModeStorage()
++{
++	static std::atomic<TexelPacketNotification> s_mode{TexelPacketNotification::Park};
++	return s_mode;
++}
++inline void TexelSetPacketMode(TexelPacketNotification mode)
++{
++	const char* env = std::getenv("TEXEL_GS_QUEUE_MODE");
++	if (env && env[0] != '\0')
++	{
++		if (std::strcmp(env, "ordinary") == 0)
++			mode = TexelPacketNotification::Ordinary;
++		else if (std::strcmp(env, "spin") == 0)
++			mode = TexelPacketNotification::Spin;
++		else
++			mode = TexelPacketNotification::Park;
++	}
++	TexelPacketModeStorage().store(mode, std::memory_order_relaxed);
++}
+ inline TexelPacketNotification TexelPacketMode()
+ {
+-	static const auto value = [] {
+-		const char* mode = std::getenv("TEXEL_GS_QUEUE_MODE");
+-		// Texel 0019: park by default. Fifteen minutes of God of War combat on an iPhone 18 Pro kept full speed with
+-		// the GS thread's spin samples down 50-80% and the phone reaching serious thermal state later.
+-		// TEXEL_GS_QUEUE_MODE=ordinary restores the earlier wait.
+-		if (mode && std::strcmp(mode, "ordinary") == 0) return TexelPacketNotification::Ordinary;
+-		if (mode && std::strcmp(mode, "spin") == 0) return TexelPacketNotification::Spin;
+-		return TexelPacketNotification::Park;
+-	}();
+-	return value;
++	return TexelPacketModeStorage().load(std::memory_order_relaxed);
+ }
+ 
+ struct Gif_Path_MTVU

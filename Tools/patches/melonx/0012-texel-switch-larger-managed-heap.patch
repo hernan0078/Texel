@@ -1,0 +1,22 @@
+From: Texel
+Subject: [PATCH] Texel Switch: 1.5 GiB managed heap
+
+Teenage Mutant Ninja Turtles: Shredder's Revenge filled the 512 MiB heap before mapping its first GPU memory and the
+engine ended with OutOfMemoryException. A larger heap did not fit the app's address space beside the 4 GiB guest RAM
+windows until Texel gained the Extended Virtual Addressing entitlement (1 Dec 2026), which this patch relies on.
+---
+diff --git a/src/Texel.Switch/Texel.Switch.csproj b/src/Texel.Switch/Texel.Switch.csproj
+index 6432727..c0df04b 100644
+--- a/src/Texel.Switch/Texel.Switch.csproj
++++ b/src/Texel.Switch/Texel.Switch.csproj
+@@ -14,8 +14,8 @@
+     <ProjectReference Include="../Ryujinx.Graphics.Vulkan/Ryujinx.Graphics.Vulkan.csproj" />
+     <ProjectReference Include="../Ryujinx.HLE/Ryujinx.HLE.csproj" />
+     <!-- Bound the managed runtime while leaving address space for guest RAM windows. -->
+-    <RuntimeHostConfigurationOption Include="System.GC.HeapHardLimit" Value="536870912" />
+-    <RuntimeHostConfigurationOption Include="System.GC.RegionRange" Value="536870912" />
++    <RuntimeHostConfigurationOption Include="System.GC.HeapHardLimit" Value="1610612736" />
++    <RuntimeHostConfigurationOption Include="System.GC.RegionRange" Value="1610612736" />
+     <DirectPInvoke Include="texel_switch_cpu" />
+     <NativeLibrary Include="$(TexelInterpreterArchive)" Condition="'$(TexelInterpreterArchive)' != ''" />
+   </ItemGroup>

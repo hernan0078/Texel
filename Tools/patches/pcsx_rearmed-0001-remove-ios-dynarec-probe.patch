@@ -1,0 +1,24 @@
+diff --git a/frontend/libretro.c b/frontend/libretro.c
+index 734fc30..27df3cd 100644
+--- a/frontend/libretro.c
++++ b/frontend/libretro.c
+@@ -18,7 +18,6 @@
+ #include <assert.h>
+ #ifdef __MACH__
+ #include <unistd.h>
+-#include <sys/syscall.h>
+ #endif
+ #include "zlib_wrapper.h"
+ 
+@@ -3919,11 +3918,6 @@ void retro_init(void)
+    msg_interface_version = 0;
+    environ_cb(RETRO_ENVIRONMENT_GET_MESSAGE_INTERFACE_VERSION, &msg_interface_version);
+ 
+-#if defined(__MACH__) && !defined(TVOS)
+-   // magic sauce to make the dynarec work on iOS
+-   syscall(SYS_ptrace, 0 /*PTRACE_TRACEME*/, 0, 0, 0);
+-#endif
+-
+ #if defined(_3DS)
+    psxMapHook = pl_3ds_mmap;
+    psxUnmapHook = pl_3ds_munmap;

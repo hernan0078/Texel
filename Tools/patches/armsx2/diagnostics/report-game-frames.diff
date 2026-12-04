@@ -1,0 +1,54 @@
+diff --git a/pcsx2/PerformanceMetrics.cpp b/pcsx2/PerformanceMetrics.cpp
+index cc30fc5..adb718a 100644
+--- a/pcsx2/PerformanceMetrics.cpp
++++ b/pcsx2/PerformanceMetrics.cpp
+@@ -1,6 +1,8 @@
+ // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
+ // SPDX-License-Identifier: GPL-3.0+
+ 
++#include <cstdlib>
++#include <cstring>
+ #include <atomic>
+ #include <chrono>
+ #include <cstdio>
+@@ -330,8 +332,40 @@ void PerformanceMetrics::Reset()
+ 		stat.last_cpu_time = stat.handle.GetCPUTime();
+ }
+ 
++// Use the same internal-frame indicators as the performance overlay. This test
++// runs on the GS thread and never requests a readback from the renderer.
++static void ReportFieldWindow(bool register_write, bool framebuffer_blit, bool skipped)
++{
++	static const bool enabled = [] {
++		const char* value = std::getenv("TEXEL_FRAME_TIMING");
++		return value && std::strcmp(value, "1") == 0;
++	}();
++	if (!enabled)
++		return;
++
++	using Clock = std::chrono::steady_clock;
++	static auto start = Clock::now();
++	static unsigned fields = 0, writes = 0, blits = 0, presents = 0;
++	++fields;
++	writes += register_write;
++	blits += framebuffer_blit;
++	presents += !skipped;
++	const auto now = Clock::now();
++	const auto elapsed = now - start;
++	if (elapsed < std::chrono::seconds(1))
++		return;
++
++	const bool use_writes = writes != 0 && !EmuConfig.Gamefixes.BlitInternalFPSHack;
++	std::fprintf(stderr, "texel-graphics-window ns=%lld fields=%u writes=%u blits=%u presents=%u method=%s\n",
++		static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()),
++		fields, writes, blits, presents, use_writes ? "register" : (blits ? "blit" : "none"));
++	start = now;
++	fields = writes = blits = presents = 0;
++}
++
+ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_skipping_present)
+ {
++	ReportFieldWindow(gs_register_write, fb_blit, is_skipping_present);
+ 	if (!is_skipping_present)
+ 	{
+ 		const float frame_time = s_last_frame_time.GetTimeMillisecondsAndReset();

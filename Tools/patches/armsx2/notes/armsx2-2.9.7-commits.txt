@@ -1,0 +1,299 @@
+# ARMSX2 commits from the Texel pin f41b5b5 to tag 2.9.7 (d4fe08fae), without merges. Reviewed 26 Nov 2026; see CLAUDE_PS2_HANDOFF.md.
+126c3ea68 2026-11-21 iOS: split the orb field file and move the theme tables to Appearance
+d6f41b93b 2026-11-21 iOS: split the controller accessibility navigation file
+8bee9fff9 2026-11-21 iOS: split the menu controller input router
+051d6c75f 2026-11-16 GS/HW: rows and a two-level state table
+8f9cedf52 2026-11-16 GS/HW: take DrawPrims' state derivation from the state table
+8d6fb349a 2026-11-16 GS/HW: move Draw()'s after-draw upkeep into ApplyDrawEffect
+d36fd7358 2026-11-16 GS/HW: test that a state entry hands the device what the derivation would
+9900c7a7b 2026-11-16 GS/HW: key the state table's alpha ranges by class
+3842cf6ee 2026-11-16 GS/HW: a draw that continues the last draw's targets skips their search
+67a3cb951 2026-11-16 GS/HW: inline the target search and upkeep lambdas into Draw()
+43f58ad24 2026-11-16 GS/HW: test rows through the renderer, and that a self-read is not one
+5599d91a1 2026-11-16 GS/Vulkan: draw a state-table draw through a plain path
+6e594d6db 2026-11-16 GS/HW: read the alpha ranges through a type that keys what it is asked
+a552801d6 2026-11-16 GS/HW: a draw that first writes a channel of its target is not a row
+04da81a73 2026-11-16 GS/HW: rows under native scaling where the search keeps the target's scale
+354028887 2026-11-16 GS/HW: keep the full path's draw as cheap as before the state table
+fe2eae64b 2026-11-16 GS/HW: keep a register state's variants in the order they last matched
+8dc48123d 2026-11-16 GS/HW: a row's channel test returns at once when the target's channels are all valid
+c02f3812a 2026-11-17 GS/HW: a state-table hit leaves unwritten constant words as they were
+9e70e7d36 2026-11-17 GS/HW: copy an entry's written constant words four at a time
+4e61b0ade 2026-11-17 Android: regenerate the PGO profile on the source with the GS draw-state table
+51d1315b3 2026-11-17 GS/Vulkan: clean every stream ring before a submit, the run machine's too
+c5f052ce5 2026-11-17 GS: the pass compiler's order and groups, without a device
+c4855cba7 2026-11-17 GS: hold rows until something could see them, and sort twins
+bd5cb3d14 2026-11-17 GS: tests of the row queue: what waits, what emits it, and the twin sort's windows
+bf493b035 2026-11-17 GS: queue only rows the twin sort can move
+d96fee1ad 2026-11-17 GS/Vulkan: rows wait in the queue whether or not the run machine exists
+0836d21c0 2026-11-17 GS: row queue tests for copies, depth clears, invalidations and recycles
+b564de488 2026-11-17 GS: a twin may differ from its base in the depth floor
+227ebba5e 2026-11-17 GS: mark a queued row's textures instead of keeping a list to scan
+c48131659 2026-11-17 GS: build a queued row's record in place
+31f8ad23f 2026-11-17 GS: hold only twins in the row queue
+e6a6f18ba 2026-11-17 GS: remove the pass compiler
+5409ddbc3 2026-11-17 GS: a base that blends in a second pass or uses a logic op waits for held twins
+d9563d57b 2026-11-17 GS: a twin base is a draw that discards no pixel its depth test passed
+af236593e 2026-11-18 GS: tests of the row emitter's order and its streak rule, failing
+0588716e6 2026-11-18 GS: the row emitter's order, and the streak rule that opens a group
+29a3178bd 2026-11-18 GS/Vulkan: a compiled row emitter replaces the per-draw run machine
+a681ee5eb 2026-11-18 GS: test that a texture parked for a recorded group comes back to the pool, failing
+613148766 2026-11-18 GS: a surface request returns parked textures even with nothing deferred
+2f9859f34 2026-11-18 GS: each side of the emitter remembers its own streak lengths
+0fe58b044 2026-11-18 GS/Vulkan: the emitter asks RowIsPlain once a row, and smaller fixes
+e686772a0 2026-11-18 GS/Vulkan: a group that replaces one ended at a ring or the texture cap needs its own program
+2382ad899 2026-11-18 GS/Vulkan: the emitter classifies a row only when a group is open or would open
+7cb1f4235 2026-11-18 GS: tests of what a raw-recorded draw must bind after the one before it, failing
+1caaa4999 2026-11-18 GS/Vulkan: held twins recorded back to back bind only what differs
+dcb8a565d 2026-11-18 GS/Vulkan: a row that changes nothing about its group skips the group's checks
+1aadb63b9 2026-11-18 GS: tests of a class's opening length predicted from its own streaks, failing
+0ceaf63f7 2026-11-18 GS: a class opens its group at the first row when its own streaks predict break-even
+456f37f31 2026-11-16 GS/HW: copy runs, a palette block copy that continues the last one skips Draw()
+3aa405ca2 2026-11-16 GS/HW: copy runs: cheaper per-copy checks
+ae7ac89f7 2026-11-19 GS/Vulkan: the row emitter's decisions do not depend on the in-pass kick
+6d8d4e319 2026-11-20 GS/Vulkan: an in-pass readback kick begins the open pass again on the same targets
+d5038fa83 2026-11-20 tests: a run streak's class does not depend on where the host put the targets
+8fad65fac 2026-11-20 GS/Vulkan: run streak classes take the targets by their sizes, not their addresses
+9eddf4b27 2026-11-20 tests: run rows on the Adreno 650 under Turnip are bounded on the sampler and fetch when small
+df7e30f59 2026-11-20 GS/Vulkan: on the Adreno 650 under Turnip a run group samples at most four textures through the sampler
+5800ab15e 2026-11-19 GS/Vulkan: hand runs of TFX draws to the driver's run entry where it has one
+5ce520964 2026-11-19 GS/Vulkan: held twins join the driver's run entry
+3258d3c20 2026-11-19 GS/Vulkan: a run of one or two groups takes the ordinary calls
+2253c1c41 2026-11-20 GS/Vulkan: a draw that declares its own feedback loop is not a run group
+ba484795f 2026-11-20 tests: after a device loss the new device is handed only objects it created
+4b97ae8d0 2026-11-20 GS: a device loss releases everything the renderer holds from the old device
+670bae492 2026-11-20 tests: after a device loss a GPU palette read uses only the new device's textures
+4b087b987 2026-11-20 GS/Vulkan: a grown vertex ring records the waiting run groups before it is bound
+f77a156aa 2026-11-20 GS/Vulkan: a texture leaving the device records the waiting run groups first
+cd26c6ab3 2026-11-20 GS/HW: a device loss closes the row run
+0de0c46dc 2026-11-20 GS: remove the row and vertex-fact records nothing writes
+a52f81251 2026-11-20 GS/Vulkan: remove the run emitter's process-wide counters
+89fe9596d 2026-11-20 GS/Vulkan: the run emitter's copyright line matches the other files
+41ec92c16 2026-11-20 msvc: list the pad script and the new GS headers
+40c3e64a2 2026-11-20 GS/Vulkan: a short run pushes only the textures its groups read
+ded5b7b3b 2026-11-20 GS/Vulkan: recording the waiting run groups leaves set 1 as the device says
+0af12364f 2026-11-20 tests: the short-run texture model hands an open group to the ordinary calls at a flush
+8f9ebf2ed 2026-11-20 tests: the IOP thread under a seccomp filter that traps membarrier
+20a49dabd 2026-11-20 common: a syscall a seccomp filter traps returns ENOSYS instead of killing the process
+c29c90024 2026-11-20 tests: EE fastmem fault reported at the end of the 4 GB window
+c8c8a87dd 2026-11-20 vtlb: reserve a guard after the fastmem window and backpatch faults in it
+6963fd320 2026-11-21 Android: regenerate the PGO profile on the release source, with one game on the software renderer
+94d3207cf 2026-11-21 SDL frontend: turn the picture for a panel mounted sideways on bare KMS
+25f33025f 2026-11-21 USB: Scale Trance Vibrator intensity to 0-1
+350f15788 2026-11-21 iOS: take the settings lock in the runtime and honour Haptic Feedback
+2dd55aae8 2026-11-21 iOS: split GamepadHaptics.mm by concern
+0820c1f8c 2026-11-21 iOS: rename ios_main.mm to IOSRuntime.mm and split out three files
+bbfb736b8 2026-11-21 iOS: split SceneDelegate.mm into the VM thread and AirPlay files
+242bd2c40 2026-11-21 iOS: build the runtime with ARC
+61f7447ec 2026-11-21 vtlb: drop the iPSX2_FORCE_NO_FASTMEM switch
+cd0f106ec 2026-11-21 iOS: drop the perf telemetry and simulator no-JIT switches
+66e096b7e 2026-11-21 iOS: drop the launch trigger that builds a report
+9068051d4 2026-11-21 Android: offer the newest ARMSX2 GPU driver once after each app update
+d5f80793a 2026-11-21 GS: force-inline three lambdas with the attribute, not __forceinline
+b73edaab9 2026-11-17 libretro: read input from every controller port
+375903f4d 2026-11-17 libretro: send rumble to the pad's libretro port
+a62abe940 2026-11-17 libretro: add a Multitap option
+ef66d2428 2026-11-21 libretro: apply the Multitap option at startup only
+f40f372a2 2026-10-29 3rdparty/cpuinfo: ignore cluster_cpus_list when the cluster id is unknown
+0c6997f57 2026-11-21 Android: ignore cluster_cpus_list in the app's cpuinfo copy when the cluster id is unknown
+66385c5c6 2026-11-11 FullscreenUI: add a clock format setting for the menu clocks
+f76f84fb0 2026-11-21 FullscreenUI: regenerate the translation string block
+b391e3d55 2026-11-21 FullscreenUI: show AM or PM on the 12-hour clock in locales without AM/PM text
+873baee4e 2026-11-21 Build: one Linux arm64 binary for ARMv8.0 and up, picking LSE at runtime
+db2b2912f 2026-10-28 GS: Fuse NOP-padded ST/RGBAQ/XYZ2 triangle strips
+940d2a666 2026-11-10 GS: Fuse {RGBAQ, XYZF2} packed tags in the vertex kernel
+f3548ac36 2026-11-21 tests: the NOP-padded {ST, RGBAQ, XYZ2} triple under a moving environment and at a draw start
+95fad86ec 2026-11-21 tests: the {RGBAQ, XYZF2} pair through Transfer, draw buffering, the mid-record resume and a draw start
+96924a3cd 2026-11-21 GS: the fused-layout comments name the layouts and counts that are there now
+c100d94bf 2026-11-21 EE arm64: reduce JIT block-index insertion stalls
+b1a7723d3 2026-11-21 arm64: BlockPageIndex header carries the ARMSX2 Contributors copyright line
+6a149991b 2026-11-21 arm64: FindByHostPc's comment says again that the walk only reads, takes no locks and allocates nothing
+f65a3d6c7 2026-11-21 arm64: the IOP recompiler uses the per-page block index
+06c0ce2d6 2026-11-11 GS/Vulkan: open render passes over their draws on PanVK with a Bifrost GPU
+b5661af31 2026-11-13 GS/Vulkan: keep game depth without stencil on PanVK with a Bifrost GPU
+745730009 2026-11-13 GS: DATE without a depth buffer reads the target on PanVK with a Bifrost GPU
+7e4a39756 2026-11-13 GS: keep stencil-one DATE on a temporary when its primitives overlap
+62d7df759 2026-11-13 GS/Vulkan: neither load nor store a stencil-one temporary on PanVK with a Bifrost GPU
+06635da51 2026-11-21 gsrunner: -panvk-bifrost puts PanVK's Bifrost paths on any Vulkan device
+01bd9189b 2026-11-21 arm64: drop the blank line at the end of BaseblockEx-arm64.h
+00c63a3b5 2026-11-21 Android: drop a trigger's duplicate key event whenever its axis moves (#674)
+4dc313138 2026-11-21 Android: queue settings applies on the CPU thread instead of waiting for them
+676b08a10 2026-11-21 Android: remove the live GS apply queue, which nothing calls
+cd0d946f4 2026-11-21 eerunner: --nodisc boots with the tray empty and loads the savestate
+31e297b41 2026-11-21 eerunner: --dump-config loads --savestate first
+c9444b5bb 2026-11-21 eerunner: --gamedb runs a no-disc savestate under a game's serial and CRC
+f82490636 2026-11-21 Comments: drop pointers to notes that are not in this tree
+915b56197 2026-11-21 GS/Vulkan: run program off on Qualcomm's driver
+8909645d5 2026-11-21 GameDB: VU1 clamp mode Extra for Tales of Destiny
+c9b6e89f3 2026-11-21 CI: build the iOS IPA on the Xcode 27 runner
+8012b1168 2026-11-22 iOS: stop three background flags rewriting themselves at launch
+b1bcab38b 2026-11-22 iOS: move the types and ranges out of SettingsStore.swift
+dcebf6536 2026-11-22 iOS: make the setting descriptors static tables in their domain files
+c5c1cb1a3 2026-11-22 iOS: move the appearance preferences into SettingsStore.Appearance
+4aa4a16f5 2026-11-22 iOS: move the controller settings into SettingsStore.Controller
+ce807abc1 2026-11-22 iOS: move the DEV9 settings into SettingsStore.Network
+f37caa0d4 2026-11-22 iOS: stop SettingsStore's init from starting GameSession
+0868e3297 2026-11-22 Linux arm64: detect host page geometry at runtime
+538296d37 2026-11-22 tests: drop host_page_test, its tests already run in common_test and recompiler_tests
+76342f4f4 2026-11-22 CI: stop passing a host page size to the Linux arm64 builds
+c9979041a 2026-11-22 Linux arm64: pad shared structures to 128 bytes, warn only on a smaller line
+03ed8b4bf 2026-11-22 CI: one Linux arm64 AppImage instead of a 4K and a 16K one
+06283d680 2026-11-22 Android: native DualShock 3 button pressure over USB
+9b5f79a9b 2026-11-22 Android: keep a DualShock 3 button pressed while its pressure reads 0
+8750ad911 2026-11-22 Android: rumble for a DualShock 3 under the USB takeover
+926bdd2a2 2026-11-22 Android: drop unchanged USB pad reports on the reader thread
+637033761 2026-11-22 Android: describe what applyPadButton does with p_range
+a51753f6b 2026-11-22 Android: read the host page size at load time
+715d04045 2026-11-22 Android: build and ship one core library, libemucore.so
+6db718262 2026-11-22 libretro CI: drop the Android page size argument
+116d12036 2026-11-22 EE: charge NOP its table entry in the recompiler
+800ae4102 2026-11-22 EE: charge the integer ALU ops, shifts, LUI, SLT and NOP 1 cycle, as the console takes
+7f6b0ac5e 2026-11-22 EE: charge MFHI, MFLO, MTHI, MTLO and the SA moves 1 cycle, as the console takes
+efbec03fe 2026-11-22 EE: charge loads 1 cycle, as the console takes
+46d1dd681 2026-11-22 EE: charge stores 1 cycle, as the console takes
+6fd064a42 2026-11-22 EE: charge MOVZ and MOVN 1 cycle
+5135da217 2026-11-23 iOS: declare the shared notification names once
+c6be92239 2026-11-23 iOS: type the per-game settings dictionary keys
+f4115d041 2026-11-23 iOS: type the RetroAchievements state keys
+ebeaf26db 2026-11-23 iOS: type the game library dictionary keys
+22c8b60e4 2026-11-23 iOS: declare the menu sound names once
+f57be494f 2026-11-23 iOS: test that shared names are declared once
+747f71bab 2026-11-22 iOS: drop the duplicate upscale write in dynamic resolution
+fc8d688d4 2026-11-23 iOS: keep the DEV9 hosts in SettingsStore.Network
+60ba84da7 2026-11-23 iOS: push the haptics setting to the rumble path
+c5952b955 2026-11-23 iOS: read the RetroAchievements keys through SettingsStore
+56540b670 2026-11-23 iOS: make the dynamic thumbstick settings a SettingsStore sub-store
+b9f1cbb99 2026-11-23 iOS: read the boot and logging keys through SettingsStore
+0c9e132ed 2026-11-23 iOS: enable cheats through SettingsStore
+805bbc4e2 2026-11-23 iOS: put the pad preset and skin library stores on the main actor
+dcb303f62 2026-11-23 iOS: put PadLayoutStore on the main actor
+95e0b3221 2026-11-23 iOS: drop @unchecked Sendable from the controller image cache
+2f40cda80 2026-11-23 iOS: type NumberRowActivity's closure for the main actor
+937cde0ab 2026-11-23 iOS: put ExternalGameLibrary on the main actor
+1b5917dda 2026-11-23 iOS: put EmulatorBridge on the main actor
+871fe1fb3 2026-11-22 microVU: keep the program cache in a few large blocks, bounded by the RAM cap
+52cd8ec74 2026-11-23 EE: charge SYNC.P 5 cycles, as the console takes
+8fa786ee7 2026-11-23 EE rec: do not charge a cycle the interpreter does not after ERET, SYSCALL and EI
+bf91ad623 2026-11-23 EE: charge ERET 6 cycles, as the console takes
+25b7a70b8 2026-11-23 EE: charge taking an exception 9 cycles, as the console takes
+bc0d4bc6b 2026-11-23 EE: charge a register jump right after the load of its register 3 cycles, as the console takes
+965cbb147 2026-10-04 GS:MTL: Use uvec4 for color vertex input.
+61d243a83 2026-11-20 GS:MTL: Fix depth workaround for alpha second pass
+c5567b981 2026-11-23 iOS: take patches.zip from PCSX2's pcsx2_patches release
+7a2701af8 2026-11-23 macOS: port PCSX2's Xcode 27 dependency build fix
+dd3c0952b 2026-11-23 macOS: download patches.zip from PCSX2's pcsx2_patches
+3863266aa 2026-11-23 microVU: take a block's first branch-NOP decision from the entry state
+e7d63f185 2026-11-23 microVU: end a T-bit branch at its target from a cleared IR slot
+4f4dede44 2026-11-23 Tests: pin that the flag pass reads only words the program compiled
+fdf31920a 2026-11-23 microVU: wrap a delay-slot branch's continuation at the top of micro memory
+ee063a5fd 2026-11-23 microVU: compare the compiled bits of IbitHack immediate words
+494f7296f 2026-11-23 microVU: keep IbitHack kept-bit words inside the program's ranges
+41a3dffcc 2026-11-23 microVU: end every T/D-bit program from a cleared IR slot
+2f8f90de6 2026-11-23 VIF: clear the wrapped part of a split MPG upload
+5ce203e0b 2026-11-23 microVU: link BAL and JALR past the top of micro memory unwrapped
+c7affe468 2026-11-23 VU1 interpreter: wrap TPC when a program stops after the last pair
+52b9fd71f 2026-11-23 Revert "EE: charge a register jump right after the load of its register 3 cycles"
+8bfff18cd 2026-11-23 GS:MTL: Use the PrimID test in the alpha second pass too
+3485228a3 2026-11-23 EE: a two-issue path model of what the R5900 takes to run a path
+606889c44 2026-11-23 EE: charge by the issue model in both engines
+73583d015 2026-11-23 EE: drop the opcode table's cycle column
+f6472ca47 2026-11-23 EE: a test hook that scales every charge in both engines
+2a51856f6 2026-11-23 EE: name the issue model in the MSVC project
+dcbf27a28 2026-11-23 EE rec: a COP branch not taken after a swapped delay slot charges its path
+c5688a5fe 2026-11-23 Core: drop the macOS half of MacOSStubs that no target compiles
+ab023a882 2026-11-24 CMake: fix the stub note left stale by the iOS runtime move
+8d4befe89 2026-11-23 Apple: describe MacOSStubs as the embedded stubs it is
+b3059c60b 2026-11-23 Darwin: say why the iOS mouse hooks are stubs and label their guard
+bd4481a14 2026-11-23 iOS: delete the OSD flag writer nothing calls
+84e9ea356 2026-11-23 iOS: load startup settings under the settings lock
+236261869 2026-11-23 iOS: stop rewriting the settings file on every boot
+49105b6b4 2026-11-23 iOS: catch an SDL init failure at scene connect
+224a9bd03 2026-11-24 iOS: apply startup settings on the CPU thread
+63f2967bf 2026-11-23 iOS: cut SceneDelegate comments to the style limits
+8e0b25af2 2026-11-23 iOS: stop the DNS host delete from indexing a removed row
+cdcd6f568 2026-11-23 iOS: remove deleted DNS host sections from the INI
+02977588b 2026-11-24 iOS: repeat held arrow keys the way a held d-pad repeats
+315f64c9f 2026-11-24 iOS: open documents through the content-type picker
+5b0c796ec 2026-11-23 iOS: build the video poster asset with AVURLAsset
+0673f217a 2026-11-24 iOS: take the inactive video frame from a video output
+cfc406d22 2026-11-23 iOS: trim two VideoBackgroundView comments to the style limits
+28a33f4cc 2026-11-23 iOS: compare the serial byte unsigned in CleanSerial
+25448b0f3 2026-11-23 iOS: pass the snapshot bitmap info as one CGBitmapInfo
+f3601c02e 2026-11-23 iOS: import Combine where the HUD mirror uses Timer.publish
+ce89ca783 2026-11-23 iOS: drop an await on a synchronous picker property
+0b0aca048 2026-11-23 iOS: discard the Set results inside the shader row transactions
+1834ab153 2026-11-23 iOS: make the OrbitKeys binding setter main-actor
+a1709b224 2026-11-23 iOS: cut PadLayoutPresetStore comments to the style limits
+5438e642c 2026-11-23 iOS: cut DynamicThumbstickControls comments to the style limits
+76d09e7f3 2026-11-23 iOS: cut PadLayoutEditView comments to the style limits
+f0df47bb6 2026-11-23 iOS: cut SkinInstaller comments to the style limits
+9db36a6f0 2026-11-23 iOS: cut SkinManifestV2 comments to the style limits
+d8b8223e1 2026-11-23 iOS: cut VPadSkinLibraryStore comments to the style limits
+81a03a213 2026-11-23 iOS: cut VirtualControllerView comments to the style limits
+63d10a4e5 2026-11-23 iOS: cut NumberRow comments to the style limits
+ff165b573 2026-11-23 iOS: cut RootView comments to the style limits
+f8921c1c0 2026-11-23 iOS: cut DynamicBackgroundPresentation comments to the style limits
+e9b87f5ad 2026-11-23 iOS: cut QuickMenuView comments to the style limits
+8083431bd 2026-11-23 iOS: cut ControllerAccessibilityNavigation comments to the style limits
+27dd96c07 2026-11-23 iOS: cut ControllerGameContextMenu comments to the style limits
+d6fafbdbc 2026-11-23 iOS: cut DynamicParticleOverlay comments to the style limits
+cc66802cd 2026-11-23 iOS: cut SavedPaletteColor comments to the style limits
+936542f3d 2026-11-24 iOS: load the startup settings once, not on every scene connect
+b163fcc1c 2026-11-24 iOS: keep the game view when the scene reconnects
+fe613cad4 2026-11-24 iOS: register the VM observers once, not on every scene connect
+c85c9cd8a 2026-11-24 iOS: press the ringed alert button with Return or space
+b2a625ca5 2026-11-24 iOS: normalize Swift indentation to four spaces
+c1aaf52e2 2026-11-23 Tests: VU1 micro-memory addresses at the wrap
+df1976455 2026-11-23 microVU: VU1 code takes its micro-memory addresses from a root
+6085d2e2a 2026-11-23 microVU: VU1 code reaches its blocks and its links out of a chunk through placement slots
+35952a10c 2026-11-23 microVU: keep compiled VU1 chunks by what the compiler read, and install them instead of compiling again
+2e2bf736a 2026-11-23 Tests: compare BAL and JALR link values and TPC whole in the chunk store and reload tests
+5b1022828 2026-11-23 microVU: a VU1 JR or JALR takes its block from the placement's slot
+3f847c4ad 2026-11-23 VU AOT: a routine's regions are built once and shared by every copy
+f8802426a 2026-11-23 VU AOT: the tier-up log line gives the routine's jump entries too
+da3491f63 2026-11-23 VU AOT: delete the sidecar format
+11ca95681 2026-11-23 VU AOT: close four holes in the tier's bookkeeping of a routine's copies
+8e49eff55 2026-11-23 VU AOT: a finished job waits for a copy that needs it, and the jump path does not ask again at once
+334ae3ab1 2026-11-23 microVU: placed copies of a VU1 chunk share the jump tables of its code
+70e7b233e 2026-11-23 Tests: run the T-bit end tests on VU1 as well as VU0
+9dd2c6e1f 2026-11-23 VU1 chunk store: tests for IbitHack reads across the top and below the root
+10f591b81 2026-11-23 microVU: VU1 IbitHack immediates load from the placement's micro memory
+80c95edfc 2026-11-23 microVU: IbitHack Imm11 of LQ, SQ, ILW and ISW in one sbfx
+0c6b0f7ac 2026-11-23 VU AOT: count a compiling dispatch with the state it searched with
+f36a4d120 2026-11-23 VU AOT: a tier-up job scans its micro image for sticky readers
+c99e2e32a 2026-11-23 microVU: reset when the programs and their blocks hold 96 MiB
+5f88d374f 2026-11-23 VU1 chunk store: keep the 16 plain bodies of a root used last
+63b3ada1f 2026-11-23 Tests: the VU AOT tier's job and tripwire bookkeeping of a routine's copies
+97e425c10 2026-11-23 VU AOT: delete the live tier's body hook
+321ddf76c 2026-11-23 microVU: delete the VU1 lookup shift test hook
+6dee5817f 2026-11-23 VU1 chunk store: delete the retire path for a change of options
+59dcc013a 2026-11-23 VU AOT: a job always takes the port's first pass of its root
+c91ea4289 2026-11-23 VU1 chunk store: the skipped count includes the compiles of bail targets
+2228ebaaa 2026-11-23 VU1 chunk store: keep its bodies in the program cache's pack
+9827c101d 2026-11-23 VU1: the chunk store's pack replaces program images
+a6786a2bb 2026-11-23 VU AOT: the tier's state goes in the chunk store's pack, and sidecar records go
+90303b03f 2026-11-23 VU1 chunk store: print its counters at each reset, and count the first tiered placement since the reset
+5a185abfd 2026-11-23 VU1 chunk store: a routine brings back the 16 plain bodies used last
+49a1871c9 2026-11-23 VU1 chunk store: only a copy whose tiered body cannot be placed asks at its first run
+f8180760f 2026-11-23 VU1 chunk store: a routine brings back as many of the tier's bodies as a head keeps
+ecd04b691 2026-11-23 VU AOT: a tiered body taken in at a copy leaves its root's job for a copy outside it
+68ef54e03 2026-11-23 VU AOT: a routine's finished jobs wait for their own copies
+225e0fc1d 2026-11-24 VU AOT: a routine keeps up to 32 tiered bodies
+1b7e6c9b2 2026-11-24 VU1 chunk store: a lookup that installs a body writes no log line
+6346cc27f 2026-11-24 microVU: the program memory bound is 192 MiB
+399c17ed4 2026-11-24 Android: regenerate the PGO profile on the source with the VU1 chunk store and the EE two-issue timing model
+1e0baabf5 2026-11-24 Translations: the MaliSX2 driver notice in all 19 languages
+61a4b2b2f 2026-11-24 iOS: skip the indentation commit in git blame
+170ba0058 2026-11-24 Adreno 8xx on Turnip takes the declared feedback loop with the per-draw barriers
+48f7ba84e 2026-11-24 Android: offer our Turnip pack on the Adreno 8xx parts its device table lists
+1e686c1f7 2026-11-25 iOS: per-class pad layouts with opacity and a book slot
+223915555 2026-11-25 iOS: touch pad editor with drop cards, controller and VoiceOver
+06947af44 2026-11-25 iOS: floating sticks in the pad layout
+0cbf8a86a 2026-11-25 iOS: drop the old pad layout editor
+f9dd73788 2026-11-25 iOS: move the D-pad and face buttons as one in the pad editor
+c477a22b6 2026-11-25 iOS: L3 and R3 buttons in the pad layout
+6c3442a75 2026-11-24 Embedded resources: the compiled-in copy wins over the resources folder
+b1b311af7 2026-11-24 Android: compile the GS shaders and the GameDB into the core
+8bf12a1a4 2026-11-25 iOS: bump to 2.6.1
+422500e61 2026-11-25 COP2: a VU0 sync runs VU0 to the EE's clock, never past it
+d4fe08fae 2026-11-25 CI: the nightly publishes when GitHub finds no macOS runner

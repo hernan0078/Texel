@@ -1,0 +1,30 @@
+Texel: log where a game ends itself (svcExitProcess, ISelfController.Exit), with the calling thread and its guest stack trace.
+
+diff --git a/src/Ryujinx.HLE/HOS/Kernel/SupervisorCall/Syscall.cs b/src/Ryujinx.HLE/HOS/Kernel/SupervisorCall/Syscall.cs
+index a58dd24..d4ea8db 100644
+--- a/src/Ryujinx.HLE/HOS/Kernel/SupervisorCall/Syscall.cs
++++ b/src/Ryujinx.HLE/HOS/Kernel/SupervisorCall/Syscall.cs
+@@ -1785,6 +1785,10 @@ namespace Ryujinx.HLE.HOS.Kernel.SupervisorCall
+         [Svc(7)]
+         public void ExitProcess()
+         {
++            // Texel: say where a game ends itself, for games that quit without an error.
++            KThread exiting = KernelStatic.GetCurrentThread();
++            Logger.Warning?.Print(LogClass.KernelSvc, $"Guest called ExitProcess (thread {exiting?.GetThreadName()}, PC 0x{exiting?.Context.Pc:X}, LR 0x{exiting?.Context.GetX(30):X}).");
++            exiting?.PrintGuestStackTrace();
+             KernelStatic.GetCurrentProcess().TerminateCurrentProcess();
+         }
+ 
+diff --git a/src/Ryujinx.HLE/HOS/Services/Am/AppletAE/AllSystemAppletProxiesService/SystemAppletProxy/ISelfController.cs b/src/Ryujinx.HLE/HOS/Services/Am/AppletAE/AllSystemAppletProxiesService/SystemAppletProxy/ISelfController.cs
+index e43dc09..8243a5e 100644
+--- a/src/Ryujinx.HLE/HOS/Services/Am/AppletAE/AllSystemAppletProxiesService/SystemAppletProxy/ISelfController.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Am/AppletAE/AllSystemAppletProxiesService/SystemAppletProxy/ISelfController.cs
+@@ -53,6 +53,8 @@ namespace Ryujinx.HLE.HOS.Services.Am.AppletAE.AllSystemAppletProxiesService.Sys
+         public ResultCode Exit(ServiceCtx context)
+         {
+             // The foreground runner tears down the application after this IPC call.
++            Logger.Warning?.Print(LogClass.ServiceAm, "Guest called ISelfController.Exit: the game ends itself.");
++            context.Thread?.PrintGuestStackTrace();
+             if (context.Device.System.KernelContext.Processes.TryGetValue(_pid, out var application))
+             {
+                 application.SelfExitRequested = true;

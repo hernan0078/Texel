@@ -1,0 +1,28 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6ae52d8..6821972 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -341,6 +341,11 @@ else()
+         # https://github.com/unicorn-engine/unicorn/issues/1917
+         set (EXTRA_CFLAGS "${EXTRA_CFLAGS} -isysroot ${CMAKE_OSX_SYSROOT} ")
+     endif()
++    if(APPLE AND CMAKE_C_COMPILER_TARGET)
++        # The configure probes also link small programs. With only an iOS sysroot,
++        # Apple Clang tries to link them for macOS and disables working CPU features.
++        string(APPEND EXTRA_CFLAGS " -target ${CMAKE_C_COMPILER_TARGET}")
++    endif()
+ 
+     set(TARGET_LIST "--target-list=")
+     if(UNICORN_HAS_X86)
+@@ -387,7 +392,11 @@ else()
+         ${EXTRA_CFLAGS}
+         ${TARGET_LIST}
+         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
++        RESULT_VARIABLE UC_CONFIGURE_RESULT
+     )
++    if(NOT UC_CONFIGURE_RESULT EQUAL 0)
++        message(FATAL_ERROR "QEMU configure failed; see ${CMAKE_BINARY_DIR}/config.log")
++    endif()
+     execute_process(COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/qemu/scripts/create_config
+         INPUT_FILE ${CMAKE_BINARY_DIR}/config-host.mak
+         OUTPUT_FILE ${CMAKE_BINARY_DIR}/config-host.h

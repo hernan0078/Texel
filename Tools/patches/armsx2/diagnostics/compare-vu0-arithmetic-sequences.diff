@@ -1,0 +1,268 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 5668edb..b6191fa 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -2359,6 +2359,7 @@ namespace InterpreterComparison
+ 	}
+ 	static void Select(bool candidate)
+ 	{
++		if (std::getenv("TEXEL_COMPARE_VU0_SEQUENCES")) { NoJITImprovements::SetVu0Sequences(candidate); return; }
+ 		if (CompareIOP())
+ 			IopIdleLoop::SetGameEnabled(candidate);
+ 		else if (CompareEE())
+diff --git a/pcsx2/EEVu0Sequences.h b/pcsx2/EEVu0Sequences.h
+new file mode 100644
+index 0000000..db4e823
+--- /dev/null
++++ b/pcsx2/EEVu0Sequences.h
+@@ -0,0 +1,41 @@
++// SPDX-License-Identifier: GPL-3.0+
++#pragma once
++#include "common/Pcsx2Types.h"
++
++namespace EEVu0Sequences
++{
++	enum class Shape : u8 { None, Matrix, MultiplyAdd, Add, Convert };
++	static inline u32 Macro(u32 word)
++	{
++		if ((word >> 25) != 0x25)
++			return 0xff;
++		const u32 fn = word & 63;
++		return fn < 60 ? fn : 60 + (((word >> 4) & 0x7c) | (word & 3));
++	}
++	static inline Shape Match(const u32* words, u32 count)
++	{
++		if (count < 2)
++			return Shape::None;
++		// Indices follow Int_COP2SPECIAL1PrintTable and Int_COP2SPECIAL2PrintTable.
++		enum : u32 { AddY=1, AddZ=2, MaddW=11, Mul=42, MaddaY=69, MaddaZ=70, Ftoi0=80, MulaX=84 };
++		switch (Macro(words[0]))
++		{
++			case MulaX:
++				if (count >= 4 && Macro(words[1])==MaddaY && Macro(words[2])==MaddaZ && Macro(words[3])==MaddW)
++					return Shape::Matrix;
++				break;
++			case Mul:
++				if (count >= 3 && Macro(words[1])==AddY && Macro(words[2])==AddZ)
++					return Shape::MultiplyAdd;
++				break;
++			case AddY:
++				if (Macro(words[1])==AddZ) return Shape::Add;
++				break;
++			case Ftoi0:
++				if (Macro(words[1])==Ftoi0) return Shape::Convert;
++				break;
++		}
++		return Shape::None;
++	}
++	unsigned Run(Shape shape, u32 pc, const u32* words, u32 charge, u32& cycles);
++}
+diff --git a/pcsx2/EEWordFetch.inl b/pcsx2/EEWordFetch.inl
+index 89342d2..ce7c5e0 100644
+--- a/pcsx2/EEWordFetch.inl
++++ b/pcsx2/EEWordFetch.inl
+@@ -1,8 +1,12 @@
+ // SPDX-License-Identifier: GPL-3.0+
+ 
++#include "EEVu0Sequences.h"
++
+ namespace NoJITImprovements
+ {
+ 	static std::atomic_bool word_fetch_enabled{false};
++	static std::atomic_bool useVu0Sequences{false};
++	void SetVu0Sequences(bool enabled) { useVu0Sequences.store(enabled, std::memory_order_relaxed); }
+ 
+ 	void SetWordFetchGameEnabled(bool enabled)
+ 	{
+@@ -56,8 +60,9 @@ namespace NoJITImprovements
+ 		return cpuRegs.pc == address + sizeof(u32);
+ 	}
+ 
++	template <bool WithVu0 = false>
+ 	static __fi void RunWordCheckedBlock(u32 pc, u32 count, const u32* words,
+-		const R5900::OPCODE* const* opcodes, bool hasDelay)
++		const R5900::OPCODE* const* opcodes, bool hasDelay, u32 starts = 0)
+ 	{
+ 		if (cpuRegs.pc != pc)
+ 			return;
+@@ -67,6 +72,15 @@ namespace NoJITImprovements
+ 		const u32 ordinary = count - static_cast<unsigned>(hasDelay);
+ 		for (u32 i = 0; i < ordinary; ++i)
+ 		{
++			if constexpr (WithVu0)
++			{
++				if (starts & (1u << i))
++				{
++					const auto shape = EEVu0Sequences::Match(words+i, ordinary-i);
++					const u32 ran = EEVu0Sequences::Run(shape,pc+4*i,words+i,cycleScale*opcodes[i]->cycles,cpuBlockCycles);
++					if (ran) { i += ran-1; continue; }
++				}
++			}
+ 			if (!RunFetchedWord<false>(pc, pc + i * sizeof(u32), words + i, opcodes + i, cycleScale))
+ 				return;
+ 		}
+diff --git a/pcsx2/Interpreter.cpp b/pcsx2/Interpreter.cpp
+index 34200e3..9556f7d 100644
+--- a/pcsx2/Interpreter.cpp
++++ b/pcsx2/Interpreter.cpp
+@@ -766,7 +766,9 @@ static void intExecute()
+ 				const u32 pc = cpuRegs.pc;
+ 				s_cachedDelayPc = 0xFFFFFFFFu;
+ 				const bool word_fetch = NoJITImprovements::word_fetch_enabled.load(std::memory_order_relaxed);
+-				if (!NoJITImprovements::GetEEBlock(pc, count, code, opcodes, memory, has_delay_slot, word_fetch) || !memory)
++				u32 vu0_starts = 0;
++				const bool grouped = word_fetch && NoJITImprovements::useVu0Sequences.load(std::memory_order_relaxed);
++				if (!NoJITImprovements::GetEEBlock(pc, count, code, opcodes, memory, has_delay_slot, word_fetch, grouped ? &vu0_starts : nullptr) || !memory)
+ 				{
+ 					execI();
+ 					continue;
+@@ -775,7 +777,10 @@ static void intExecute()
+ 					continue;
+ 				if (word_fetch)
+ 				{
+-					NoJITImprovements::RunWordCheckedBlock(pc, count, code, opcodes, has_delay_slot);
++					if (vu0_starts)
++						NoJITImprovements::RunWordCheckedBlock<true>(pc, count, code, opcodes, has_delay_slot, vu0_starts);
++					else
++						NoJITImprovements::RunWordCheckedBlock(pc, count, code, opcodes, has_delay_slot);
+ 					continue;
+ 				}
+ 				// Texel: the block runs here so execCachedI inlines (one indirect call per instruction
+diff --git a/pcsx2/VUops.cpp b/pcsx2/VUops.cpp
+index 03981b7..64918dd 100644
+--- a/pcsx2/VUops.cpp
++++ b/pcsx2/VUops.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "Common.h"
+ #include "VUops.h"
++#include "EEVu0Sequences.h"
++#include "vtlb.h"
+ #include "VU1Pipeline.h"
+ #include "GS.h"
+ #include "Gif_Unit.h"
+@@ -4504,6 +4506,53 @@ static __fi void SYNCMSFLAGS()
+ 	VU0.VI[REG_MAC_FLAG].UL = VU0.macflag;
+ }
+ 
++
++namespace EEVu0Sequences
++{
++	template <void (*Operation)(VURegs*), bool Sync = true>
++	static __fi bool Step(u32 address, u32 expected, u32 charge, u32& cycles)
++	{
++		if (cpuRegs.pc != address || (VU0.VI[REG_VPU_STAT].UL & 1))
++			return false;
++		using namespace vtlb_private;
++		const auto mapping = vtlbdata.vmap[address >> VTLB_PAGE_BITS];
++		if (mapping.isHandler(address) || *reinterpret_cast<const u32*>(mapping.assumePtr(address)) != expected)
++			return false;
++		cpuRegs.pc = address + 4;
++		cpuRegs.code = VU0.code = expected;
++		cycles += charge;
++		Operation(&VU0);
++		if constexpr (Sync)
++			SYNCMSFLAGS();
++		return true;
++	}
++	unsigned Run(Shape shape, u32 pc, const u32* words, u32 charge, u32& cycles)
++	{
++		// A busy VU0 can advance guest time. In that case Step hands the next
++		// instruction back to COP2_SPECIAL, which waits for the microprogram.
++		switch (shape)
++		{
++			case Shape::Matrix:
++				if (!Step<_vuMULAx>(pc,words[0],charge,cycles)) return 0;
++				if (!Step<_vuMADDAy>(pc+4,words[1],charge,cycles)) return 1;
++				if (!Step<_vuMADDAz>(pc+8,words[2],charge,cycles)) return 2;
++				return 3 + Step<_vuMADDw>(pc+12,words[3],charge,cycles);
++			case Shape::MultiplyAdd:
++				if (!Step<_vuMUL>(pc,words[0],charge,cycles)) return 0;
++				if (!Step<_vuADDy>(pc+4,words[1],charge,cycles)) return 1;
++				return 2 + Step<_vuADDz>(pc+8,words[2],charge,cycles);
++			case Shape::Add:
++				if (!Step<_vuADDy>(pc,words[0],charge,cycles)) return 0;
++				return 1 + Step<_vuADDz>(pc+4,words[1],charge,cycles);
++			case Shape::Convert:
++				if (!Step<_vuFTOI0,false>(pc,words[0],charge,cycles)) return 0;
++				return 1 + Step<_vuFTOI0,false>(pc+4,words[1],charge,cycles);
++			default:
++				return 0;
++		}
++	}
++}
++
+ static __fi void SYNCCLIPFLAG()
+ {
+ 	VU0.VI[REG_CLIP_FLAG].UL = VU0.clipflag;
+diff --git a/pcsx2/no-jit-improvements.cpp b/pcsx2/no-jit-improvements.cpp
+index 791b0ff..41e68c1 100644
+--- a/pcsx2/no-jit-improvements.cpp
++++ b/pcsx2/no-jit-improvements.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-3.0+
+ 
+ #include "no-jit-improvements.h"
++#include "EEVu0Sequences.h"
+ 
+ #include "Config.h"
+ #include "R5900OpcodeTables.h"
+@@ -25,6 +26,7 @@ namespace NoJITImprovements
+ 		{
+ 			u32 start_pc = INVALID_PC;
+ 			u8 instruction_count = 0;
++			u32 vu0_starts = 0;
+ 			// Texel: the branch delay slot after the last instruction, kept at index instruction_count.
+ 			bool has_delay_slot = false;
+ 			std::array<u32, BLOCK_INSTRUCTION_CAPACITY + 1> code{};
+@@ -113,6 +115,12 @@ namespace NoJITImprovements
+ 
+ 			// Publish the key last so a partially rebuilt slot is never treated
+ 			// as a valid hit if execution is interrupted by a VM exit.
++			block.vu0_starts = 0;
++			for (u32 i = 0; i + 1 < block.instruction_count; ++i)
++			{
++				if (EEVu0Sequences::Match(block.code.data()+i, block.instruction_count-i) != EEVu0Sequences::Shape::None)
++					block.vu0_starts |= 1u << i;
++			}
+ 			block.start_pc = pc;
+ 			return true;
+ 		}
+@@ -153,7 +161,7 @@ namespace NoJITImprovements
+ 		return true;
+ 	}
+ 
+-	bool GetEEBlock(u32 pc, u32& count, const u32*& code, const R5900::OPCODE* const*& opcodes, const u32*& memory, bool& has_delay_slot, bool check_at_fetch)
++	bool GetEEBlock(u32 pc, u32& count, const u32*& code, const R5900::OPCODE* const*& opcodes, const u32*& memory, bool& has_delay_slot, bool check_at_fetch, u32* vu0_starts)
+ 	{
+ 		if (!IsCacheEnabled() || (check_at_fetch && (pc & 3)))
+ 			return false;
+@@ -172,6 +180,7 @@ namespace NoJITImprovements
+ 			const auto vmv = vtlbdata.vmap[pc >> VTLB_PAGE_BITS];
+ 			memory = vmv.isHandler(pc) ? nullptr : reinterpret_cast<const u32*>(vmv.assumePtr(pc));
+ 		}
++		if (vu0_starts) *vu0_starts = block.vu0_starts;
+ 		opcodes = block.opcodes.data();
+ 		return true;
+ 	}
+diff --git a/pcsx2/no-jit-improvements.h b/pcsx2/no-jit-improvements.h
+index f0484cd..946e2a8 100644
+--- a/pcsx2/no-jit-improvements.h
++++ b/pcsx2/no-jit-improvements.h
+@@ -12,6 +12,7 @@ namespace R5900
+ 
+ namespace NoJITImprovements
+ {
++	void SetVu0Sequences(bool enabled);
+ 	using ExecuteInstruction = bool (*)(u32 pc, u32 code, const R5900::OPCODE& opcode);
+ 
+ 	// Executes a validated block of predecoded EE interpreter instructions.
+@@ -20,7 +21,7 @@ namespace NoJITImprovements
+ 
+ 	// Texel: the validated block for pc, or false when it cannot be cached. The caller runs the
+ 	// instructions itself, which lets the per-instruction step be inlined.
+-	bool GetEEBlock(u32 pc, u32& count, const u32*& code, const R5900::OPCODE* const*& opcodes, const u32*& memory, bool& has_delay_slot, bool check_at_fetch = false);
++	bool GetEEBlock(u32 pc, u32& count, const u32*& code, const R5900::OPCODE* const*& opcodes, const u32*& memory, bool& has_delay_slot, bool check_at_fetch = false, u32* vu0_starts = nullptr);
+ 
+ 	// Select fetching each instruction from the active mapping for validated games.
+ 	void SetWordFetchGameEnabled(bool enabled);

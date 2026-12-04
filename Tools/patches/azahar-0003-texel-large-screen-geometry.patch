@@ -1,0 +1,49 @@
+diff --git a/src/citra_libretro/emu_window/libretro_window.cpp b/src/citra_libretro/emu_window/libretro_window.cpp
+index 307e14a..8958236 100644
+--- a/src/citra_libretro/emu_window/libretro_window.cpp
++++ b/src/citra_libretro/emu_window/libretro_window.cpp
+@@ -2,6 +2,9 @@
+ // Licensed under GPLv2 or any later version
+ // Refer to the misc/licenses/gplv2.txt file included.
+ 
++#include <algorithm>
++#include <cmath>
++
+ #ifdef ENABLE_OPENGL
+ #include <glad/glad.h>
+ #endif
+@@ -255,25 +258,16 @@ LayoutGeometry ComputeLayoutGeometry() {
+         baseX *= scaling;
+         baseY *= scaling;
+         break;
+-    case Settings::LayoutOption::LargeScreen:
+-        if (swapped) { // Bottom screen biggest
+-            baseX = Core::kScreenBottomWidth + Core::kScreenTopWidth / 4;
+-            baseY = Core::kScreenBottomHeight;
+-        } else { // Top screen biggest
+-            baseX = Core::kScreenTopWidth + Core::kScreenBottomWidth / 4;
+-            baseY = Core::kScreenTopHeight;
+-        }
+-
+-        if (scaling < 4) {
+-            // Unfortunately, to get this aspect ratio correct (and have non-blurry 1x scaling),
+-            //  we have to have a pretty large buffer for the minimum ratio.
+-            baseX *= 4;
+-            baseY *= 4;
+-        } else {
+-            baseX *= scaling;
+-            baseY *= scaling;
+-        }
++    case Settings::LayoutOption::LargeScreen: {
++        const float proportion = Settings::values.large_screen_proportion.GetValue();
++        const unsigned large_width = swapped ? Core::kScreenBottomWidth : Core::kScreenTopWidth;
++        const unsigned small_width = swapped ? Core::kScreenTopWidth : Core::kScreenBottomWidth;
++        // Keep the smaller screen at least native size and give the compositor its requested aspect.
++        const float output_scale = std::max(scaling, std::ceil(proportion));
++        baseX = static_cast<unsigned>(std::lround((large_width + small_width / proportion) * output_scale));
++        baseY = static_cast<unsigned>((swapped ? Core::kScreenBottomHeight : Core::kScreenTopHeight) * output_scale);
+         break;
++    }
+     case Settings::LayoutOption::SideScreen:
+         baseX = Core::kScreenBottomWidth + Core::kScreenTopWidth;
+         baseY = Core::kScreenTopHeight;

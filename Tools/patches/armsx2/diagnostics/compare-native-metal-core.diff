@@ -1,0 +1,165 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index fd36301..836348a 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -340,11 +340,31 @@ void Host::EndTextInput()
+ {
+ }
+ 
++// The test frontend owns the layer until the VM and GS threads have stopped.
++static std::atomic<void*> texel_metal_layer{nullptr};
++extern "C" RETRO_API void texel_ps2_set_direct_layer(void* layer)
++{
++	texel_metal_layer.store(layer, std::memory_order_release);
++}
++extern "C" RETRO_API void* texel_ps2_get_direct_layer()
++{
++	return texel_metal_layer.load(std::memory_order_acquire);
++}
++
+ static std::optional<WindowInfo> BuildLibretroWindowInfo()
+ {
+ 	// M1: no surface at all — the Null renderer is the only allowed provider.
+ 	// M2 will return a WindowInfo describing the negotiated Vulkan context.
+ 	WindowInfo wi;
++	if (void* layer = texel_ps2_get_direct_layer())
++	{
++		wi.type = WindowInfo::Type::MacOS;
++		wi.window_handle = layer;
++		wi.surface_width = 640;
++		wi.surface_height = 480;
++		wi.surface_scale = 1.0f;
++		return wi;
++	}
+ 	wi.type = WindowInfo::Type::Surfaceless;
+ 	wi.surface_width = LibretroCore::kFrameWidth;
+ 	wi.surface_height = LibretroCore::kFrameHeight;
+@@ -2065,7 +2085,8 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game)
+ 	};
+ #endif // ENABLE_VULKAN
+ 
+-	bool have_context = false;
++	const bool direct_metal = texel_ps2_get_direct_layer() != nullptr;
++	bool have_context = direct_metal;
+ 	for (size_t i = 0; i < candidate_count && !have_context; ++i)
+ 	{
+ 		switch (candidates[i])
+@@ -2091,7 +2112,12 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game)
+ 	// through whichever context this ended up with.
+ 	const bool software = (renderer_setting == static_cast<int>(GSRendererType::SW));
+ 	GSRendererType granted = GSRendererType::Null;
+-	if (have_context)
++	if (direct_metal)
++	{
++		granted = GSRendererType::Metal;
++		log_cb(RETRO_LOG_INFO, "texel-native Metal layer accepted\n");
++	}
++	else if (have_context)
+ 	{
+ 		if (LibretroCore::s_hw_render_gl)
+ 			granted = GSRendererType::OGL;
+@@ -2106,7 +2132,7 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game)
+ 
+ 	if (!software && granted != static_cast<GSRendererType>(renderer_setting))
+ 	{
+-		if (have_context)
++		if (have_context && !direct_metal)
+ 		{
+ 			log_cb(RETRO_LOG_WARN, "Renderer was set to %s, but the frontend gave a %s context; using that instead.\n",
+ 				renderer_setting == static_cast<int>(GSRendererType::OGL) ? "OpenGL" : "Vulkan",
+@@ -2263,6 +2289,9 @@ RETRO_API void retro_run(void)
+ 		}
+ 	}
+ 
++	if (texel_ps2_get_direct_layer())
++		video_cb(nullptr, 640, 480, 0);
++	else
+ #ifdef ENABLE_VULKAN
+ 	if (LibretroCore::s_hw_render_vulkan)
+ 	{
+diff --git a/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm b/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm
+index 23c13cc..24002e7 100644
+--- a/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm
++++ b/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm
+@@ -1132,6 +1132,12 @@ static void OnMainThread(Fn&& fn)
+ 		dispatch_sync(dispatch_get_main_queue(), fn);
+ }
+ 
++extern "C" void* texel_ps2_get_direct_layer() __attribute__((weak_import));
++static CAMetalLayer* TexelHostLayer()
++{
++	return texel_ps2_get_direct_layer ? (__bridge CAMetalLayer*)texel_ps2_get_direct_layer() : nil;
++}
++
+ RenderAPI GSDeviceMTL::GetRenderAPI() const
+ {
+ 	return RenderAPI::Metal;
+@@ -1338,10 +1344,15 @@ static bool ConvertShaderNotNeeded(ShaderConvert shader)
+ 		if (!AcquireWindow(true))
+ 			return false;
+ 
+-		OnMainThread([this]
++		if (CAMetalLayer* direct = TexelHostLayer())
+ 		{
+-			AttachSurfaceOnMainThread();
+-		});
++			m_layer = MRCRetain(direct);
++			[m_layer setDevice:m_dev.dev];
++		}
++		else
++		{
++			OnMainThread([this] { AttachSurfaceOnMainThread(); });
++		}
+ 
+ 		// Metal does not support mailbox.
+ 		m_vsync_mode = (m_vsync_mode == GSVSyncMode::Mailbox) ? GSVSyncMode::FIFO : m_vsync_mode;
+@@ -1699,7 +1710,8 @@ static bool ConvertShaderNotNeeded(ShaderConvert shader)
+ {
+ 	if (!m_layer)
+ 		return;
+-	OnMainThread([this]{ DetachSurfaceOnMainThread(); });
++	if (!TexelHostLayer())
++		OnMainThread([this]{ DetachSurfaceOnMainThread(); });
+ 	m_layer = nullptr;
+ }
+ 
+@@ -1713,7 +1725,15 @@ static bool ConvertShaderNotNeeded(ShaderConvert shader)
+ 	if (m_window_info.type == WindowInfo::Type::Surfaceless)
+ 		return true;
+ 
+-	OnMainThread([this] { AttachSurfaceOnMainThread(); });
++	if (CAMetalLayer* direct = TexelHostLayer())
++	{
++		m_layer = MRCRetain(direct);
++		[m_layer setDevice:m_dev.dev];
++	}
++	else
++	{
++		OnMainThread([this] { AttachSurfaceOnMainThread(); });
++	}
+ 	return true;
+ }
+ 
+@@ -1857,6 +1877,22 @@ static bool ConvertShaderNotNeeded(ShaderConvert shader)
+ 	EndRenderPass();
+ 	if (m_current_drawable)
+ 	{
++#if !TARGET_OS_SIMULATOR
++		static const bool measure_panel = [] {
++			const char* value = std::getenv("TEXEL_PANEL_TIMING");
++			return value && std::strcmp(value, "1") == 0;
++		}();
++		if (measure_panel && TexelHostLayer())
++		{
++			static u32 next = 0;
++			const u32 current = ++next;
++			[m_current_drawable addPresentedHandler:^(id<MTLDrawable> shown) {
++				std::fprintf(stderr, "texel-panel id=%u ns=%llu\n", current,
++					static_cast<unsigned long long>(shown.presentedTime * 1000000000.0));
++			}];
++		}
++#endif
++
+ 		const bool use_present_drawable = m_use_present_drawable == UsePresentDrawable::Always ||
+ 			(m_use_present_drawable == UsePresentDrawable::IfVsync && m_vsync_mode == GSVSyncMode::FIFO);
+ 

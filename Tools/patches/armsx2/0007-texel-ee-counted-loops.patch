@@ -1,0 +1,184 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index b227dc2..739c197 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -100,6 +100,7 @@
+ #include "pcsx2/Host/AudioStream.h"
+ #include "pcsx2/VMManager.h"
+ #include "pcsx2/VU1Pipeline.h"
++#include "pcsx2/EECountedLoop.h"
+ 
+ #include "svnrev.h"
+ 
+@@ -428,6 +429,7 @@ void Host::OnVMStarted()
+ 
+ void Host::OnVMDestroyed()
+ {
++	EECountedLoop::SetGameEnabled(false);
+ #if defined(__aarch64__)
+ 	VU1Pipeline::SetGameEnabled(false);
+ #endif
+@@ -444,8 +446,10 @@ void Host::OnVMResumed()
+ void Host::OnGameChanged(const std::string& title, const std::string& elf_override, const std::string& disc_path,
+ 	const std::string& disc_serial, u32 disc_crc, u32 current_crc)
+ {
++	const bool tested_disc = disc_serial == "SCUS-97399";
++	EECountedLoop::SetGameEnabled(tested_disc);
+ #if defined(__aarch64__)
+-	if (VU1Pipeline::SetGameEnabled(disc_serial == "SCUS-97399") && !disc_serial.empty())
++	if (VU1Pipeline::SetGameEnabled(tested_disc) && !disc_serial.empty())
+ 		INFO_LOG("VU1 pipeline interpreter selected for {}", disc_serial);
+ #endif
+ 	if (!title.empty())
+diff --git a/pcsx2/EECountedLoop.h b/pcsx2/EECountedLoop.h
+new file mode 100644
+index 0000000..07f54fb
+--- /dev/null
++++ b/pcsx2/EECountedLoop.h
+@@ -0,0 +1,8 @@
++// SPDX-License-Identifier: GPL-3.0+
++#pragma once
++
++namespace EECountedLoop
++{
++	// Called when the disc changes. The interpreter observes the mode at a block boundary.
++	void SetGameEnabled(bool enabled);
++} // namespace EECountedLoop
+diff --git a/pcsx2/EECountedLoop.inl b/pcsx2/EECountedLoop.inl
+new file mode 100644
+index 0000000..4d70688
+--- /dev/null
++++ b/pcsx2/EECountedLoop.inl
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: GPL-3.0+
++namespace EECountedLoop
++{
++	static std::atomic_bool enabled{false};
++	void SetGameEnabled(bool validated)
++	{
++		enum class Mode
++		{
++			PerGame,
++			On,
++			Off
++		};
++		static const Mode mode = [] {
++			const char* value = std::getenv("TEXEL_EE_COUNTED_LOOPS");
++			if (!value)
++				return Mode::PerGame;
++			if (std::strcmp(value, "experimental") == 0)
++				return Mode::On;
++			if (std::strcmp(value, "off") == 0)
++				return Mode::Off;
++			return Mode::PerGame;
++		}();
++		enabled.store(mode == Mode::PerGame ? validated : mode == Mode::On, std::memory_order_relaxed);
++	}
++	// Run complete taken iterations of a register-only counter loop. The last
++	// iteration and the next device event still go through the ordinary interpreter.
++	static bool TryRun(u32 pc, u32 count, const u32* code, const R5900::OPCODE* const* opcodes)
++	{
++		// A second consecutive branch to this address has the normal wait-loop
++		// timing adjustment. Only handle plain EE RAM and the default cycle rate.
++		if (pc != intLastBranchTo || count == 0 || count > 16 || Cpu != &intCpu ||
++			intExitExecution || cpuRegs.branch || cpuBlockCycles >= 8 || pc == 0x81fc0)
++			return false;
++		// The final instruction must take BEQ or BNE back to the first word.
++		const u32 branch = code[count - 1];
++		const u32 major = branch >> 26;
++		if ((major != 5 && major != 4) || static_cast<s16>(branch) != -static_cast<s32>(count))
++			return false;
++		if (!enabled.load(std::memory_order_relaxed) || EECycleRate::GetEffective() != 0 || !PSM(pc))
++			return false;
++		const u32 lhs = (branch >> 21) & 31, rhs = (branch >> 16) & 31;
++		u32 counter = 0;
++		s32 delta = 0;
++		bool wide = false, inDelay = false;
++		// The body and delay slot may contain NOPs and one self-ADDIU or self-DADDIU.
++		u32 cost = 0;
++		for (u32 i = 0; i <= count; ++i)
++		{
++			cost += opcodes[i]->cycles;
++			if (i == count - 1 || !code[i])
++				continue;
++			const u32 word = code[i];
++			const u32 op = word >> 26, dst = (word >> 16) & 31;
++			if ((op != 9 && op != 0x19) || !dst || ((word >> 21) & 31) != dst ||
++				counter || (dst != lhs && dst != rhs))
++				return false;
++			counter = dst;
++			delta = static_cast<s16>(word);
++			wide = op == 0x19;
++			inDelay = i == count;
++		}
++		cost *= 2 - ((cpuRegs.CP0.n.Config >> 18) & 1);
++		if (!counter || cost < 8 || cpuRegs.nextEventCycle <= cpuRegs.cycle || cpuRegs.nextEventCycle - cpuRegs.cycle <= 1)
++			return false;
++		const u32 wait = EmuConfig.Speedhacks.WaitLoop ? 1 : 0;
++		const u64 room = std::min<u64>(cpuRegs.nextEventCycle - cpuRegs.cycle - 1, 0x40000000u);
++		// intUpdateCPUCycles carries eighths to the next branch. The wait-loop
++		// check adds one minimum cycle on its second update, retaining the remainder.
++		const u32 limit = static_cast<u32>(std::min<u64>(4096, ((room + 1) * 8 - 1 - cpuBlockCycles) / (cost + 8 * wait)));
++		if (!limit)
++			return false;
++		const u64 other = cpuRegs.GPR.r[counter == lhs ? rhs : lhs].UD[0];
++		u64 value = cpuRegs.GPR.r[counter].UD[0];
++		// MIPS ADDIU sign-extends its 32-bit output and DADDIU wraps at 64 bits.
++		// A branch reads the counter before a delay-slot update.
++		u32 completed = 0;
++		for (; completed < limit; ++completed)
++		{
++			const u64 next = wide ? value + static_cast<u64>(static_cast<s64>(delta)) :
++			                        static_cast<u64>(static_cast<s64>(static_cast<s32>(static_cast<u32>(value) + static_cast<u32>(delta))));
++			const u64 tested = inDelay ? value : next;
++			const bool equal = lhs == rhs || tested == other;
++			if (equal != (major == 4))
++				break;
++			value = next;
++		}
++		if (!completed)
++			return false;
++		cpuRegs.GPR.r[counter].UD[0] = value;
++		const u32 accumulated = cpuBlockCycles + completed * cost;
++		cpuRegs.cycle += (accumulated >> 3) + completed * wait;
++		cpuBlockCycles = accumulated & 7;
++		cpuRegs.code = code[count];
++		// The PC stays at the loop head after a taken branch. Its delay slot has retired.
++		branch2 = 1;
++		return true;
++	}
++
++} // namespace EECountedLoop
+diff --git a/pcsx2/Interpreter.cpp b/pcsx2/Interpreter.cpp
+index 572e794..d63894f 100644
+--- a/pcsx2/Interpreter.cpp
++++ b/pcsx2/Interpreter.cpp
+@@ -9,6 +9,10 @@
+ #include "EECycleRate.h"
+ #include "ee_divtrace.h"
+ #include "no-jit-improvements.h"
++#include "EECountedLoop.h"
++#include <atomic>
++#include <cstdlib>
++#include <cstring>
+ 
+ #include "DebugTools/Breakpoints.h"
+ 
+@@ -96,6 +100,8 @@ u32 intScaleBlockCyclesForTest(u32 raw_block_cycles, u32* out_remainder)
+ }
+ #endif
+ 
++#include "EECountedLoop.inl"
++
+ // These macros are used to assemble the repassembler functions
+ 
+ void intBreakpoint(bool memcheck)
+@@ -761,6 +767,8 @@ static void intExecute()
+ 					execI();
+ 					continue;
+ 				}
++				if (has_delay_slot && EECountedLoop::TryRun(pc, count, code, opcodes))
++					continue;
+ 				// Texel: the block runs here so execCachedI inlines (one indirect call per instruction
+ 				// instead of two).
+ 				if (has_delay_slot)

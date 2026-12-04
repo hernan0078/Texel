@@ -1,0 +1,42 @@
+diff --git a/src/Ryujinx.Audio/Output/AudioOutputSystem.cs b/src/Ryujinx.Audio/Output/AudioOutputSystem.cs
+index 3cf6e07..0bae09e 100644
+--- a/src/Ryujinx.Audio/Output/AudioOutputSystem.cs
++++ b/src/Ryujinx.Audio/Output/AudioOutputSystem.cs
+@@ -185,8 +185,11 @@ namespace Ryujinx.Audio.Output
+         /// <returns>A <see cref="ResultCode"/> reporting an error or a success.</returns>
+         public ResultCode AppendBuffer(ulong bufferTag, ref AudioUserBuffer userBuffer)
+         {
++            bool appended;
++            bool underrun = false;
+             lock (_parentLock)
+             {
++                underrun = _session.GetBufferCount() <= 1;
+                 AudioBuffer buffer = new()
+                 {
+                     BufferTag = bufferTag,
+@@ -194,13 +197,21 @@ namespace Ryujinx.Audio.Output
+                     DataSize = userBuffer.DataSize,
+                 };
+ 
+-                if (_session.AppendBuffer(buffer))
++                appended = _session.AppendBuffer(buffer);
++            }
++
++            if (appended)
++            {
++                if (underrun)
+                 {
+-                    return ResultCode.Success;
++                    // Unity's FMOD output thread can spin on an always-ready buffer and starve the main thread of
++                    // its mixer lock (Hollow Knight after the opening film). Yield only when the device is nearly dry.
++                    Thread.Sleep(25);
+                 }
+-
+-                return ResultCode.BufferRingFull;
++                return ResultCode.Success;
+             }
++
++            return ResultCode.BufferRingFull;
+         }
+ 
+         /// <summary>

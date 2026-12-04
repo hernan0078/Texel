@@ -1,0 +1,101 @@
+Texel: keep the interpreter's guest threads in step with the kernel and with guest memory.
+
+1. Memory changes. The direct AArch64 interpreter keeps a per-thread TLB of host page addresses and refreshed it only
+   between 32,768-instruction slices. When one guest thread maps, unmaps or retags pages (Mono's garbage collector in
+   TMNT: Shredder's Revenge does this while other threads run), the others kept reading the old host pages and saw
+   zeros (null vtables, "Guest CPU error 6 at address 0x0"). The memory manager now calls nx_cpu_memory_changed after
+   each change; every thread checks that epoch at each block entry and drops its TLB entries when it moved.
+2. Pauses. SetActivity(pause) waits only until the scheduler no longer runs the thread, then GetThreadContext3 reads
+   its registers; the interpreter noticed the request only at the end of its slice, so a garbage collector (Unity's in
+   Hollow Knight, Mono's in TMNT) could read a thread that was still running. RequestInterrupt and StopRunning now
+   end the slice at the next block (nx_cpu_request_interrupt).
+
+diff --git a/src/Ryujinx.Cpu/Interpreter/InterpreterExecutionContext.cs b/src/Ryujinx.Cpu/Interpreter/InterpreterExecutionContext.cs
+index 5d209b9..884dc10 100644
+--- a/src/Ryujinx.Cpu/Interpreter/InterpreterExecutionContext.cs
++++ b/src/Ryujinx.Cpu/Interpreter/InterpreterExecutionContext.cs
+@@ -12,6 +12,12 @@ namespace Ryujinx.Cpu.Interpreter
+             nint table, int bits, int leafBits, int cacheMiB, nint owner, delegate* unmanaged<nint, ulong, int, byte> track,
+             delegate* unmanaged<nint, int, ulong> counter, uint windowShift, delegate* unmanaged<nint, nuint, ulong*, nuint*, byte> resolve);
+         [DllImport(Library)] private static extern void nx_cpu_destroy(nint cpu);
++        [DllImport(Library)] private static extern void nx_cpu_memory_changed();
++        [DllImport(Library)] private static extern void nx_cpu_request_interrupt(nint cpu);
++        private readonly object _cpuLock = new();
++
++        /// <summary>Tells every running guest thread to drop its cached page translations at its next code block.</summary>
++        internal static void SignalMemoryChanged() => nx_cpu_memory_changed();
+         [DllImport(Library)] private static extern int nx_cpu_run(nint cpu, ulong pc, uint limit, out uint trap, out ulong fault);
+         [DllImport(Library)] private static extern int nx_cpu_reg(nint cpu, int index, void* value, int write);
+         [DllImport(Library)] private static extern int nx_cpu_flush(nint cpu, int code);
+@@ -138,8 +144,24 @@ namespace Ryujinx.Cpu.Interpreter
+         public void SetX(int index, ulong value) => Write(index, value);
+         public V128 GetV(int index) => Read<V128>(VectorReg + index);
+         public void SetV(int index, V128 value) => Write(VectorReg + index, value);
+-        public void RequestInterrupt() => Interlocked.Exchange(ref _interrupted, 1);
+-        public void StopRunning() => _running = false;
++        public void RequestInterrupt()
++        {
++            Interlocked.Exchange(ref _interrupted, 1);
++            // End the running slice now: the kernel treats a paused thread as stopped and reads its context.
++            lock (_cpuLock)
++            {
++                if (_cpu != 0) nx_cpu_request_interrupt(_cpu);
++            }
++        }
++
++        public void StopRunning()
++        {
++            _running = false;
++            lock (_cpuLock)
++            {
++                if (_cpu != 0) nx_cpu_request_interrupt(_cpu);
++            }
++        }
+         public void RequestDebugStep() => Interlocked.Exchange(ref _step, 1);
+ 
+         internal void Execute(ulong address)
+@@ -189,10 +211,13 @@ namespace Ryujinx.Cpu.Interpreter
+ 
+         public void Dispose()
+         {
+-            if (_cpu != 0)
++            lock (_cpuLock)
+             {
+-                nx_cpu_destroy(_cpu);
+-                _cpu = 0;
++                if (_cpu != 0)
++                {
++                    nx_cpu_destroy(_cpu);
++                    _cpu = 0;
++                }
+             }
+             if (_owner.IsAllocated) _owner.Free();
+         }
+diff --git a/src/Ryujinx.Cpu/Jit/MemoryManager.cs b/src/Ryujinx.Cpu/Jit/MemoryManager.cs
+index b20a1fb..49d3f54 100644
+--- a/src/Ryujinx.Cpu/Jit/MemoryManager.cs
++++ b/src/Ryujinx.Cpu/Jit/MemoryManager.cs
+@@ -136,6 +136,7 @@ namespace Ryujinx.Cpu.Jit
+             _pages.AddMapping(oVa, size);
+             Tracking.Map(oVa, size);
+             Interlocked.Increment(ref _mappingGeneration);
++            Interpreter.InterpreterExecutionContext.SignalMemoryChanged();
+         }
+ 
+         /// <inheritdoc/>
+@@ -163,6 +164,7 @@ namespace Ryujinx.Cpu.Jit
+                 remainingSize -= PageSize;
+             }
+             Interlocked.Increment(ref _mappingGeneration);
++            Interpreter.InterpreterExecutionContext.SignalMemoryChanged();
+         }
+ 
+         public override T ReadTracked<T>(ulong va)
+@@ -453,6 +455,7 @@ namespace Ryujinx.Cpu.Jit
+                     pageStart++;
+                 }
+                 Interlocked.Increment(ref _trackingGeneration);
++                Interpreter.InterpreterExecutionContext.SignalMemoryChanged();
+             }
+             else
+             {

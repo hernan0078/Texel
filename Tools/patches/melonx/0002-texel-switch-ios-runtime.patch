@@ -1,0 +1,1091 @@
+diff --git a/src/Ryujinx.Common/Configuration/AppDataManager.cs b/src/Ryujinx.Common/Configuration/AppDataManager.cs
+index bc12ba6..f5953b0 100644
+--- a/src/Ryujinx.Common/Configuration/AppDataManager.cs
++++ b/src/Ryujinx.Common/Configuration/AppDataManager.cs
+@@ -51,7 +51,7 @@ namespace Ryujinx.Common.Configuration
+         {
+             if (OperatingSystem.IsIOS()) 
+             {
+-                BaseDirPath = Path.GetFullPath(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));
++                BaseDirPath = Path.GetFullPath(baseDirPath ?? Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));
+                 Mode = LaunchMode.UserProfile;
+ 
+                 if (IsPathSymlink(BaseDirPath))
+diff --git a/src/Ryujinx.Graphics.Vulkan/PersistentFlushBuffer.cs b/src/Ryujinx.Graphics.Vulkan/PersistentFlushBuffer.cs
+index 79879e0..3090183 100644
+--- a/src/Ryujinx.Graphics.Vulkan/PersistentFlushBuffer.cs
++++ b/src/Ryujinx.Graphics.Vulkan/PersistentFlushBuffer.cs
+@@ -16,7 +16,7 @@ namespace Ryujinx.Graphics.Vulkan
+             _gd = gd;
+         }
+ 
+-        private BufferHolder ResizeIfNeeded(int size)
++        internal BufferHolder ResizeIfNeeded(int size)
+         {
+             BufferHolder flushStorage = _flushStorage;
+ 
+diff --git a/src/Ryujinx.Graphics.Vulkan/TextureView.cs b/src/Ryujinx.Graphics.Vulkan/TextureView.cs
+index 4513c80..db5045d 100644
+--- a/src/Ryujinx.Graphics.Vulkan/TextureView.cs
++++ b/src/Ryujinx.Graphics.Vulkan/TextureView.cs
+@@ -609,10 +609,10 @@ namespace Ryujinx.Graphics.Vulkan
+             return new TextureView(_gd, _device, info, Storage, FirstLayer + firstLayer, FirstLevel + firstLevel);
+         }
+ 
+-        public byte[] GetData(int x, int y, int width, int height)
++        internal ReadOnlySpan<byte> GetCaptureData(int x, int y, int width, int height)
+         {
+-            int size = width * height * Info.BytesPerPixel;
+-            using BufferHolder bufferHolder = _gd.BufferManager.Create(_gd, size);
++            int size = checked(width * height * Info.BytesPerPixel);
++            BufferHolder bufferHolder = _gd.BackgroundResources.Get().GetFlushBuffer().ResizeIfNeeded(size);
+ 
+             using (CommandBufferScoped cbs = _gd.CommandBufferPool.Rent())
+             {
+@@ -623,9 +623,8 @@ namespace Ryujinx.Graphics.Vulkan
+             }
+ 
+             bufferHolder.WaitForFences();
+-            byte[] bitmap = new byte[size];
+-            GetDataFromBuffer(bufferHolder.GetDataStorage(0, size), size, Span<byte>.Empty).CopyTo(bitmap);
+-            return bitmap;
++            // The view is valid until the next readback on this render thread.
++            return GetDataFromBuffer(bufferHolder.GetDataStorage(0, size), size, Span<byte>.Empty);
+         }
+ 
+         public PinnedSpan<byte> GetData()
+diff --git a/src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs b/src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs
+index 7ac8f78..fa91bfc 100644
+--- a/src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs
++++ b/src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs
+@@ -1107,6 +1107,18 @@ namespace Ryujinx.Graphics.Vulkan
+             _window.ScreenCaptureRequested = true;
+         }
+ 
++        // A synchronous consumer copies any pixels it retains before returning.
++        public delegate void FrameCaptureHandler(ReadOnlySpan<byte> pixels, int width, int height, bool isBgra, bool flipX, bool flipY);
++        public FrameCaptureHandler SynchronousFrameCapture { get; set; }
++
++        internal void OnScreenCaptured(ReadOnlySpan<byte> pixels, int width, int height, bool isBgra, bool flipX, bool flipY)
++        {
++            // Snapshot subscribers own their image independently of subsequent GPU work.
++            var owned = ScreenCaptured == null ? null : pixels.ToArray();
++            SynchronousFrameCapture?.Invoke(pixels, width, height, isBgra, flipX, flipY);
++            if (owned != null) OnScreenCaptured(new ScreenCaptureImageInfo(width, height, isBgra, owned, flipX, flipY));
++        }
++
+         public void OnScreenCaptured(ScreenCaptureImageInfo bitmap)
+         {
+             ScreenCaptured?.Invoke(this, bitmap);
+diff --git a/src/Ryujinx.Graphics.Vulkan/Window.cs b/src/Ryujinx.Graphics.Vulkan/Window.cs
+index 20ad9b7..a338867 100644
+--- a/src/Ryujinx.Graphics.Vulkan/Window.cs
++++ b/src/Ryujinx.Graphics.Vulkan/Window.cs
+@@ -726,9 +726,9 @@ namespace Ryujinx.Graphics.Vulkan
+ 
+         private void CaptureFrame(TextureView texture, int x, int y, int width, int height, bool isBgra, bool flipX, bool flipY)
+         {
+-            byte[] bitmap = texture.GetData(x, y, width, height);
++            ReadOnlySpan<byte> bitmap = texture.GetCaptureData(x, y, width, height);
+ 
+-            _gd.OnScreenCaptured(new ScreenCaptureImageInfo(width, height, isBgra, bitmap, flipX, flipY));
++            _gd.OnScreenCaptured(bitmap, width, height, isBgra, flipX, flipY);
+         }
+ 
+         public override void SetSize(int width, int height)
+diff --git a/src/Ryujinx.HLE/HOS/Horizon.cs b/src/Ryujinx.HLE/HOS/Horizon.cs
+index bcce72d..b716ae7 100644
+--- a/src/Ryujinx.HLE/HOS/Horizon.cs
++++ b/src/Ryujinx.HLE/HOS/Horizon.cs
+@@ -99,7 +99,7 @@ namespace Ryujinx.HLE.HOS
+ 
+         public KeySet KeySet => Device.FileSystem.KeySet;
+ 
+-        private bool _isDisposed;
++        private volatile bool _isDisposed;
+ 
+         public bool EnablePtc { get; set; }
+ 
+@@ -303,7 +303,15 @@ namespace Ryujinx.HLE.HOS
+                 // - Have the ThreadStart function take the syscall, address space and thread context parameters instead of passing them here.
+                 KernelStatic.StartInitialProcess(KernelContext, creationInfo, defaultCapabilities, 44, () =>
+                 {
+-                    service.Start(KernelContext.Syscall, KernelStatic.GetCurrentProcess().CpuMemory, KernelStatic.GetCurrentThread().ThreadContext);
++                    try
++                    {
++                        service.Start(KernelContext.Syscall, KernelStatic.GetCurrentProcess().CpuMemory, KernelStatic.GetCurrentThread().ThreadContext);
++                    }
++                    catch (Ryujinx.Horizon.Common.InvalidResultException ex) when (
++                        _isDisposed && ex.ReturnedResult?.ErrorCode == 0xF601)
++                    {
++                        // The kernel closed the service session during teardown.
++                    }
+                 });
+             }
+         }
+@@ -530,6 +538,7 @@ namespace Ryujinx.HLE.HOS
+                     LibHacHorizonManager.PmClient.Fs.UnregisterProgram(LibHacHorizonManager.ApplicationClient.Os.GetCurrentProcessId().Value).ThrowIfFailure();
+                 }
+ 
++                SurfaceFlinger.ReleaseLayers();
+                 KernelContext.Dispose();
+             }
+         }
+diff --git a/src/Ryujinx.HLE/HOS/Kernel/Memory/KPageTable.cs b/src/Ryujinx.HLE/HOS/Kernel/Memory/KPageTable.cs
+index 1c88a32..526f1a4 100644
+--- a/src/Ryujinx.HLE/HOS/Kernel/Memory/KPageTable.cs
++++ b/src/Ryujinx.HLE/HOS/Kernel/Memory/KPageTable.cs
+@@ -172,9 +172,6 @@ namespace Ryujinx.HLE.HOS.Kernel.Memory
+         /// <inheritdoc/>
+         protected override Result MapForeign(IEnumerable<HostMemoryRange> regions, ulong va, ulong size)
+         {
+-            ulong backingStart = (ulong)Context.Memory.Pointer;
+-            ulong backingEnd = backingStart + Context.Memory.Size;
+-
+             KPageList pageList = new();
+ 
+             foreach (HostMemoryRange region in regions)
+@@ -182,9 +179,9 @@ namespace Ryujinx.HLE.HOS.Kernel.Memory
+                 // If the range is inside the physical memory, it is shared and we should increment the page count,
+                 // otherwise it is private and we don't need to increment the page count.
+ 
+-                if (region.Address >= backingStart && region.Address < backingEnd)
++                foreach (var physical in Context.Memory.GetPhysicalRegions(region.Address, region.Size))
+                 {
+-                    pageList.AddRange(region.Address - backingStart + DramMemoryMap.DramBase, region.Size / PageSize);
++                    pageList.AddRange(physical.Address + DramMemoryMap.DramBase, physical.Size / PageSize);
+                 }
+             }
+ 
+diff --git a/src/Ryujinx.HLE/HOS/Kernel/Process/KProcess.cs b/src/Ryujinx.HLE/HOS/Kernel/Process/KProcess.cs
+index 20c8b11..a99e1ee 100644
+--- a/src/Ryujinx.HLE/HOS/Kernel/Process/KProcess.cs
++++ b/src/Ryujinx.HLE/HOS/Kernel/Process/KProcess.cs
+@@ -42,6 +42,7 @@ namespace Ryujinx.HLE.HOS.Kernel.Process
+         public ulong PersonalMmHeapPagesCount { get; private set; }
+ 
+         public ProcessState State { get; private set; }
++        public volatile bool SelfExitRequested;
+ 
+         private readonly Lock _processLock = new();
+         private readonly Lock _threadingLock = new();
+diff --git a/src/Ryujinx.HLE/HOS/Kernel/Threading/KThread.cs b/src/Ryujinx.HLE/HOS/Kernel/Threading/KThread.cs
+index aaa4ccd..ce8e8ec 100644
+--- a/src/Ryujinx.HLE/HOS/Kernel/Threading/KThread.cs
++++ b/src/Ryujinx.HLE/HOS/Kernel/Threading/KThread.cs
+@@ -1301,7 +1301,15 @@ namespace Ryujinx.HLE.HOS.Kernel.Threading
+             }
+             else
+             {
+-                Owner.Context.Execute(Context, _entrypoint);
++                try
++                {
++                    Owner.Context.Execute(Context, _entrypoint);
++                }
++                catch (Exception ex) when (KernelContext.Device.ReportGuestFault(ex))
++                {
++                    Exit();
++                    HandlePostSyscall();
++                }
+             }
+ 
+             Context.Dispose();
+diff --git a/src/Ryujinx.HLE/HOS/Services/Am/AppletAE/AllSystemAppletProxiesService/SystemAppletProxy/ISelfController.cs b/src/Ryujinx.HLE/HOS/Services/Am/AppletAE/AllSystemAppletProxiesService/SystemAppletProxy/ISelfController.cs
+index 479bfe0..e43dc09 100644
+--- a/src/Ryujinx.HLE/HOS/Services/Am/AppletAE/AllSystemAppletProxiesService/SystemAppletProxy/ISelfController.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Am/AppletAE/AllSystemAppletProxiesService/SystemAppletProxy/ISelfController.cs
+@@ -52,7 +52,11 @@ namespace Ryujinx.HLE.HOS.Services.Am.AppletAE.AllSystemAppletProxiesService.Sys
+         // Exit()
+         public ResultCode Exit(ServiceCtx context)
+         {
+-            Logger.Stub?.PrintStub(LogClass.ServiceAm);
++            // The foreground runner tears down the application after this IPC call.
++            if (context.Device.System.KernelContext.Processes.TryGetValue(_pid, out var application))
++            {
++                application.SelfExitRequested = true;
++            }
+ 
+             return ResultCode.Success;
+         }
+diff --git a/src/Ryujinx.HLE/HOS/Services/SurfaceFlinger/SurfaceFlinger.cs b/src/Ryujinx.HLE/HOS/Services/SurfaceFlinger/SurfaceFlinger.cs
+index de57163..29d9fe6 100644
+--- a/src/Ryujinx.HLE/HOS/Services/SurfaceFlinger/SurfaceFlinger.cs
++++ b/src/Ryujinx.HLE/HOS/Services/SurfaceFlinger/SurfaceFlinger.cs
+@@ -19,7 +19,7 @@ namespace Ryujinx.HLE.HOS.Services.SurfaceFlinger
+ 
+         private readonly Dictionary<long, Layer> _layers;
+ 
+-        private bool _isRunning;
++        private volatile bool _isRunning = true;
+ 
+         private readonly Thread _composerThread;
+ 
+@@ -298,8 +298,6 @@ namespace Ryujinx.HLE.HOS.Services.SurfaceFlinger
+ 
+         private void HandleComposition()
+         {
+-            _isRunning = true;
+-
+             long lastTicks = PerformanceCounter.ElapsedTicks;
+ 
+             while (_isRunning)
+@@ -526,9 +524,26 @@ namespace Ryujinx.HLE.HOS.Services.SurfaceFlinger
+         {
+             _isRunning = false;
+ 
+-            foreach (Layer layer in _layers.Values)
++            _event.Set();
++            _nextFrameEvent.Set();
++            lock (_lock)
++            {
++                foreach (Layer layer in _layers.Values)
++                    layer.Core.PrepareForExit();
++            }
++        }
++
++        // Services have stopped and cannot create any more layers. The binder registry
++        // is process-wide and each producer holds a reference to its entire Switch session.
++        public void ReleaseLayers()
++        {
++            _composerThread.Join();
++            lock (_lock)
+             {
+-                layer.Core.PrepareForExit();
++                foreach (Layer layer in _layers.Values)
++                    HOSBinderDriverServer.UnregisterBinderObject(layer.ProducerBinderId);
++                _layers.Clear();
++                RenderLayerId = 0;
+             }
+         }
+ 
+diff --git a/src/Ryujinx.HLE/Loaders/Processes/ProcessLoader.cs b/src/Ryujinx.HLE/Loaders/Processes/ProcessLoader.cs
+index 57aa9c6..edd8020 100644
+--- a/src/Ryujinx.HLE/Loaders/Processes/ProcessLoader.cs
++++ b/src/Ryujinx.HLE/Loaders/Processes/ProcessLoader.cs
+@@ -179,52 +179,56 @@ namespace Ryujinx.HLE.Loaders.Processes
+ 
+                 executable = nro;
+ 
+-                // Open RomFS if exists.
+-                IStorage nroRomFs = nro.OpenNroAssetSection(LibHac.Tools.Ro.NroAssetType.RomFs, false);
+-                nroRomFs.GetSize(out long romFsSize).ThrowIfFailure();
+-                if (romFsSize != 0)
++                // ASET is optional. LibHac cannot open an asset section on a bare NRO.
++                if (input.Length > nro.FileSize)
+                 {
+-                    romfsStorage = nroRomFs;
+-                }
++                    // Open RomFS if exists.
++                    IStorage nroRomFs = nro.OpenNroAssetSection(LibHac.Tools.Ro.NroAssetType.RomFs, false);
++                    nroRomFs.GetSize(out long romFsSize).ThrowIfFailure();
++                    if (romFsSize != 0)
++                    {
++                        romfsStorage = nroRomFs;
++                    }
+ 
+-                // Load Nacp if exists.
+-                IStorage nacpStorage = nro.OpenNroAssetSection(LibHac.Tools.Ro.NroAssetType.Nacp, false);
+-                nacpStorage.GetSize(out long nacpSize).ThrowIfFailure();
+-                if (nacpSize != 0)
+-                {
+-                    nacpStorage.Read(0, nacpData.ByteSpan);
++                    // Load Nacp if exists.
++                    IStorage nacpStorage = nro.OpenNroAssetSection(LibHac.Tools.Ro.NroAssetType.Nacp, false);
++                    nacpStorage.GetSize(out long nacpSize).ThrowIfFailure();
++                    if (nacpSize != 0)
++                    {
++                        nacpStorage.Read(0, nacpData.ByteSpan);
+ 
+-                    programName = nacpData.Value.Title[(int)_device.System.State.DesiredTitleLanguage].NameString.ToString();
++                        programName = nacpData.Value.Title[(int)_device.System.State.DesiredTitleLanguage].NameString.ToString();
+ 
+-                    if ("Switch Verification" ==
+-                        nacpData.Value.Title[(int)TitleLanguage.AmericanEnglish].NameString.ToString())
+-                        throw new InvalidOperationException();
++                        if ("Switch Verification" ==
++                            nacpData.Value.Title[(int)TitleLanguage.AmericanEnglish].NameString.ToString())
++                            throw new InvalidOperationException();
+ 
+-                    if (string.IsNullOrWhiteSpace(programName))
+-                    {
+-                        foreach (ApplicationControlProperty.ApplicationTitle nacpTitles in nacpData.Value.Title)
++                        if (string.IsNullOrWhiteSpace(programName))
+                         {
+-                            if (nacpTitles.Name[0] != 0)
+-                                continue;
++                            foreach (ApplicationControlProperty.ApplicationTitle nacpTitles in nacpData.Value.Title)
++                            {
++                                if (nacpTitles.Name[0] != 0)
++                                    continue;
+ 
+-                            programName = nacpTitles.NameString.ToString();
++                                programName = nacpTitles.NameString.ToString();
++                            }
+                         }
+-                    }
+ 
+-                    if (nacpData.Value.PresenceGroupId != 0)
+-                    {
+-                        programId = nacpData.Value.PresenceGroupId;
+-                        TitleIDs.CurrentApplication.Value = programId.ToString("X16");
+-                    }
+-                    else if (nacpData.Value.SaveDataOwnerId != 0)
+-                    {
+-                        programId = nacpData.Value.SaveDataOwnerId;
+-                        TitleIDs.CurrentApplication.Value = programId.ToString("X16");
+-                    }
+-                    else if (nacpData.Value.AddOnContentBaseId != 0)
+-                    {
+-                        programId = nacpData.Value.AddOnContentBaseId - 0x1000;
+-                        TitleIDs.CurrentApplication.Value = programId.ToString("X16");
++                        if (nacpData.Value.PresenceGroupId != 0)
++                        {
++                            programId = nacpData.Value.PresenceGroupId;
++                            TitleIDs.CurrentApplication.Value = programId.ToString("X16");
++                        }
++                        else if (nacpData.Value.SaveDataOwnerId != 0)
++                        {
++                            programId = nacpData.Value.SaveDataOwnerId;
++                            TitleIDs.CurrentApplication.Value = programId.ToString("X16");
++                        }
++                        else if (nacpData.Value.AddOnContentBaseId != 0)
++                        {
++                            programId = nacpData.Value.AddOnContentBaseId - 0x1000;
++                            TitleIDs.CurrentApplication.Value = programId.ToString("X16");
++                        }
+                     }
+                 }
+ 
+diff --git a/src/Ryujinx.HLE/Switch.cs b/src/Ryujinx.HLE/Switch.cs
+index 21918e7..01bc2c2 100644
+--- a/src/Ryujinx.HLE/Switch.cs
++++ b/src/Ryujinx.HLE/Switch.cs
+@@ -20,6 +20,18 @@ namespace Ryujinx.HLE
+ {
+     public class Switch : IDisposable
+     {
++        public event Action<Exception> GuestFaulted;
++        internal bool ReportGuestFault(Exception ex)
++        {
++            var handler = GuestFaulted;
++            if (handler == null) return false;
++            handler(ex);
++            return true;
++        }
++        public bool ApplicationExited(ulong pid)
++            => !System.KernelContext.Processes.TryGetValue(pid, out var process) ||
++               process.SelfExitRequested || process.State == HOS.Kernel.Process.ProcessState.Exited;
++
+         /// <summary>
+         /// Currently running emulated Switch, if there is one.
+         /// <para>
+@@ -36,6 +48,7 @@ namespace Ryujinx.HLE
+ 
+         public HleConfiguration Configuration { get; }
+         public IHardwareDeviceDriver AudioDeviceDriver { get; }
++        private readonly bool _ownsMemory;
+         public MemoryBlock Memory { get; }
+         public GpuContext Gpu { get; }
+         public VirtualFileSystem FileSystem { get; }
+@@ -67,7 +80,7 @@ namespace Ryujinx.HLE
+ 
+         public DirtyHacks DirtyHacks { get; }
+ 
+-        public Switch(HleConfiguration configuration)
++        public Switch(HleConfiguration configuration, MemoryBlock guestRam = null)
+         {
+             ArgumentNullException.ThrowIfNull(configuration.GpuRenderer);
+             ArgumentNullException.ThrowIfNull(configuration.AudioDeviceDriver);
+@@ -86,7 +99,10 @@ namespace Ryujinx.HLE
+ #pragma warning disable IDE0055 // Disable formatting
+             DirtyHacks        = new DirtyHacks(Configuration.Hacks);
+             AudioDeviceDriver = new CompatLayerHardwareDeviceDriver(Configuration.AudioDeviceDriver);
+-            Memory            = new MemoryBlock(Configuration.MemoryConfiguration.DramSize, memoryAllocationFlags);
++            if (guestRam != null && guestRam.Size != Configuration.MemoryConfiguration.DramSize)
++                throw new ArgumentException("Guest RAM size differs from the emulated hardware configuration.", nameof(guestRam));
++            _ownsMemory = guestRam == null;
++            Memory            = guestRam ?? new MemoryBlock(Configuration.MemoryConfiguration.DramSize, memoryAllocationFlags);
+             Gpu               = new GpuContext(Configuration.GpuRenderer, DirtyHacks);
+             Debugger          = Configuration.EnableGdbStub ? new Debugger.Debugger(this, Configuration.GdbStubPort) : null;
+             System            = new HOS.Horizon(this);
+@@ -206,7 +222,7 @@ namespace Ryujinx.HLE
+                 System.Dispose();
+                 AudioDeviceDriver.Dispose();
+                 FileSystem.Dispose();
+-                Memory.Dispose();
++                if (_ownsMemory) Memory.Dispose();
+                 Debugger?.Dispose();
+ 
+                 TitleIDs.CurrentApplication.Value = null;
+diff --git a/src/Ryujinx.Horizon.Common/InvalidResultException.cs b/src/Ryujinx.Horizon.Common/InvalidResultException.cs
+index 80621f4..7a29b50 100644
+--- a/src/Ryujinx.Horizon.Common/InvalidResultException.cs
++++ b/src/Ryujinx.Horizon.Common/InvalidResultException.cs
+@@ -4,12 +4,15 @@ namespace Ryujinx.Horizon.Common
+ {
+     public class InvalidResultException : Exception
+     {
++        public Result? ReturnedResult { get; }
++
+         public InvalidResultException()
+         {
+         }
+ 
+         public InvalidResultException(Result result) : base($"Unexpected result code {result} returned.")
+         {
++            ReturnedResult = result;
+         }
+ 
+         public InvalidResultException(string message) : base(message)
+diff --git a/src/Ryujinx.Memory/AddressSpaceManager.cs b/src/Ryujinx.Memory/AddressSpaceManager.cs
+index f9d514b..f71a2ac 100644
+--- a/src/Ryujinx.Memory/AddressSpaceManager.cs
++++ b/src/Ryujinx.Memory/AddressSpaceManager.cs
+@@ -128,15 +128,10 @@ namespace Ryujinx.Memory
+                 yield break;
+             }
+ 
+-            ulong backingStart = (ulong)_backingMemory.Pointer;
+-            ulong backingEnd = backingStart + _backingMemory.Size;
+-
+             foreach (HostMemoryRange hostRegion in hostRegions)
+             {
+-                if (hostRegion.Address >= backingStart && hostRegion.Address < backingEnd)
+-                {
+-                    yield return new MemoryRange(hostRegion.Address - backingStart, hostRegion.Size);
+-                }
++                foreach (MemoryRange range in _backingMemory.GetPhysicalRegions(hostRegion.Address, hostRegion.Size))
++                    yield return range;
+             }
+         }
+ 
+diff --git a/src/Ryujinx.Memory/DarwinGuestMemory.cs b/src/Ryujinx.Memory/DarwinGuestMemory.cs
+new file mode 100644
+index 0000000..7451dc8
+--- /dev/null
++++ b/src/Ryujinx.Memory/DarwinGuestMemory.cs
+@@ -0,0 +1,140 @@
++using System;
++using System.Collections.Generic;
++using Ryujinx.Memory.Range;
++using System.Runtime.InteropServices;
++using System.Threading;
++
++namespace Ryujinx.Memory
++{
++    // A named VM object supplies zero-filled guest RAM. Views of the same offset share pages,
++    // even when an API needs a single host span across two of the ordinary windows.
++    internal sealed partial class DarwinGuestMemory : IDisposable
++    {
++        internal const int WindowShift = 25;
++        private const ulong WindowSize = 1UL << WindowShift;
++        private const int ReadWrite = 3;
++        private const int NamedCreate = 0x020000;
++        private const int Anywhere = 1;
++        private const int InheritNone = 2;
++
++        private readonly record struct View(nuint Address, ulong Offset, ulong Length);
++        private readonly object _lock = new();
++        private readonly nint[] _windows;
++        private readonly ulong _size;
++        private readonly uint _task;
++        private uint _entry;
++        // Sorted by host address. Readers can keep an immutable snapshot while a new view is added.
++        private View[] _views = [];
++
++        public DarwinGuestMemory(ulong size)
++        {
++            if (size == 0 || size % (uint)Environment.SystemPageSize != 0)
++                throw new ArgumentOutOfRangeException(nameof(size));
++            _size = size;
++            _windows = new nint[checked((int)((size - 1) / WindowSize + 1))];
++            _task = mach_task_self();
++            ulong createdSize = size;
++            int result = mach_make_memory_entry_64(_task, ref createdSize, 0, NamedCreate | ReadWrite, out _entry, 0);
++            if (result != 0 || createdSize < size)
++            {
++                Dispose();
++                throw new OutOfMemoryException($"Could not create the guest RAM object (Mach result {result}).");
++            }
++        }
++
++        public nint GetPointer(ulong offset, ulong length)
++        {
++            // The owner validates the range. A zero-length span at the end can use a one-past pointer.
++            int index = (int)(Math.Min(offset, _size - 1) >> WindowShift);
++            ulong start = (ulong)index << WindowShift;
++            ulong end = offset + length;
++            bool single = end <= start + WindowSize;
++            nint window = Volatile.Read(ref _windows[index]);
++            if (single && window != 0) return window + (nint)(offset - start);
++
++            lock (_lock)
++            {
++                ObjectDisposedException.ThrowIf(_entry == 0, this);
++                if (single && _windows[index] != 0) return _windows[index] + (nint)(offset - start);
++
++                foreach (View view in _views)
++                {
++                    if (offset >= view.Offset && end <= view.Offset + view.Length)
++                        return (nint)view.Address + (nint)(offset - view.Offset);
++                }
++
++                // Round to window boundaries so slightly different requests can reuse a mapping.
++                ulong mappedEnd = Math.Min(_size, Math.Max(start + WindowSize, (end + WindowSize - 1) & ~(WindowSize - 1)));
++                ulong mappedSize = mappedEnd - start;
++                var views = new View[_views.Length + 1];
++                nuint address = 0;
++                int result = vm_map(_task, ref address, (nuint)mappedSize, 0, Anywhere, _entry,
++                                    start, 0, ReadWrite, ReadWrite, InheritNone);
++                if (result != 0) throw new OutOfMemoryException($"Could not map {mappedSize} guest RAM bytes (Mach result {result}).");
++
++                int pos = 0;
++                while (pos < _views.Length && _views[pos].Address < address) pos++;
++                Array.Copy(_views, views, pos);
++                views[pos] = new(address, start, mappedSize);
++                Array.Copy(_views, pos, views, pos + 1, _views.Length - pos);
++                Volatile.Write(ref _views, views);
++                for (int i = index; ((ulong)i << WindowShift) < mappedEnd; i++)
++                {
++                    if (_windows[i] == 0)
++                        Volatile.Write(ref _windows[i], (nint)address + (nint)(((ulong)i << WindowShift) - start));
++                }
++                return (nint)address + (nint)(offset - start);
++            }
++        }
++
++        public bool TryGetOffset(nuint address, out ulong offset)
++        {
++            View[] views = Volatile.Read(ref _views);
++            int low = 0, high = views.Length - 1;
++            while (low <= high)
++            {
++                int mid = low + (high - low) / 2;
++                View view = views[mid];
++                if (address < view.Address) high = mid - 1;
++                else if (address - view.Address >= view.Length) low = mid + 1;
++                else
++                {
++                    offset = view.Offset + (address - view.Address);
++                    return true;
++                }
++            }
++            offset = 0;
++            return false;
++        }
++
++        public IEnumerable<MemoryRange> GetPhysicalRegions(ulong host, ulong length)
++        {
++            ulong end = checked(host + length);
++            foreach (View view in Volatile.Read(ref _views))
++            {
++                if (view.Address >= end) yield break;
++                ulong start = Math.Max(host, view.Address);
++                ulong limit = Math.Min(end, view.Address + view.Length);
++                if (start < limit) yield return new MemoryRange(view.Offset + (start - view.Address), limit - start);
++            }
++        }
++
++        public void Dispose()
++        {
++            lock (_lock)
++            {
++                foreach (View view in _views) vm_deallocate(_task, view.Address, (nuint)view.Length);
++                Array.Clear(_windows);
++                Volatile.Write(ref _views, []);
++                if (_entry != 0) mach_port_deallocate(_task, _entry);
++                _entry = 0;
++            }
++        }
++
++        [LibraryImport("libc")] private static partial uint mach_task_self();
++        [LibraryImport("libc")] private static partial int mach_make_memory_entry_64(uint task, ref ulong size, ulong offset, int permission, out uint entry, uint parent);
++        [LibraryImport("libc")] private static partial int vm_map(uint task, ref nuint address, nuint size, nuint mask, int flags, uint entry, ulong offset, int copy, int protection, int maxProtection, int inheritance);
++        [LibraryImport("libc")] private static partial int vm_deallocate(uint task, nuint address, nuint size);
++        [LibraryImport("libc")] private static partial int mach_port_deallocate(uint task, uint port);
++    }
++}
+diff --git a/src/Ryujinx.Memory/MemoryBlock.cs b/src/Ryujinx.Memory/MemoryBlock.cs
+index 161408e..9a35d09 100644
+--- a/src/Ryujinx.Memory/MemoryBlock.cs
++++ b/src/Ryujinx.Memory/MemoryBlock.cs
+@@ -1,4 +1,6 @@
+ using System;
++using System.Collections.Generic;
++using Ryujinx.Memory.Range;
+ using System.Runtime.CompilerServices;
+ using System.Threading;
+ 
+@@ -9,7 +11,58 @@ namespace Ryujinx.Memory
+     /// </summary>
+     public sealed class MemoryBlock : IWritableBlock, IDisposable
+     {
++        private readonly DarwinGuestMemory _guestRam;
++
++        public static MemoryBlock CreateDarwinGuestRam(ulong size) => new(size, new DarwinGuestMemory(size));
++
++        private MemoryBlock(ulong size, DarwinGuestMemory guestRam)
++        {
++            Size = size;
++            _guestRam = guestRam;
++        }
++
++        public bool TryGetOffset(nuint address, out ulong offset)
++        {
++            if (_guestRam != null) return _guestRam.TryGetOffset(address, out offset);
++            offset = address - (nuint)_pointer;
++            return offset < Size;
++        }
++
++        public IEnumerable<MemoryRange> GetPhysicalRegions(ulong host, ulong length)
++        {
++            if (_guestRam != null)
++            {
++                foreach (var range in _guestRam.GetPhysicalRegions(host, length)) yield return range;
++            }
++            else
++            {
++                ulong start = Math.Max(host, (ulong)_pointer);
++                ulong end = Math.Min(checked(host + length), (ulong)_pointer + Size);
++                if (start < end) yield return new MemoryRange(start - (ulong)_pointer, end - start);
++            }
++        }
++
++        public int GuestWindowShift => _guestRam == null ? 0 : DarwinGuestMemory.WindowShift;
++
++        public ulong PhysicalOffset(nuint address)
++        {
++            if (_guestRam == null) return address - (nuint)_pointer;
++            // Foreign pages have no physical RAM offset. Keep their addresses distinct and out of range.
++            return _guestRam.TryGetOffset(address, out ulong offset) ? offset : (1UL << 63) | address;
++        }
++
+         private readonly bool _usesSharedMemory;
++        private readonly bool _borrowsMapping;
++
++        /// <summary>Use page-aligned guest RAM owned by the frontend for the lifetime of the session.</summary>
++        public MemoryBlock(nint address, ulong size)
++        {
++            if (address == 0 || size == 0 || ((ulong)address % (uint)Environment.SystemPageSize) != 0)
++                throw new ArgumentException("Invalid external memory mapping");
++            _borrowsMapping = true;
++            _pointer = _rxPointer = address;
++            Size = size;
++        }
+         private readonly bool _isMirror;
+         private readonly bool _viewCompatible;
+         private readonly bool _forJit;
+@@ -21,7 +74,7 @@ namespace Ryujinx.Memory
+         /// <summary>
+         /// Pointer to the memory block data.
+         /// </summary>
+-        public nint Pointer => _pointer;
++        public nint Pointer => _guestRam == null ? _pointer : throw new InvalidOperationException("Guest RAM uses windowed addressing.");
+ 
+         /// <summary>
+         /// Pointer to the RX mapping, or returning _pointer if not dual-mapped.
+@@ -136,6 +189,12 @@ namespace Ryujinx.Memory
+         /// <exception cref="InvalidMemoryRegionException">Throw when either <paramref name="offset"/> or <paramref name="size"/> are out of range</exception>
+         public void Commit(ulong offset, ulong size)
+         {
++            if (_guestRam != null)
++            {
++                // The VM object is already committed on demand. No view is needed until first access.
++                if (offset > Size || size > Size - offset) ThrowInvalidMemoryRegionException();
++                return;
++            }
+             MemoryManagement.Commit(GetPointerInternal(offset, size), size, _forJit);
+         }
+ 
+@@ -163,6 +222,8 @@ namespace Ryujinx.Memory
+         /// <returns>True if the pages were released, false otherwise</returns>
+         public bool TryDecommit(ulong offset, ulong size)
+         {
++            // Decommitting a single alias cannot revoke the other aliases of these pages.
++            if (_guestRam != null) return false;
+             return MemoryManagement.TryDecommit(GetPointerInternal(offset, size), size);
+         }
+ 
+@@ -306,6 +367,34 @@ namespace Ryujinx.Memory
+         {
+             const int MaxChunkSize = 1 << 24;
+ 
++            if (_guestRam != null)
++            {
++                if (dstOffset > Size || srcOffset > Size || size > Size - dstOffset || size > Size - srcOffset)
++                    ThrowInvalidMemoryRegionException();
++                if (srcOffset == dstOffset || size == 0) return;
++                ulong distance = Math.Max(srcOffset, dstOffset) - Math.Min(srcOffset, dstOffset);
++                if (distance < size)
++                {
++                    // Host spans can alias without overlapping in the host address space.
++                    // Stage just the overlapping copy and use guest offsets to choose its direction.
++                    byte[] scratch = System.Buffers.ArrayPool<byte>.Shared.Rent((int)Math.Min(size, 65536));
++                    try
++                    {
++                        for (ulong copied = 0; copied < size;)
++                        {
++                            int count = (int)Math.Min((ulong)scratch.Length, size - copied);
++                            ulong offset = dstOffset > srcOffset ? size - copied - (ulong)count : copied;
++                            var chunk = scratch.AsSpan(0, count);
++                            GetSpan(srcOffset + offset, count).CopyTo(chunk);
++                            Write(dstOffset + offset, chunk);
++                            copied += (ulong)count;
++                        }
++                    }
++                    finally { System.Buffers.ArrayPool<byte>.Shared.Return(scratch); }
++                    return;
++                }
++            }
++
+             for (ulong offset = 0; offset < size; offset += MaxChunkSize)
+             {
+                 int copySize = (int)Math.Min(MaxChunkSize, size - offset);
+@@ -345,20 +434,7 @@ namespace Ryujinx.Memory
+         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+         public unsafe ref T GetRef<T>(ulong offset) where T : unmanaged
+         {
+-            nint ptr = _pointer;
+-
+-            ObjectDisposedException.ThrowIf(ptr == nint.Zero, this);
+-
+-            int size = Unsafe.SizeOf<T>();
+-
+-            ulong endOffset = offset + (ulong)size;
+-
+-            if (endOffset > Size || endOffset < offset)
+-            {
+-                ThrowInvalidMemoryRegionException();
+-            }
+-
+-            return ref Unsafe.AsRef<T>((void*)PtrAddr(ptr, offset));
++            return ref Unsafe.AsRef<T>((void*)GetPointerInternal(offset, (ulong)Unsafe.SizeOf<T>()));
+         }
+ 
+         /// <summary>
+@@ -375,17 +451,10 @@ namespace Ryujinx.Memory
+         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+         private nint GetPointerInternal(ulong offset, ulong size)
+         {
++            if (offset > Size || size > Size - offset) ThrowInvalidMemoryRegionException();
++            if (_guestRam != null) return _guestRam.GetPointer(offset, size);
+             nint ptr = _pointer;
+-
+             ObjectDisposedException.ThrowIf(ptr == nint.Zero, this);
+-
+-            ulong endOffset = offset + size;
+-
+-            if (endOffset > Size || endOffset < offset)
+-            {
+-                ThrowInvalidMemoryRegionException();
+-            }
+-
+             return PtrAddr(ptr, offset);
+         }
+ 
+@@ -458,6 +527,7 @@ namespace Ryujinx.Memory
+ 
+         private void FreeMemory()
+         {
++            _guestRam?.Dispose();
+             nint ptr = Interlocked.Exchange(ref _pointer, nint.Zero);
+ 
+             // If pointer is null, the memory was already freed or never allocated.
+@@ -467,7 +537,7 @@ namespace Ryujinx.Memory
+                 _dualMappedAllocator = null;
+                 _rxPointer = IntPtr.Zero;
+             }
+-            else if (ptr != nint.Zero)
++            else if (ptr != nint.Zero && !_borrowsMapping)
+             {
+                 if (_usesSharedMemory)
+                 {
+diff --git a/src/Ryujinx.Memory/MemoryManagementUnix.cs b/src/Ryujinx.Memory/MemoryManagementUnix.cs
+index ba0fb8b..0248b6e 100644
+--- a/src/Ryujinx.Memory/MemoryManagementUnix.cs
++++ b/src/Ryujinx.Memory/MemoryManagementUnix.cs
+@@ -56,6 +56,9 @@ namespace Ryujinx.Memory
+ 
+             if (ptr == MAP_FAILED)
+             {
++                const int ENOMEM = 12;
++                if (Marshal.GetLastPInvokeError() == ENOMEM)
++                    throw new OutOfMemoryException("Could not allocate the emulated memory region.");
+                 throw new SystemException(Marshal.GetLastPInvokeErrorMessage());
+             }
+ 
+diff --git a/src/Texel.Switch/Core.cs b/src/Texel.Switch/Core.cs
+new file mode 100644
+index 0000000..4a3fc04
+--- /dev/null
++++ b/src/Texel.Switch/Core.cs
+@@ -0,0 +1,241 @@
++using System;
++using System.IO;
++using System.Runtime.CompilerServices;
++using System.Runtime.InteropServices;
++using System.Threading;
++using LibHac.Tools.FsSystem;
++using Ryujinx.Audio.Backends.Apple;
++using Ryujinx.Common.Configuration;
++using Ryujinx.Common.Configuration.Multiplayer;
++using Ryujinx.Common.Logging;
++using Ryujinx.Graphics.Gpu;
++using Ryujinx.Graphics.Vulkan;
++using Ryujinx.HLE;
++using Ryujinx.Memory;
++using Ryujinx.HLE.FileSystem;
++using Ryujinx.HLE.HOS;
++using Ryujinx.HLE.HOS.Services.Account.Acc;
++using Ryujinx.HLE.HOS.Services.Hid;
++using Ryujinx.HLE.HOS.SystemState;
++using Silk.NET.Core.Contexts;
++using Silk.NET.Vulkan;
++using Silk.NET.Vulkan.Extensions.EXT;
++
++namespace Texel.SwitchCore
++{
++    // The native caller owns the render thread and retains its CAMetalLayer
++    // until Run returns. Controller samples can arrive from the main thread.
++    public static unsafe class Core
++    {
++        private static readonly object Sync = new();
++        private static bool _active;
++        private static bool _reserved;
++        private static volatile bool _stop;
++        private static bool _paused;
++        private static GamepadInput _pad;
++        private static VirtualFileSystem _fs;
++        private static LibHacHorizonManager _horizon;
++        private static AccountManager _accounts;
++        private static ContentManager _content;
++        private static long _frames;
++        private static nint _capture;
++
++        private static SurfaceKHR CreateSurface(Instance instance, Vk vk, nint layer)
++        {
++            if (!vk.TryGetInstanceExtension(instance, out ExtMetalSurface metal))
++                throw new InvalidOperationException("Metal surface extension unavailable");
++            var info = new MetalSurfaceCreateInfoEXT { SType = StructureType.MetalSurfaceCreateInfoExt, PLayer = (nint*)layer };
++            var result = metal.CreateMetalSurface(instance, in info, null, out SurfaceKHR surface);
++            if (result != Result.Success) throw new InvalidOperationException($"Metal surface creation failed ({result})");
++            return surface;
++        }
++
++        private static void InitializeStorage(string root, string vulkanPath)
++        {
++            if (_fs != null)
++            {
++                _fs.ReloadKeySet();
++                return;
++            }
++            NativeLibrary.SetDllImportResolver(typeof(VulkanRenderer).Assembly, (name, _, _) =>
++                name == "libMoltenVK.dylib" ? NativeLibrary.Load(vulkanPath) : 0);
++            Directory.CreateDirectory(root);
++            AppDataManager.Initialize(root);
++            _fs = VirtualFileSystem.CreateInstance();
++            _horizon = new LibHacHorizonManager();
++            _horizon.InitializeFsServer(_fs);
++            _horizon.InitializeArpServer();
++            _horizon.InitializeBcatServer();
++            _horizon.InitializeSystemClients();
++            _content = new ContentManager(_fs);
++            _accounts = new AccountManager(_horizon.RyujinxClient);
++        }
++
++        [UnmanagedCallersOnly(EntryPoint = "texel_switch_prepare")]
++        public static int Prepare()
++        {
++            lock (Sync)
++            {
++                if (_reserved || _active) return 0;
++                _reserved = true;
++                _stop = false;
++                _paused = false;
++                return 1;
++            }
++        }
++
++        [UnmanagedCallersOnly(EntryPoint = "texel_switch_run")]
++        public static int Run(nint gamePath, nint dataPath, nint vulkanPath, nint layer, int width, int height,
++                              delegate* unmanaged<nint, void> reportError)
++            => RunCore(gamePath, dataPath, vulkanPath, layer, width, height, 0, 0, 0, null, reportError);
++
++        [UnmanagedCallersOnly(EntryPoint = "texel_switch_run_with_memory")]
++        public static int RunWithMemory(nint gamePath, nint dataPath, nint vulkanPath, nint layer, int width, int height,
++                                        nint ram, ulong ramSize, delegate* unmanaged<nint, void> reportError)
++            => RunCore(gamePath, dataPath, vulkanPath, layer, width, height, ram, ramSize, 0, null, reportError);
++
++        [UnmanagedCallersOnly(EntryPoint = "texel_switch_run_with_display")]
++        public static int RunWithDisplay(nint gamePath, nint dataPath, nint vulkanPath, nint layer, int width, int height,
++                                         nint ram, ulong ramSize, nint displayContext,
++                                         delegate* unmanaged<nint, byte*, int, int, int, void> showFrame,
++                                         delegate* unmanaged<nint, void> reportError)
++            => RunCore(gamePath, dataPath, vulkanPath, layer, width, height, ram, ramSize, displayContext, showFrame, reportError);
++
++        private static int RunCore(nint gamePath, nint dataPath, nint vulkanPath, nint layer, int width, int height,
++                                   nint ram, ulong ramSize, nint displayContext,
++                                   delegate* unmanaged<nint, byte*, int, int, int, void> showFrame,
++                                   delegate* unmanaged<nint, void> reportError)
++        {
++            lock (Sync)
++            {
++                if (_active) return -1;
++                if (_reserved && _stop)
++                {
++                    _reserved = false;
++                    return 0;
++                }
++                if (!_reserved) { _stop = false; _paused = false; }
++                _reserved = false;
++                _active = true;
++                _pad = new GamepadInput { PlayerId = PlayerIndex.Player1 };
++                Interlocked.Exchange(ref _frames, 0);
++            }
++            try
++            {
++                string game = Marshal.PtrToStringUTF8(gamePath);
++                string vulkanLibrary = Marshal.PtrToStringUTF8(vulkanPath);
++                Logger.SetEnable(LogLevel.Trace, false);
++                Logger.SetEnable(LogLevel.Debug, false);
++                Logger.SetEnable(LogLevel.Stub, false);
++                InitializeStorage(Marshal.PtrToStringUTF8(dataPath), vulkanLibrary);
++                GraphicsConfig.EnableShaderCache = false;
++                GraphicsConfig.EnableMacroHLE = true;
++                GraphicsConfig.EnableMacroJit = false;
++                using var vk = new Vk(new DefaultNativeContext(vulkanLibrary));
++                var renderer = new VulkanRenderer(vk, (instance, api) => CreateSurface(instance, api, layer),
++                    () => ["VK_KHR_surface", "VK_EXT_metal_surface"], string.Empty);
++                var config = new HleConfiguration(MemoryConfiguration.MemoryConfiguration4GiB,
++                    SystemLanguage.AmericanEnglish, RegionCode.USA, VSyncMode.Switch, false, false, 100, false,
++                    IntegrityCheckLevel.ErrorOnInvalid, 0, 0, "UTC", MemoryManagerMode.SoftwarePageTable, false,
++                    AspectRatio.Fixed16x9, 1, false, string.Empty, MultiplayerMode.Disabled, true, string.Empty,
++                    string.Empty, false, 0, false, 60)
++                    .Configure(_fs, _horizon, _content, _accounts, new UserChannelPersistence(),
++                               renderer, new AppleHardwareDeviceDriver(), null);
++                using var borrowedRam = ram != 0 ? new MemoryBlock(ram, ramSize)
++                    : MemoryBlock.CreateDarwinGuestRam(4UL << 30);
++                var device = new Ryujinx.HLE.Switch(config, borrowedRam);
++                Exception guestFault = null;
++                device.GuestFaulted += ex =>
++                {
++                    Interlocked.CompareExchange(ref guestFault, ex, null);
++                    _stop = true;
++                };
++                try
++                {
++                    _content.LoadEntries(device);
++                    device.Hid.Npads.Configure(new ControllerConfig { Player = PlayerIndex.Player1, Type = ControllerType.ProController });
++                    bool loaded = Path.GetExtension(game).ToLowerInvariant() switch
++                    {
++                        ".nsp" => device.LoadNsp(game),
++                        ".nro" => device.LoadProgram(game),
++                        ".xci" => device.LoadXci(game),
++                        _ => false
++                    };
++                    if (!loaded) throw new InvalidOperationException("Could not load this Switch program. Check the game and its required keys.");
++                    ulong applicationPid = device.Processes.ActiveApplication.ProcessId;
++                    bool useFrameImages = showFrame != null && device.Processes.ActiveApplication.PreferFrameImages;
++                    if (useFrameImages) Logger.Info?.Print(LogClass.Gpu, "Using Core Animation frame images for Shovel Knight v3.00");
++                    renderer.SynchronousFrameCapture = (pixels, width, height, isBgra, flipX, flipY) =>
++                    {
++                        var notify = (delegate* unmanaged<byte*, int, int, int, void>)Interlocked.Exchange(ref _capture, 0);
++                        if (pixels.Length < (long)width * height * 4) return;
++                        int flags = (isBgra ? 1 : 0) | (flipX ? 2 : 0) | (flipY ? 4 : 0);
++                        fixed (byte* data = pixels)
++                        {
++                            if (useFrameImages) showFrame(displayContext, data, width, height, flags);
++                            if (notify != null) notify(data, width, height, flags);
++                        }
++                    };
++                    renderer.Initialize(GraphicsDebugLevel.None);
++                    renderer.Window.SetSize(width, height);
++                    device.Gpu.SetGpuThread();
++                    device.Gpu.InitializeShaderCache(CancellationToken.None);
++                    bool paused = false;
++                    GamepadInput[] samples = new GamepadInput[1];
++                    while (!_stop && !device.ApplicationExited(applicationPid))
++                    {
++                        bool requestedPause;
++                        lock (Sync) { samples[0] = _pad; requestedPause = _paused; }
++                        if (requestedPause != paused) device.System.TogglePauseEmulation(paused = requestedPause);
++                        if (paused) { Thread.Sleep(8); continue; }
++                        samples[0].Buttons |= device.Hid.UpdateStickButtons(samples[0].LStick, samples[0].RStick);
++                        device.Hid.Npads.Update(samples);
++                        if (device.WaitFifo()) device.ProcessFrame();
++                        while (!_stop && device.ConsumeFrameAvailable())
++                        {
++                            if (useFrameImages || Volatile.Read(ref _capture) != 0) renderer.Screenshot();
++                            device.PresentFrame(() => {});
++                            Interlocked.Increment(ref _frames);
++                        }
++                    }
++                    if (paused) device.System.TogglePauseEmulation(false);
++                    if (guestFault != null) throw new InvalidOperationException("The guest program stopped unexpectedly.", guestFault);
++                }
++                finally
++                {
++                    // Kernel services can still submit GPU work until their threads have joined.
++                    try { device.Dispose(); }
++                    finally { device.DisposeGpu(); }
++                }
++                return 0;
++            }
++            catch (Exception ex)
++            {
++                nint message = Marshal.StringToCoTaskMemUTF8(ex.ToString());
++                try { if (reportError != null) reportError(message); }
++                finally { Marshal.FreeCoTaskMem(message); }
++                return ex is OutOfMemoryException ? -2 : -1;
++            }
++            finally { lock (Sync) { _active = false; Interlocked.Exchange(ref _capture, 0); } }
++        }
++
++        [UnmanagedCallersOnly(EntryPoint = "texel_switch_stop")]
++        public static void Stop() => _stop = true;
++        [UnmanagedCallersOnly(EntryPoint = "texel_switch_pause")]
++        public static void Pause(int value) { lock (Sync) _paused = value != 0; }
++        [UnmanagedCallersOnly(EntryPoint = "texel_switch_capture")]
++        public static void Capture(nint callback) => Interlocked.Exchange(ref _capture, callback);
++        [UnmanagedCallersOnly(EntryPoint = "texel_switch_frames")]
++        public static long Frames() => Interlocked.Read(ref _frames);
++        [UnmanagedCallersOnly(EntryPoint = "texel_switch_input")]
++        public static void Input(long buttons, int lx, int ly, int rx, int ry)
++        {
++            lock (Sync)
++            {
++                _pad.Buttons = (ControllerKeys)buttons;
++                _pad.LStick = new JoystickPosition { Dx = lx, Dy = ly };
++                _pad.RStick = new JoystickPosition { Dx = rx, Dy = ry };
++            }
++        }
++    }
++}
+diff --git a/src/Texel.Switch/Texel.Switch.csproj b/src/Texel.Switch/Texel.Switch.csproj
+new file mode 100644
+index 0000000..347179f
+--- /dev/null
++++ b/src/Texel.Switch/Texel.Switch.csproj
+@@ -0,0 +1,22 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <PropertyGroup>
++    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
++    <PublishAot>true</PublishAot>
++    <AppleMinOSVersion>18.0</AppleMinOSVersion>
++    <PublishAotUsingRuntimePack>true</PublishAotUsingRuntimePack>
++    <UseNativeAOTRuntime>true</UseNativeAOTRuntime>
++    <NativeLib>Shared</NativeLib>
++    <InvariantGlobalization>false</InvariantGlobalization>
++    <OptimizationPreference>Speed</OptimizationPreference>
++  </PropertyGroup>
++  <ItemGroup>
++    <ProjectReference Include="../Ryujinx.Audio.Backends.Apple/Ryujinx.Audio.Backends.Apple.csproj" />
++    <ProjectReference Include="../Ryujinx.Graphics.Vulkan/Ryujinx.Graphics.Vulkan.csproj" />
++    <ProjectReference Include="../Ryujinx.HLE/Ryujinx.HLE.csproj" />
++    <!-- Leave room in the iOS address space for the separate 4 GiB guest RAM mapping. -->
++    <RuntimeHostConfigurationOption Include="System.GC.HeapHardLimit" Value="268435456" />
++    <RuntimeHostConfigurationOption Include="System.GC.RegionRange" Value="268435456" />
++    <DirectPInvoke Include="texel_switch_cpu" />
++    <NativeLibrary Include="$(TexelInterpreterArchive)" Condition="'$(TexelInterpreterArchive)' != ''" />
++  </ItemGroup>
++</Project>

@@ -1,0 +1,106 @@
+diff --git a/Source/Core/VideoBackends/Vulkan/StateTracker.cpp b/Source/Core/VideoBackends/Vulkan/StateTracker.cpp
+index 623b01f..7d4ba2b 100644
+--- a/Source/Core/VideoBackends/Vulkan/StateTracker.cpp
++++ b/Source/Core/VideoBackends/Vulkan/StateTracker.cpp
+@@ -1,6 +1,10 @@
+ // Copyright 2016 Dolphin Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
++
+ #include "VideoBackends/Vulkan/StateTracker.h"
+ 
+ #include "Common/Assert.h"
+@@ -636,6 +640,10 @@ void StateTracker::UpdateUtilityDescriptorSet()
+                           m_bindings.samplers.data(),
+                           nullptr,
+                           nullptr};
++#if !(defined(__APPLE__) && TARGET_OS_SIMULATOR)
++    // Texel: the iOS Simulator's Metal cannot make a texture view of a CPU-visible buffer ("Linear
++    // texture can only be created on buffers with MTLStorageModePrivate in the simulator"), so the
++    // texel buffer is left unbound there. Nothing reads it: see VulkanContext::PopulateBackendInfo.
+     dswrites[writes++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                           nullptr,
+                           m_utility_descriptor_sets[1],
+@@ -646,6 +654,7 @@ void StateTracker::UpdateUtilityDescriptorSet()
+                           nullptr,
+                           nullptr,
+                           m_bindings.texel_buffers.data()};
++#endif
+ 
+     m_dirty_flags = (m_dirty_flags & ~DIRTY_FLAG_UTILITY_BINDINGS) | DIRTY_FLAG_DESCRIPTOR_SETS;
+   }
+diff --git a/Source/Core/VideoBackends/Vulkan/VKVertexManager.cpp b/Source/Core/VideoBackends/Vulkan/VKVertexManager.cpp
+index 18c5ad5..561862b 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKVertexManager.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKVertexManager.cpp
+@@ -1,6 +1,10 @@
+ // Copyright 2016 Dolphin Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
++
+ #include "VideoBackends/Vulkan/VKVertexManager.h"
+ 
+ #include <algorithm>
+@@ -175,8 +179,16 @@ void VertexManager::CommitBuffer(u32 num_vertices, u32 vertex_stride, u32 num_in
+   const u32 vertex_data_size = num_vertices * vertex_stride;
+   const u32 index_data_size = num_indices * sizeof(u16);
+ 
++#if defined(__APPLE__) && TARGET_OS_SIMULATOR
++  // Texel: the iOS Simulator's GPU cannot draw with a non-zero base vertex, so there the vertex
++  // buffer is bound at this batch's offset instead.
++  const u32 vertex_buffer_offset = m_vertex_stream_buffer->GetCurrentOffset();
++  *out_base_vertex = 0;
++#else
++  const u32 vertex_buffer_offset = 0;
+   *out_base_vertex =
+       vertex_stride > 0 ? (m_vertex_stream_buffer->GetCurrentOffset() / vertex_stride) : 0;
++#endif
+   *out_base_index = m_index_stream_buffer->GetCurrentOffset() / sizeof(u16);
+ 
+   m_vertex_stream_buffer->CommitMemory(vertex_data_size);
+@@ -185,8 +197,9 @@ void VertexManager::CommitBuffer(u32 num_vertices, u32 vertex_stride, u32 num_in
+   ADDSTAT(g_stats.this_frame.bytes_vertex_streamed, static_cast<int>(vertex_data_size));
+   ADDSTAT(g_stats.this_frame.bytes_index_streamed, static_cast<int>(index_data_size));
+ 
+-  StateTracker::GetInstance()->SetVertexBuffer(m_vertex_stream_buffer->GetBuffer(), 0,
+-                                               VERTEX_STREAM_BUFFER_SIZE);
++  StateTracker::GetInstance()->SetVertexBuffer(m_vertex_stream_buffer->GetBuffer(),
++                                               vertex_buffer_offset,
++                                               VERTEX_STREAM_BUFFER_SIZE - vertex_buffer_offset);
+   StateTracker::GetInstance()->SetIndexBuffer(m_index_stream_buffer->GetBuffer(), 0,
+                                               VK_INDEX_TYPE_UINT16);
+ }
+diff --git a/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp b/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
+index 5f76a85..bdbcfd2 100644
+--- a/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
+@@ -1,6 +1,10 @@
+ // Copyright 2016 Dolphin Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
++
+ #include "VideoBackends/Vulkan/VulkanContext.h"
+ 
+ #include <algorithm>
+@@ -430,6 +434,12 @@ void VulkanContext::PopulateBackendInfo(BackendInfo* backend_info)
+   backend_info->bSupportsMultithreading = true;             // Assumed support.
+   backend_info->bSupportsComputeShaders = true;             // Assumed support.
+   backend_info->bSupportsGPUTextureDecoding = true;         // Assumed support.
++#if defined(__APPLE__) && TARGET_OS_SIMULATOR
++  // Texel: both features read texel buffers, which the iOS Simulator's Metal cannot provide on
++  // CPU-visible buffers. Paletted textures are decoded on the CPU in the simulator instead.
++  backend_info->bSupportsPaletteConversion = false;
++  backend_info->bSupportsGPUTextureDecoding = false;
++#endif
+   backend_info->bSupportsBitfield = true;                   // Assumed support.
+   backend_info->bSupportsPartialDepthCopies = true;         // Assumed support.
+   backend_info->bSupportsShaderBinaries = true;             // Assumed support.

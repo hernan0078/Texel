@@ -1,0 +1,1041 @@
+diff --git a/pcsx2/CMakeLists.txt b/pcsx2/CMakeLists.txt
+index 8772cfe..e1bf308 100644
+--- a/pcsx2/CMakeLists.txt
++++ b/pcsx2/CMakeLists.txt
+@@ -2002,6 +2002,14 @@ endif()
+ if(NOT MSVC)
+ 	set_source_files_properties(GS/Renderers/HW/GSTextureUpscaler.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+ endif()
++
++# Texel: the fast EE interpreter in Interpreter.cpp ends every instruction handler with its own
++# indirect branch to the next one. Tail merging folds those into a few shared branches, which the
++# branch predictor then gets wrong far more often (about 15% slower on branchy code on an M-series
++# core), so it is off for that file.
++if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
++	set_source_files_properties(Interpreter.cpp PROPERTIES COMPILE_OPTIONS "-mllvm;-enable-tail-merge=false")
++endif()
+ if(COMMAND target_precompile_headers)
+ 	message("Using precompiled headers.")
+ 	target_precompile_headers(PCSX2_FLAGS INTERFACE PrecompiledHeader.h)
+diff --git a/pcsx2/EECycleRate.cpp b/pcsx2/EECycleRate.cpp
+index 4591400..fba13db 100644
+--- a/pcsx2/EECycleRate.cpp
++++ b/pcsx2/EECycleRate.cpp
+@@ -25,7 +25,6 @@ namespace
+ 	// CPU-thread owned. Plain scalars: every writer and every reader that
+ 	// matters is the CPU thread. Anything cross-thread (the overlay) gets a
+ 	// published snapshot instead of reaching in here.
+-	s8  s_effective = 0;
+ 	u32 s_transitions = 0;
+ 
+ 	EECycleRate::ResetGenerations s_generations = {};
+@@ -41,9 +40,12 @@ namespace
+ 	}
+ } // namespace
+ 
++// Texel: a named global so the interpreter can read it inline (EECycleRate::g_effective).
++s8 EECycleRate::g_effective = 0;
++
+ s8 EECycleRate::GetEffective()
+ {
+-	return s_effective;
++	return g_effective;
+ }
+ 
+ s8 EECycleRate::GetConfigured()
+@@ -53,7 +55,7 @@ s8 EECycleRate::GetConfigured()
+ 
+ void EECycleRate::SyncToConfigured()
+ {
+-	s_effective = GetConfigured();
++	g_effective = GetConfigured();
+ }
+ 
+ s8 EECycleRate::GetFloor()
+@@ -75,11 +77,11 @@ bool EECycleRate::ApplyEffective(s8 selector, const char* reason)
+ 		return false;
+ 	}
+ 
+-	if (selector == s_effective)
++	if (selector == g_effective)
+ 		return true;
+ 
+-	const s8 old = s_effective;
+-	s_effective = selector;
++	const s8 old = g_effective;
++	g_effective = selector;
+ 	s_transitions++;
+ 
+ 	// The EE recompiler bakes the selector into charge immediates that can be
+diff --git a/pcsx2/EECycleRate.h b/pcsx2/EECycleRate.h
+index c7ddecb..d4e971e 100644
+--- a/pcsx2/EECycleRate.h
++++ b/pcsx2/EECycleRate.h
+@@ -32,6 +32,9 @@ namespace EECycleRate
+ 	// The value all runtime consumers read. CPU-thread owned.
+ 	s8 GetEffective();
+ 
++	// Texel: the value GetEffective returns, for the interpreter's per-branch charge. CPU-thread owned.
++	extern s8 g_effective;
++
+ 	// EmuConfig.Speedhacks.EECycleRate — the configured baseline.
+ 	s8 GetConfigured();
+ 
+diff --git a/pcsx2/Interpreter.cpp b/pcsx2/Interpreter.cpp
+index 572e794..27a4a3a 100644
+--- a/pcsx2/Interpreter.cpp
++++ b/pcsx2/Interpreter.cpp
+@@ -15,6 +15,11 @@
+ #include "common/FastJmp.h"
+ 
+ #include <float.h>
++#include <cstdlib>
++#include <cstring>
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
+ 
+ using namespace R5900;		// for OPCODE and OpcodeImpl
+ 
+@@ -300,11 +305,10 @@ static __fi bool execCachedI(u32 pc, u32 code, const OPCODE& opcode)
+ 	return (opcode.flags & IS_BRANCH) == 0 && cpuRegs.pc == (pc + 4);
+ }
+ 
+-static __fi void _doBranch_shared(u32 tar)
++// Texel: the part of _doBranch_shared after the delay slot, shared with the fast interpreter, which
++// runs the delay slot itself.
++static __fi void _doBranch_afterDelaySlot(u32 tar)
+ {
+-	branch2 = cpuRegs.branch = 1;
+-	execI();
+-
+ 	// branch being 0 means an exception was thrown, since only the exception
+ 	// handler should ever clear it.
+ 
+@@ -349,6 +353,13 @@ static __fi void _doBranch_shared(u32 tar)
+ 	}
+ }
+ 
++static __fi void _doBranch_shared(u32 tar)
++{
++	branch2 = cpuRegs.branch = 1;
++	execI();
++	_doBranch_afterDelaySlot(tar);
++}
++
+ static void doBranch( u32 target )
+ {
+ 	_doBranch_shared( target );
+@@ -632,11 +643,20 @@ static void intReserve()
+ 	// fixme : detect cpu for use the optimize asm code
+ }
+ 
++namespace EEFast
++{
++	static void Reset();
++	static void Clear(u32 addr, u32 size);
++	[[noreturn]] static void Run();
++	extern const bool s_classic;
++}
++
+ static void intReset()
+ {
+ 	cpuRegs.branch = 0;
+ 	branch2 = 0;
+ 	NoJITImprovements::ResetEEBlockCache();
++	EEFast::Reset();
+ }
+ 
+ // The event test instance for the IOP thread mode in effect. The interpreter reaches it through this
+@@ -683,6 +703,831 @@ static void intCancelInstruction()
+ 	fastjmp_jmp(&intJmpBuf, 0);
+ }
+ 
++// --------------------------------------------------------------------------------------
++//  Texel: fast EE interpreter (still a plain interpreter: no generated code)
++// --------------------------------------------------------------------------------------
++// Each block of up to 32 instructions is decoded once into records with the register numbers and
++// the immediate already extracted. The common instructions (integer ALU, loads and stores to RAM,
++// branches and jumps with their delay slot) run inline in one threaded loop; everything else, and
++// any load or store that does not hit plain memory, goes through the instruction's own interpret()
++// exactly as before, with cpuRegs.pc, cpuRegs.code and the cycle count brought up to date first.
++//
++// Cycle accounting is identical to the classic loop: cpuBlockCycles is only read by
++// intUpdateCPUCycles, so it is brought up to date (with each instruction's cycles in the same
++// order) before anything that can call it: a branch, a generic instruction, a slow memory access,
++// and every exit from a block.
++//
++// Blocks are not compared with RAM on every run. A RAM page with decoded code is write-protected
++// (mmap_MarkCountedRamPage, the recompiler's mechanism); a write to it faults, PageFaultHandler
++// unprotects it, marks it ProtMode_Manual and calls Cpu->Clear, which bumps the page's generation
++// and so drops its blocks. Blocks in manual pages, outside RAM, or with TEXEL_EE_SMC=check are
++// compared with memory on every run, as before; manual pages get protected again after a while,
++// as the recompiler does. Each run also checks that the virtual page still maps to the same host
++// memory, so TLB changes need no special handling.
++//
++// TEXEL_EE_INTERP=classic in the environment (read once when the core loads) selects the previous
++// loop.
++
++namespace EEFast
++{
++	static bool ReadEnvIs(const char* name, const char* value)
++	{
++		const char* env = std::getenv(name);
++		return env && std::strcmp(env, value) == 0;
++	}
++
++	extern const bool s_classic = ReadEnvIs("TEXEL_EE_INTERP", "classic");
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++	// Compare guest instructions with ordinary RAM on iOS, including after stores.
++	static constexpr bool s_smcCheck = true;
++#else
++	static const bool s_smcCheck = ReadEnvIs("TEXEL_EE_SMC", "check");
++#endif
++
++#define EEFAST_OPS(X) \
++	X(GENERIC) X(GENERIC_BR) X(GENERIC_COP0) X(END) X(NOP) \
++	X(SLL) X(SRL) X(SRA) X(SLLV) X(SRLV) X(SRAV) \
++	X(DSLL) X(DSRL) X(DSRA) X(DSLLV) X(DSRLV) X(DSRAV) \
++	X(ADDU) X(SUBU) X(DADDU) X(DSUBU) X(AND) X(OR) X(XOR) X(NOR) X(SLT) X(SLTU) X(MOVE) \
++	X(MOVZ) X(MOVN) X(MFHI) X(MFLO) X(MTHI) X(MTLO) X(MULT) X(MULTU) \
++	X(ADDIU) X(DADDIU) X(ANDI) X(ORI) X(XORI) X(SLTI) X(SLTIU) X(LUI) \
++	X(LB) X(LBU) X(LH) X(LHU) X(LW) X(LWU) X(LD) X(LQ) X(LWC1) \
++	X(SB) X(SH) X(SW) X(SD) X(SQ) X(SWC1) \
++	X(BEQ) X(BNE) X(BLEZ) X(BGTZ) X(BLTZ) X(BGEZ) X(BLTZAL) X(BGEZAL) \
++	X(BEQL) X(BNEL) X(BLEZL) X(BGTZL) X(BLTZL) X(BGEZL) X(BLTZALL) X(BGEZALL) \
++	X(J) X(JAL) X(JR) X(JALR)
++
++	enum : u8
++	{
++#define EEFAST_ENUM(name) OP_##name,
++		EEFAST_OPS(EEFAST_ENUM)
++#undef EEFAST_ENUM
++		OP_COUNT
++	};
++
++	struct Insn
++	{
++		const void* h; // the loop's label for op
++		u8 op;
++		u8 rd, rs, rt;
++		u32 imm;   // sign- or zero-extended immediate, shift amount, or branch/jump target
++		u32 code;  // the instruction word
++		u16 csum;  // cycles (eighths, before the Config multiplier) from block start through this one
++		u16 pad;
++		const R5900::OPCODE* opc;
++	};
++	static_assert(sizeof(Insn) == 32);
++	// Insn::pad flags on branches.
++	static constexpr u16 INSN_DELAY_DECODED = 1; // the delay slot word is decoded in the next record
++	static constexpr u16 INSN_FALLS_THROUGH = 2; // not taken, execution goes on in this block
++
++	// Run's label table, published when it starts so that Build can store label addresses.
++	static const void* const* s_labelTable = nullptr;
++
++	static constexpr u32 CAPACITY = 32;
++	static constexpr u32 TABLE_SIZE = 8192;
++	static constexpr u32 INVALID_PC = 0xFFFFFFFFu;
++	static constexpr u32 RAM_PAGES = Ps2MemSize::TotalRam >> 12;
++	static constexpr u32 NO_PAGE = RAM_PAGES; // generation slot that never changes
++
++	enum : u8
++	{
++		KIND_PROTECTED, // RAM page under write protection: no compare
++		KIND_MANUAL,    // compared with memory on every run
++	};
++
++	struct alignas(64) Block
++	{
++		u32 pc = INVALID_PC;
++		u32 gen = 0;
++		u32 ppage = NO_PAGE;
++		u8 count = 0;  // instructions run by the loop, the last one included
++		u8 kind = KIND_MANUAL;
++		u8 words = 0;  // instruction words the block was decoded from (delay slot included)
++		u8 pad = 0;
++		uptr host = 0; // host address of pc
++		// The block that ran next after a taken branch or jump [0] and after falling through [1], and the
++		// s_epoch when that was recorded: still valid while s_epoch has not moved. Protected blocks only.
++		Block* link[2] = {};
++		u32 link_epoch[2] = {};
++		Insn insn[CAPACITY + 1];
++	};
++
++	static Block s_blocks[TABLE_SIZE];
++	static u32 s_pageGen[RAM_PAGES + 1];
++	// Bumped by every clear and reset: a block that sees it change stops after the current instruction.
++	static u32 s_epoch = 0;
++	// Re-protection of manual pages, as in the recompilers (manual_page / manual_counter).
++	static u16 s_manualWords[RAM_PAGES];
++	static u8 s_manualResets[RAM_PAGES];
++
++	static __fi u32 Hash(u32 pc)
++	{
++		const u32 i = pc >> 2;
++		return (i ^ (i >> 13) ^ (i >> 21)) & (TABLE_SIZE - 1);
++	}
++
++	static void Reset()
++	{
++		for (Block& b : s_blocks)
++			b.pc = INVALID_PC;
++		std::memset(s_manualWords, 0, sizeof(s_manualWords));
++		std::memset(s_manualResets, 0, sizeof(s_manualResets));
++		s_epoch++;
++	}
++
++	// Addr is a physical address from the page fault handler, or a virtual one from a TLB change
++	// (those are covered by the host address check anyway). Size is in words.
++	static void Clear(u32 addr, u32 size)
++	{
++		s_epoch++;
++		const u32 p = addr & 0x1FFFFFFFu;
++		if (p >= Ps2MemSize::TotalRam || size == 0)
++			return;
++		const u64 end = std::min<u64>(static_cast<u64>(p) + static_cast<u64>(size) * 4, Ps2MemSize::TotalRam);
++		for (u32 page = p >> 12; page < ((end + 0xFFF) >> 12); page++)
++			s_pageGen[page]++;
++	}
++
++	static __fi bool ContainsThreadStack(u32 pc)
++	{
++		// The kernel context save area and the EENULL thread context: always compared, as in the recompilers.
++		return ((pc >> 12) == 0x81) || ((pc >> 12) == 0x80001);
++	}
++
++	static void ReprotectPage(u32 ppage)
++	{
++		// A manual page that ran a while without a write: protect it again (the recompiler's dyna_page_reset).
++		s_manualResets[ppage]++;
++		const u32 host_first = (ppage << 12) & ~static_cast<u32>(__pagemask);
++		Clear(host_first, __pagesize / 4);
++		mmap_MarkCountedRamPage(ppage << 12);
++	}
++
++	static __fi void Decode(Insn& d, u32 code, const R5900::OPCODE& opc, u32 ipc)
++	{
++		const u32 rs = (code >> 21) & 0x1F, rt = (code >> 16) & 0x1F, rd = (code >> 11) & 0x1F, sa = (code >> 6) & 0x1F;
++		const u32 simm = static_cast<u32>(static_cast<s32>(static_cast<s16>(code)));
++		const u32 uimm = code & 0xFFFF;
++		const u32 btarget = ipc + 4 + (simm << 2);
++		d.op = OP_GENERIC;
++		d.rd = rd;
++		d.rs = rs;
++		d.rt = rt;
++		d.imm = simm;
++		d.code = code;
++		d.pad = 0;
++		d.opc = &opc;
++
++		namespace I = R5900::Interpreter::OpcodeImpl;
++		void (*expect)() = nullptr; // the interpret() the opcode table must agree on
++		// Destination r0: no effect at all for these, so they become NOPs (loads keep their memory access).
++		auto alu_rd = [&](u8 op, u32 imm, void (*fn)()) { d.op = rd ? op : OP_NOP; d.imm = imm; expect = fn; };
++		auto alu_rt = [&](u8 op, u32 imm, void (*fn)()) { d.op = rt ? op : OP_NOP; d.imm = imm; expect = fn; };
++		auto load = [&](u8 op, void (*fn)()) { if (rt) d.op = op; expect = fn; };
++		auto plain = [&](u8 op, void (*fn)()) { d.op = op; expect = fn; };
++		auto branch = [&](u8 op, u32 target, void (*fn)()) { d.op = op; d.imm = target; expect = fn; };
++
++		const u32 jtarget = ((code & 0x03FFFFFF) << 2) + ((ipc + 4) & 0xF0000000);
++		switch (code >> 26)
++		{
++			case 0x00: // SPECIAL
++				switch (code & 0x3F)
++				{
++					case 0x00: alu_rd(OP_SLL, sa, I::SLL); break;
++					case 0x02: alu_rd(OP_SRL, sa, I::SRL); break;
++					case 0x03: alu_rd(OP_SRA, sa, I::SRA); break;
++					case 0x04: alu_rd(OP_SLLV, 0, I::SLLV); break;
++					case 0x06: alu_rd(OP_SRLV, 0, I::SRLV); break;
++					case 0x07: alu_rd(OP_SRAV, 0, I::SRAV); break;
++					case 0x08: plain(OP_JR, I::JR); break;
++					case 0x09: plain(OP_JALR, I::JALR); break;
++					case 0x0A: alu_rd(OP_MOVZ, 0, I::MOVZ); break;
++					case 0x0B: alu_rd(OP_MOVN, 0, I::MOVN); break;
++					case 0x10: alu_rd(OP_MFHI, 0, I::MFHI); break;
++					case 0x11: plain(OP_MTHI, I::MTHI); break;
++					case 0x12: alu_rd(OP_MFLO, 0, I::MFLO); break;
++					case 0x13: plain(OP_MTLO, I::MTLO); break;
++					case 0x14: alu_rd(OP_DSLLV, 0, I::DSLLV); break;
++					case 0x16: alu_rd(OP_DSRLV, 0, I::DSRLV); break;
++					case 0x17: alu_rd(OP_DSRAV, 0, I::DSRAV); break;
++					case 0x18: plain(OP_MULT, I::MULT); break;
++					case 0x19: plain(OP_MULTU, I::MULTU); break;
++					case 0x21: alu_rd(OP_ADDU, 0, I::ADDU); break;
++					case 0x23: alu_rd(OP_SUBU, 0, I::SUBU); break;
++					case 0x24: alu_rd(OP_AND, 0, I::AND); break;
++					case 0x25: alu_rd(rt == 0 ? OP_MOVE : OP_OR, 0, I::OR); break;
++					case 0x26: alu_rd(OP_XOR, 0, I::XOR); break;
++					case 0x27: alu_rd(OP_NOR, 0, I::NOR); break;
++					case 0x2A: alu_rd(OP_SLT, 0, I::SLT); break;
++					case 0x2B: alu_rd(OP_SLTU, 0, I::SLTU); break;
++					case 0x2D: alu_rd(rt == 0 ? OP_MOVE : OP_DADDU, 0, I::DADDU); break;
++					case 0x2F: alu_rd(OP_DSUBU, 0, I::DSUBU); break;
++					case 0x38: alu_rd(OP_DSLL, sa, I::DSLL); break;
++					case 0x3A: alu_rd(OP_DSRL, sa, I::DSRL); break;
++					case 0x3B: alu_rd(OP_DSRA, sa, I::DSRA); break;
++					case 0x3C: alu_rd(OP_DSLL, sa + 32, I::DSLL32); break;
++					case 0x3E: alu_rd(OP_DSRL, sa + 32, I::DSRL32); break;
++					case 0x3F: alu_rd(OP_DSRA, sa + 32, I::DSRA32); break;
++					default: break;
++				}
++				break;
++			case 0x01: // REGIMM
++				switch (rt)
++				{
++					case 0x00: branch(OP_BLTZ, btarget, I::BLTZ); break;
++					case 0x01: branch(OP_BGEZ, btarget, I::BGEZ); break;
++					case 0x02: branch(OP_BLTZL, btarget, I::BLTZL); break;
++					case 0x03: branch(OP_BGEZL, btarget, I::BGEZL); break;
++					case 0x10: branch(OP_BLTZAL, btarget, I::BLTZAL); break;
++					case 0x11: branch(OP_BGEZAL, btarget, I::BGEZAL); break;
++					case 0x12: branch(OP_BLTZALL, btarget, I::BLTZALL); break;
++					case 0x13: branch(OP_BGEZALL, btarget, I::BGEZALL); break;
++					default: break;
++				}
++				break;
++			case 0x02: branch(OP_J, jtarget, I::J); break;
++			case 0x03: branch(OP_JAL, jtarget, I::JAL); break;
++			case 0x04: branch(OP_BEQ, btarget, I::BEQ); break;
++			case 0x05: branch(OP_BNE, btarget, I::BNE); break;
++			case 0x06: branch(OP_BLEZ, btarget, I::BLEZ); break;
++			case 0x07: branch(OP_BGTZ, btarget, I::BGTZ); break;
++			case 0x09: alu_rt(OP_ADDIU, simm, I::ADDIU); break;
++			case 0x0A: alu_rt(OP_SLTI, simm, I::SLTI); break;
++			case 0x0B: alu_rt(OP_SLTIU, simm, I::SLTIU); break;
++			case 0x0C: alu_rt(OP_ANDI, uimm, I::ANDI); break;
++			case 0x0D: alu_rt(OP_ORI, uimm, I::ORI); break;
++			case 0x0E: alu_rt(OP_XORI, uimm, I::XORI); break;
++			case 0x0F: alu_rt(OP_LUI, code << 16, I::LUI); break;
++			case 0x14: branch(OP_BEQL, btarget, I::BEQL); break;
++			case 0x15: branch(OP_BNEL, btarget, I::BNEL); break;
++			case 0x16: branch(OP_BLEZL, btarget, I::BLEZL); break;
++			case 0x17: branch(OP_BGTZL, btarget, I::BGTZL); break;
++			case 0x19: alu_rt(OP_DADDIU, simm, I::DADDIU); break;
++			case 0x1E: load(OP_LQ, I::LQ); break;
++			case 0x1F: plain(OP_SQ, I::SQ); break;
++			case 0x20: load(OP_LB, I::LB); break;
++			case 0x21: load(OP_LH, I::LH); break;
++			case 0x23: load(OP_LW, I::LW); break;
++			case 0x24: load(OP_LBU, I::LBU); break;
++			case 0x25: load(OP_LHU, I::LHU); break;
++			case 0x27: load(OP_LWU, I::LWU); break;
++			case 0x28: plain(OP_SB, I::SB); break;
++			case 0x29: plain(OP_SH, I::SH); break;
++			case 0x2B: plain(OP_SW, I::SW); break;
++			case 0x31: plain(OP_LWC1, I::LWC1); break;
++			case 0x37: load(OP_LD, I::LD); break;
++			case 0x39: plain(OP_SWC1, I::SWC1); break;
++			case 0x3F: plain(OP_SD, I::SD); break;
++			default: break;
++		}
++
++		// The decode above must agree with the opcode table; anything it does not know stays generic.
++		if (expect != opc.interpret || (opc.flags & IS_BRANCH) != (d.op >= OP_BEQ ? IS_BRANCH : 0u))
++		{
++			d.op = (opc.flags & IS_BRANCH) ? OP_GENERIC_BR : ((code >> 26) == 0x10) ? OP_GENERIC_COP0 : OP_GENERIC;
++			d.imm = simm;
++		}
++	}
++
++	static __fi bool IsFastBranch(u8 op) { return op >= OP_BEQ; }
++	static __fi bool IsCondBranch(u8 op) { return op >= OP_BEQ && op <= OP_BGEZALL; }
++	static __fi bool IsLikely(u8 op) { return op >= OP_BEQL && op <= OP_BGEZALL; }
++
++	static Block* Build(Block& b, u32 pc)
++	{
++		using namespace vtlb_private;
++		b.pc = INVALID_PC;
++
++		const auto vmv = vtlbdata.vmap[pc >> VTLB_PAGE_BITS];
++		if (vmv.isHandler(pc) || (pc & 3))
++			return nullptr;
++		const uptr host = vmv.assumePtr(pc);
++		const u32* mem = reinterpret_cast<const u32*>(host);
++
++		u32 ppage = NO_PAGE;
++		u8 kind = KIND_MANUAL;
++		const uptr ram_offset = host - reinterpret_cast<uptr>(eeMem->Main);
++		if (ram_offset < Ps2MemSize::ExposedRam)
++		{
++			ppage = static_cast<u32>(ram_offset >> 12);
++			if (!s_smcCheck)
++			{
++				const vtlb_ProtectionMode mode = ContainsThreadStack(pc) ? ProtMode_Manual : mmap_GetRamPageInfo(static_cast<u32>(ram_offset));
++				if (mode == ProtMode_None || mode == ProtMode_Write)
++				{
++					mmap_MarkCountedRamPage(static_cast<u32>(ram_offset));
++					s_manualWords[ppage] = 0;
++					kind = KIND_PROTECTED;
++				}
++			}
++		}
++
++		u32 n = 0, csum = 0, ipc = pc;
++		bool predecoded = false; // insn[n] is a delay slot already decoded, now also the fall-through path
++		for (;;)
++		{
++			Insn& d = b.insn[n];
++			if (!predecoded)
++			{
++				const u32 code = mem[n];
++				const R5900::OPCODE& opc = R5900::GetInstruction(code);
++				Decode(d, code, opc, ipc);
++				csum += opc.cycles;
++				d.csum = static_cast<u16>(csum);
++			}
++			else
++			{
++				csum = d.csum;
++				predecoded = false;
++			}
++			n++;
++
++			const bool page_end = ((ipc + 4) & VTLB_PAGE_MASK) == 0;
++			if (d.opc->flags & IS_BRANCH)
++			{
++				// Keep the delay slot after the branch when it is on the same page.
++				bool have_delay = false;
++				if (!page_end)
++				{
++					const u32 dcode = mem[n];
++					const R5900::OPCODE& dopc = R5900::GetInstruction(dcode);
++					Insn& ds = b.insn[n];
++					Decode(ds, dcode, dopc, ipc + 4);
++					ds.csum = static_cast<u16>(csum + dopc.cycles);
++					// A branch in a delay slot is undefined; leave that case to the classic path.
++					have_delay = (dopc.flags & IS_BRANCH) == 0;
++				}
++				if (!have_delay && IsFastBranch(d.op))
++					d.op = OP_GENERIC_BR;
++				d.pad = page_end ? 0 : INSN_DELAY_DECODED;
++
++				// Superblock: a conditional branch that is not taken goes on inside the block, with the delay
++				// slot (or, for a likely branch, the instruction after it) as the next instruction.
++				if (IsCondBranch(d.op) && n < CAPACITY)
++				{
++					d.pad |= INSN_FALLS_THROUGH;
++					if (!IsLikely(d.op))
++					{
++						predecoded = true;
++						ipc += 4;
++						continue;
++					}
++					// Likely: the delay slot is skipped and its cycles are not charged on this path.
++					n++;
++					ipc += 8;
++					if ((ipc & VTLB_PAGE_MASK) == 0 || n >= CAPACITY)
++					{
++						// The next instruction is on another page (or there is no room): stop here.
++						Insn& end = b.insn[n];
++						end.op = OP_END;
++						end.csum = static_cast<u16>(csum);
++						b.words = static_cast<u8>(n);
++						break;
++					}
++					continue;
++				}
++				b.words = static_cast<u8>(n + (page_end ? 0 : 1));
++				break;
++			}
++			if ((d.code >> 26) == 0x10 || page_end || n == CAPACITY)
++			{
++				// COP0 can change address translation or the cycle multiplier: end after it.
++				Insn& end = b.insn[n];
++				end.op = OP_END;
++				end.csum = static_cast<u16>(csum);
++				b.words = static_cast<u8>(n);
++				break;
++			}
++			ipc += 4;
++		}
++
++		for (u32 i = 0; i <= n; i++)
++			b.insn[i].h = s_labelTable[b.insn[i].op];
++		b.count = static_cast<u8>(n);
++		b.kind = kind;
++		b.ppage = ppage;
++		b.gen = s_pageGen[ppage];
++		b.host = host;
++		b.pc = pc;
++		return &b;
++	}
++
++	static __fi bool MatchesMemory(const Block& b)
++	{
++		const u32* mem = reinterpret_cast<const u32*>(b.host);
++		u32 diff = 0;
++		for (u32 i = 0; i < b.words; i++)
++			diff |= mem[i] ^ b.insn[i].code;
++		return diff == 0;
++	}
++
++	static __fi Block* Lookup(u32 pc)
++	{
++		using namespace vtlb_private;
++		Block& b = s_blocks[Hash(pc)];
++		if (b.pc == pc && vtlbdata.vmap[pc >> VTLB_PAGE_BITS].assumePtr(pc) == b.host) [[likely]]
++		{
++			if (b.kind == KIND_PROTECTED)
++			{
++				if (s_pageGen[b.ppage] == b.gen) [[likely]]
++					return &b;
++			}
++			else if (MatchesMemory(b))
++			{
++				// Manual RAM pages go back to write protection after enough runs, at most a few times.
++				if (b.ppage != NO_PAGE && !s_smcCheck && !ContainsThreadStack(pc) && s_manualResets[b.ppage] <= 3)
++				{
++					const u32 sum = s_manualWords[b.ppage] + b.words;
++					s_manualWords[b.ppage] = static_cast<u16>(sum);
++					if (sum > 0xFFFF) [[unlikely]]
++					{
++						ReprotectPage(b.ppage);
++						return Build(b, pc);
++					}
++				}
++				return &b;
++			}
++		}
++		return Build(b, pc);
++	}
++} // namespace EEFast
++
++static __fi void fastUpdateCPUCycles()
++{
++	if (EECycleRate::g_effective == 0) [[likely]]
++	{
++		// intUpdateCPUCycles for the default cycle rate.
++		const u32 scale_cycles = cpuBlockCycles >> 3;
++		cpuRegs.cycle += (scale_cycles < 1) ? 1 : scale_cycles;
++		cpuBlockCycles &= 0x7;
++	}
++	else
++	{
++		intUpdateCPUCycles();
++	}
++}
++
++static __fi void fastEventTest()
++{
++	if (cpuRegs.cycle < cpuRegs.nextEventCycle && !intExitExecution) [[likely]]
++		return;
++	intEventTest();
++}
++
++namespace EEFast
++{
++	using namespace vtlb_private;
++
++	// The fast forms of the memory instructions: false when the access is not to plain memory or is
++	// misaligned, and the generic instruction must run instead.
++	template <typename T>
++	static __fi T* DirectPtr(u32 addr)
++	{
++		const auto vmv = vtlbdata.vmap[addr >> VTLB_PAGE_BITS];
++		if (vmv.isHandler(addr) || (addr & (sizeof(T) - 1)))
++			return nullptr;
++		return reinterpret_cast<T*>(vmv.assumePtr(addr));
++	}
++
++	static __fi u32 Addr(const GPR_reg* R, const Insn* in) { return R[in->rs].UL[0] + in->imm; }
++
++	// The fast form of one instruction, OP known at compile time. Returns false when the generic
++	// interpreter must run it instead (a load or store that is not to plain memory, or misaligned).
++	template <u8 OP>
++	static __fi bool RunOp(GPR_reg* R, const Insn* in)
++	{
++		switch (OP)
++		{
++			case OP_NOP: return true;
++			case OP_SLL: R[in->rd].SD[0] = static_cast<s32>(R[in->rt].UL[0] << in->imm); return true;
++			case OP_SRL: R[in->rd].SD[0] = static_cast<s32>(R[in->rt].UL[0] >> in->imm); return true;
++			case OP_SRA: R[in->rd].SD[0] = static_cast<s32>(R[in->rt].SL[0] >> in->imm); return true;
++			case OP_SLLV: R[in->rd].SD[0] = static_cast<s32>(R[in->rt].UL[0] << (R[in->rs].UL[0] & 0x1F)); return true;
++			case OP_SRLV: R[in->rd].SD[0] = static_cast<s32>(R[in->rt].UL[0] >> (R[in->rs].UL[0] & 0x1F)); return true;
++			case OP_SRAV: R[in->rd].SD[0] = static_cast<s32>(R[in->rt].SL[0] >> (R[in->rs].UL[0] & 0x1F)); return true;
++			case OP_DSLL: R[in->rd].UD[0] = R[in->rt].UD[0] << in->imm; return true;
++			case OP_DSRL: R[in->rd].UD[0] = R[in->rt].UD[0] >> in->imm; return true;
++			case OP_DSRA: R[in->rd].SD[0] = R[in->rt].SD[0] >> in->imm; return true;
++			case OP_DSLLV: R[in->rd].UD[0] = R[in->rt].UD[0] << (R[in->rs].UL[0] & 0x3F); return true;
++			case OP_DSRLV: R[in->rd].UD[0] = R[in->rt].UD[0] >> (R[in->rs].UL[0] & 0x3F); return true;
++			case OP_DSRAV: R[in->rd].SD[0] = R[in->rt].SD[0] >> (R[in->rs].UL[0] & 0x3F); return true;
++			case OP_ADDU: R[in->rd].SD[0] = static_cast<s32>(R[in->rs].UL[0] + R[in->rt].UL[0]); return true;
++			case OP_SUBU: R[in->rd].SD[0] = static_cast<s32>(R[in->rs].UL[0] - R[in->rt].UL[0]); return true;
++			case OP_DADDU: R[in->rd].UD[0] = R[in->rs].UD[0] + R[in->rt].UD[0]; return true;
++			case OP_DSUBU: R[in->rd].UD[0] = R[in->rs].UD[0] - R[in->rt].UD[0]; return true;
++			case OP_AND: R[in->rd].UD[0] = R[in->rs].UD[0] & R[in->rt].UD[0]; return true;
++			case OP_OR: R[in->rd].UD[0] = R[in->rs].UD[0] | R[in->rt].UD[0]; return true;
++			case OP_XOR: R[in->rd].UD[0] = R[in->rs].UD[0] ^ R[in->rt].UD[0]; return true;
++			case OP_NOR: R[in->rd].UD[0] = ~(R[in->rs].UD[0] | R[in->rt].UD[0]); return true;
++			case OP_SLT: R[in->rd].UD[0] = (R[in->rs].SD[0] < R[in->rt].SD[0]) ? 1 : 0; return true;
++			case OP_SLTU: R[in->rd].UD[0] = (R[in->rs].UD[0] < R[in->rt].UD[0]) ? 1 : 0; return true;
++			case OP_MOVE: R[in->rd].UD[0] = R[in->rs].UD[0]; return true;
++			case OP_MOVZ: if (R[in->rt].UD[0] == 0) R[in->rd].UD[0] = R[in->rs].UD[0]; return true;
++			case OP_MOVN: if (R[in->rt].UD[0] != 0) R[in->rd].UD[0] = R[in->rs].UD[0]; return true;
++			case OP_MFHI: R[in->rd].UD[0] = cpuRegs.HI.UD[0]; return true;
++			case OP_MFLO: R[in->rd].UD[0] = cpuRegs.LO.UD[0]; return true;
++			case OP_MTHI: cpuRegs.HI.UD[0] = R[in->rs].UD[0]; return true;
++			case OP_MTLO: cpuRegs.LO.UD[0] = R[in->rs].UD[0]; return true;
++			case OP_MULT:
++			{
++				const s64 res = static_cast<s64>(R[in->rs].SL[0]) * R[in->rt].SL[0];
++				cpuRegs.LO.SD[0] = static_cast<s32>(res & 0xffffffff);
++				cpuRegs.HI.SD[0] = static_cast<s32>(res >> 32);
++				if (in->rd)
++					R[in->rd].UD[0] = cpuRegs.LO.UD[0];
++				return true;
++			}
++			case OP_MULTU:
++			{
++				const u64 res = static_cast<u64>(R[in->rs].UL[0]) * R[in->rt].UL[0];
++				cpuRegs.LO.SD[0] = static_cast<s32>(res & 0xffffffff);
++				cpuRegs.HI.SD[0] = static_cast<s32>(res >> 32);
++				if (in->rd)
++					R[in->rd].UD[0] = cpuRegs.LO.UD[0];
++				return true;
++			}
++			case OP_ADDIU: R[in->rt].SD[0] = static_cast<s32>(R[in->rs].UL[0] + in->imm); return true;
++			case OP_DADDIU: R[in->rt].UD[0] = R[in->rs].UD[0] + static_cast<u64>(static_cast<s64>(static_cast<s32>(in->imm))); return true;
++			case OP_ANDI: R[in->rt].UD[0] = R[in->rs].UD[0] & in->imm; return true;
++			case OP_ORI: R[in->rt].UD[0] = R[in->rs].UD[0] | in->imm; return true;
++			case OP_XORI: R[in->rt].UD[0] = R[in->rs].UD[0] ^ in->imm; return true;
++			case OP_SLTI: R[in->rt].UD[0] = (R[in->rs].SD[0] < static_cast<s64>(static_cast<s32>(in->imm))) ? 1 : 0; return true;
++			case OP_SLTIU: R[in->rt].UD[0] = (R[in->rs].UD[0] < static_cast<u64>(static_cast<s64>(static_cast<s32>(in->imm)))) ? 1 : 0; return true;
++			case OP_LUI: R[in->rt].SD[0] = static_cast<s32>(in->imm); return true;
++
++			case OP_LB: { const s8* p = DirectPtr<s8>(Addr(R, in)); if (!p) return false; R[in->rt].SD[0] = *p; return true; }
++			case OP_LBU: { const u8* p = DirectPtr<u8>(Addr(R, in)); if (!p) return false; R[in->rt].UD[0] = *p; return true; }
++			case OP_LH: { const s16* p = DirectPtr<s16>(Addr(R, in)); if (!p) return false; R[in->rt].SD[0] = *p; return true; }
++			case OP_LHU: { const u16* p = DirectPtr<u16>(Addr(R, in)); if (!p) return false; R[in->rt].UD[0] = *p; return true; }
++			case OP_LW: { const s32* p = DirectPtr<s32>(Addr(R, in)); if (!p) return false; R[in->rt].SD[0] = *p; return true; }
++			case OP_LWU: { const u32* p = DirectPtr<u32>(Addr(R, in)); if (!p) return false; R[in->rt].UD[0] = *p; return true; }
++			case OP_LD: { const u64* p = DirectPtr<u64>(Addr(R, in)); if (!p) return false; R[in->rt].UD[0] = *p; return true; }
++			case OP_LQ: { const u128* p = DirectPtr<u128>(Addr(R, in) & ~0xFu); if (!p) return false; std::memcpy(&R[in->rt].UQ, p, 16); return true; }
++			case OP_LWC1: { const u32* p = DirectPtr<u32>(Addr(R, in)); if (!p) return false; fpuRegs.fpr[in->rt].SetWord(*p); return true; }
++			case OP_SB: { u8* p = DirectPtr<u8>(Addr(R, in)); if (!p) return false; *p = R[in->rt].UC[0]; return true; }
++			case OP_SH: { u16* p = DirectPtr<u16>(Addr(R, in)); if (!p) return false; *p = R[in->rt].US[0]; return true; }
++			case OP_SW: { u32* p = DirectPtr<u32>(Addr(R, in)); if (!p) return false; *p = R[in->rt].UL[0]; return true; }
++			case OP_SD: { u64* p = DirectPtr<u64>(Addr(R, in)); if (!p) return false; *p = R[in->rt].UD[0]; return true; }
++			case OP_SQ: { u128* p = DirectPtr<u128>(Addr(R, in) & ~0xFu); if (!p) return false; std::memcpy(p, &R[in->rt].UQ, 16); return true; }
++			case OP_SWC1: { u32* p = DirectPtr<u32>(Addr(R, in)); if (!p) return false; *p = fpuRegs.fpr[in->rt].Word(); return true; }
++			default: return false;
++		}
++	}
++
++	// The same for an op known only at run time (the delay slot after a fast branch).
++	static __fi bool RunSimple(GPR_reg* R, const Insn* in)
++	{
++		switch (in->op)
++		{
++#define EEFAST_CASE(name) case OP_##name: return RunOp<OP_##name>(R, in);
++			EEFAST_OPS(EEFAST_CASE)
++#undef EEFAST_CASE
++			default: return false;
++		}
++	}
++
++	static __fi void RunGeneric(const Insn* in, u32 ipc)
++	{
++		cpuRegs.pc = ipc + 4;
++		cpuRegs.code = in->code;
++		in->opc->interpret();
++	}
++
++	// The delay slot after a taken fast branch, as execI runs it from doBranch.
++	static __fi void RunDelaySlot(GPR_reg* R, const Insn* ds, u32 ds_pc, u32& done, u32 mult)
++	{
++		branch2 = cpuRegs.branch = 1;
++		cpuRegs.pc = ds_pc + 4;
++		cpuRegs.code = ds->code;
++		cpuBlockCycles += (ds->csum - done) * mult;
++		done = ds->csum;
++		if (!RunSimple(R, ds))
++		{
++			ds->opc->interpret();
++			if (ds->op == OP_GENERIC_COP0) [[unlikely]]
++				s_epoch++; // may have changed address translation: drop the block links
++		}
++	}
++
++	[[noreturn]] static void Run()
++	{
++		static const void* const s_labels[OP_COUNT] = {
++#define EEFAST_LABEL(name) &&L_##name,
++			EEFAST_OPS(EEFAST_LABEL)
++#undef EEFAST_LABEL
++		};
++
++		s_labelTable = s_labels;
++		GPR_reg* const R = cpuRegs.GPR.r;
++		const Insn* in;
++		Block* b;
++		Block* cur;
++		u32 ipc, done, mult, epoch, lslot;
++
++		for (;;)
++		{
++		dispatch:
++			{
++				s_cachedDelayPc = 0xFFFFFFFFu;
++				b = Lookup(cpuRegs.pc);
++				goto enter;
++			}
++		dispatch_taken:
++			lslot = 0;
++			goto dispatch_linked;
++		dispatch_fall:
++			lslot = 1;
++		dispatch_linked:
++			{
++				// The successor recorded the last time this block ended the same way, while nothing was
++				// cleared since (s_epoch); else a lookup, recorded for next time.
++				s_cachedDelayPc = 0xFFFFFFFFu;
++				const u32 pc = cpuRegs.pc;
++				Block* const next = cur->link[lslot];
++				if (next && cur->link_epoch[lslot] == s_epoch && next->pc == pc) [[likely]]
++				{
++					b = next;
++					goto enter;
++				}
++				b = Lookup(pc);
++				if (b && b->kind == KIND_PROTECTED && cur->kind == KIND_PROTECTED)
++				{
++					cur->link[lslot] = b;
++					cur->link_epoch[lslot] = s_epoch;
++				}
++			}
++		enter:
++			{
++				if (!b) [[unlikely]]
++				{
++					execI();
++					continue;
++				}
++				cur = b;
++				in = b->insn;
++				ipc = b->pc;
++				done = 0;
++				mult = 2 - ((cpuRegs.CP0.n.Config >> 18) & 0x1);
++				// Manual blocks stop after any store or generic instruction; the next lookup compares
++				// the rest with memory again.
++				epoch = (b->kind == KIND_PROTECTED) ? s_epoch : ~s_epoch;
++			}
++
++#define EEFAST_SYNC() do { cpuBlockCycles += (in->csum - done) * mult; done = in->csum; } while (0)
++#define EEFAST_NEXT() do { in++; ipc += 4; goto *in->h; } while (0)
++#define EEFAST_SIMPLE(name) L_##name: if (!RunOp<OP_##name>(R, in)) goto L_GENERIC; EEFAST_NEXT();
++#define EEFAST_STORE(name) L_##name: \
++			if (!RunOp<OP_##name>(R, in)) goto L_GENERIC; \
++			if (s_epoch != epoch) [[unlikely]] { EEFAST_SYNC(); cpuRegs.pc = ipc + 4; goto dispatch; } \
++			EEFAST_NEXT();
++
++			goto *in->h;
++
++		L_GENERIC:
++			EEFAST_SYNC();
++			RunGeneric(in, ipc);
++			if (cpuRegs.pc != ipc + 4 || s_epoch != epoch) [[unlikely]]
++				goto dispatch;
++			EEFAST_NEXT();
++
++		L_GENERIC_COP0:
++			// COP0 can change address translation (TLB writes): drop the block links. It ends the block.
++			EEFAST_SYNC();
++			RunGeneric(in, ipc);
++			s_epoch++;
++			goto dispatch;
++
++		L_GENERIC_BR:
++			EEFAST_SYNC();
++			if (in->pad & INSN_DELAY_DECODED)
++			{
++				// Hand the decoded delay slot to execI, as the classic loop does.
++				s_cachedDelayPc = ipc + 4;
++				s_cachedDelayCode = in[1].code;
++				s_cachedDelayOpcode = in[1].opc;
++			}
++			RunGeneric(in, ipc);
++			s_cachedDelayPc = 0xFFFFFFFFu;
++			goto dispatch;
++
++		L_END:
++			EEFAST_SYNC();
++			cpuRegs.pc = ipc;
++			goto dispatch_fall;
++
++			EEFAST_SIMPLE(NOP)
++			EEFAST_SIMPLE(SLL) EEFAST_SIMPLE(SRL) EEFAST_SIMPLE(SRA) EEFAST_SIMPLE(SLLV) EEFAST_SIMPLE(SRLV) EEFAST_SIMPLE(SRAV)
++			EEFAST_SIMPLE(DSLL) EEFAST_SIMPLE(DSRL) EEFAST_SIMPLE(DSRA) EEFAST_SIMPLE(DSLLV) EEFAST_SIMPLE(DSRLV) EEFAST_SIMPLE(DSRAV)
++			EEFAST_SIMPLE(ADDU) EEFAST_SIMPLE(SUBU) EEFAST_SIMPLE(DADDU) EEFAST_SIMPLE(DSUBU) EEFAST_SIMPLE(AND) EEFAST_SIMPLE(OR)
++			EEFAST_SIMPLE(XOR) EEFAST_SIMPLE(NOR) EEFAST_SIMPLE(SLT) EEFAST_SIMPLE(SLTU) EEFAST_SIMPLE(MOVE)
++			EEFAST_SIMPLE(MOVZ) EEFAST_SIMPLE(MOVN) EEFAST_SIMPLE(MFHI) EEFAST_SIMPLE(MFLO) EEFAST_SIMPLE(MTHI) EEFAST_SIMPLE(MTLO)
++			EEFAST_SIMPLE(MULT) EEFAST_SIMPLE(MULTU)
++			EEFAST_SIMPLE(ADDIU) EEFAST_SIMPLE(DADDIU) EEFAST_SIMPLE(ANDI) EEFAST_SIMPLE(ORI) EEFAST_SIMPLE(XORI)
++			EEFAST_SIMPLE(SLTI) EEFAST_SIMPLE(SLTIU) EEFAST_SIMPLE(LUI)
++			EEFAST_SIMPLE(LB) EEFAST_SIMPLE(LBU) EEFAST_SIMPLE(LH) EEFAST_SIMPLE(LHU) EEFAST_SIMPLE(LW) EEFAST_SIMPLE(LWU)
++			EEFAST_SIMPLE(LD) EEFAST_SIMPLE(LQ) EEFAST_SIMPLE(LWC1)
++			EEFAST_STORE(SB) EEFAST_STORE(SH) EEFAST_STORE(SW) EEFAST_STORE(SD) EEFAST_STORE(SQ) EEFAST_STORE(SWC1)
++
++			// Branches end the block. The branch's own cycles are counted first, as execCachedI does.
++#define EEFAST_COND_BRANCH(name, cond, link, likely, eventtest) L_##name: \
++			{ \
++				EEFAST_SYNC(); \
++				cpuRegs.pc = ipc + 4; \
++				if (link) R[31].UD[0] = ipc + 8; \
++				if (cond) \
++				{ \
++					RunDelaySlot(R, in + 1, ipc + 4, done, mult); \
++					_doBranch_afterDelaySlot(in->imm); \
++					fastUpdateCPUCycles(); \
++					fastEventTest(); \
++					goto dispatch_taken; \
++				} \
++				const u32 next_pc = ipc + (likely ? 8 : 4); \
++				if (likely) cpuRegs.pc = next_pc; \
++				if (eventtest) fastEventTest(); \
++				if (!(in->pad & INSN_FALLS_THROUGH)) goto dispatch_fall; \
++				if (eventtest && (cpuRegs.pc != next_pc || s_epoch != epoch)) [[unlikely]] goto dispatch; \
++				in += likely ? 2 : 1; \
++				ipc = next_pc; \
++				goto *in->h; \
++			}
++
++			EEFAST_COND_BRANCH(BEQ, R[in->rs].SD[0] == R[in->rt].SD[0], false, false, true)
++			EEFAST_COND_BRANCH(BNE, R[in->rs].SD[0] != R[in->rt].SD[0], false, false, true)
++			EEFAST_COND_BRANCH(BLEZ, R[in->rs].SD[0] <= 0, false, false, false)
++			EEFAST_COND_BRANCH(BGTZ, R[in->rs].SD[0] > 0, false, false, false)
++			EEFAST_COND_BRANCH(BLTZ, R[in->rs].SD[0] < 0, false, false, false)
++			EEFAST_COND_BRANCH(BGEZ, R[in->rs].SD[0] >= 0, false, false, false)
++			EEFAST_COND_BRANCH(BLTZAL, R[in->rs].SD[0] < 0, true, false, false)
++			EEFAST_COND_BRANCH(BGEZAL, R[in->rs].SD[0] >= 0, true, false, false)
++			EEFAST_COND_BRANCH(BEQL, R[in->rs].SD[0] == R[in->rt].SD[0], false, true, true)
++			EEFAST_COND_BRANCH(BNEL, R[in->rs].SD[0] != R[in->rt].SD[0], false, true, true)
++			EEFAST_COND_BRANCH(BLEZL, R[in->rs].SD[0] <= 0, false, true, true)
++			EEFAST_COND_BRANCH(BGTZL, R[in->rs].SD[0] > 0, false, true, true)
++			EEFAST_COND_BRANCH(BLTZL, R[in->rs].SD[0] < 0, false, true, true)
++			EEFAST_COND_BRANCH(BGEZL, R[in->rs].SD[0] >= 0, false, true, true)
++			EEFAST_COND_BRANCH(BLTZALL, R[in->rs].SD[0] < 0, true, true, true)
++			EEFAST_COND_BRANCH(BGEZALL, R[in->rs].SD[0] >= 0, true, true, true)
++
++		L_J:
++			EEFAST_SYNC();
++			cpuRegs.pc = ipc + 4;
++			RunDelaySlot(R, in + 1, ipc + 4, done, mult);
++			_doBranch_afterDelaySlot(in->imm);
++			fastUpdateCPUCycles();
++			fastEventTest();
++			goto dispatch_taken;
++
++		L_JAL:
++			if (EmuConfig.Gamefixes.GoemonTlbHack) [[unlikely]]
++				goto L_GENERIC_BR;
++			EEFAST_SYNC();
++			cpuRegs.pc = ipc + 4;
++			R[31].UD[0] = ipc + 8;
++			RunDelaySlot(R, in + 1, ipc + 4, done, mult);
++			_doBranch_afterDelaySlot(in->imm);
++			fastUpdateCPUCycles();
++			fastEventTest();
++			goto dispatch_taken;
++
++		L_JR:
++			if (EmuConfig.Gamefixes.GoemonTlbHack) [[unlikely]]
++				goto L_GENERIC_BR;
++			{
++				EEFAST_SYNC();
++				cpuRegs.pc = ipc + 4;
++				const u32 target = R[in->rs].UL[0];
++				RunDelaySlot(R, in + 1, ipc + 4, done, mult);
++				_doBranch_afterDelaySlot(target);
++				fastUpdateCPUCycles();
++				fastEventTest();
++				goto dispatch_taken;
++			}
++
++		L_JALR:
++			{
++				EEFAST_SYNC();
++				cpuRegs.pc = ipc + 4;
++				const u32 target = R[in->rs].UL[0];
++				if (in->rd)
++					R[in->rd].UD[0] = ipc + 8;
++				RunDelaySlot(R, in + 1, ipc + 4, done, mult);
++				_doBranch_afterDelaySlot(target);
++				fastUpdateCPUCycles();
++				fastEventTest();
++				goto dispatch_taken;
++			}
++
++#undef EEFAST_COND_BRANCH
++#undef EEFAST_STORE
++#undef EEFAST_SIMPLE
++#undef EEFAST_NEXT
++#undef EEFAST_SYNC
++		}
++	}
++} // namespace EEFast
++
+ static void intExecute()
+ {
+ 	// This will come back as zero the first time it runs, or on instruction cancel.
+@@ -745,6 +1590,11 @@ static void intExecute()
+ 				}
+ 			}
+ 		}
++		else if (!EEFast::s_classic && !CHECK_EEREC && !CHECK_CACHE)
++		{
++			// Texel: the fast interpreter (above). It only returns through intJmpBuf.
++			EEFast::Run();
++		}
+ 		else
+ 		{
+ 			while (true)
+@@ -807,10 +1657,12 @@ static void intStep()
+ static void intClear(u32 Addr, u32 Size)
+ {
+ 	NoJITImprovements::InvalidateEEBlockCache(Addr, Size);
++	EEFast::Clear(Addr, Size);
+ }
+ 
+ static void intShutdown() {
+ 	NoJITImprovements::ResetEEBlockCache();
++	EEFast::Reset();
+ }
+ 
+ R5900cpu intCpu =
+diff --git a/pcsx2/R3000AInterpreter.cpp b/pcsx2/R3000AInterpreter.cpp
+index baa7d86..3e860e6 100644
+--- a/pcsx2/R3000AInterpreter.cpp
++++ b/pcsx2/R3000AInterpreter.cpp
+@@ -205,6 +205,21 @@ void psxCheckMemcheck()
+ ///////////////////////////////////////////
+ // These macros are used to assemble the repassembler functions
+ 
++// Texel: the instruction fetch reads plain memory directly, as iopMemRead32 does for every page
++// but the hardware page (0x1f80) and the SIF registers (0x1d00), without the call.
++// TEXEL_EE_INTERP=classic keeps the call (Interpreter.cpp reads it).
++namespace EEFast { extern const bool s_classic; }
++
++static __fi u32 iopFetch(u32 pc)
++{
++	const u32 mem = pc & 0x1fffffff;
++	const u32 t = mem >> 16;
++	const uptr p = psxMemRLUT[t];
++	if (p != 0 && t != 0x1f80 && t != 0x1d00 && !EEFast::s_classic) [[likely]]
++		return *reinterpret_cast<const u32*>(p + (mem & 0xffff));
++	return iopMemRead32(pc);
++}
++
+ static __fi void execI()
+ {
+ 	// This function is called for every instruction.
+@@ -227,7 +242,7 @@ static __fi void execI()
+ 		}
+ 	}
+ 
+-	psxRegs.code = iopMemRead32(psxRegs.pc);
++	psxRegs.code = iopFetch(psxRegs.pc);
+ 
+ 		PSXCPU_LOG("%s", disR3000AF(psxRegs.code, psxRegs.pc));
+ 

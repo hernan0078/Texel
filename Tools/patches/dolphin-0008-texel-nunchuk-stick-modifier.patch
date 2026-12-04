@@ -1,0 +1,58 @@
+diff --git a/Source/Core/DolphinLibretro/Input.cpp b/Source/Core/DolphinLibretro/Input.cpp
+index 138e5f8..253e5a7 100644
+--- a/Source/Core/DolphinLibretro/Input.cpp
++++ b/Source/Core/DolphinLibretro/Input.cpp
+@@ -978,6 +978,12 @@ void UpdateWiimoteMappings(const WiimoteUpdateFlags& f, unsigned port, unsigned
+ 
+   WiimoteEmu::Wiimote* wm = (WiimoteEmu::Wiimote*)Wiimote::GetConfig()->GetController(port);
+ 
++  // Texel pointer mode reserves the right stick for the Remote and L3 for Nunchuk gestures.
++  const bool stick_gestures = device == RETRO_DEVICE_WIIMOTE_NC &&
++      Libretro::Options::GetCached<int>(Libretro::Options::wiimote::IR_MODE) == 2 &&
++      Libretro::Options::GetCached<std::string>(Libretro::Options::wiimote::SWING_MODIFIER) ==
++          MODIFIER_NO_MODIFIER;
++
+   // IR‑related updates
+   if (f.irModifier ||
+       f.irMode ||
+@@ -1091,8 +1097,6 @@ void UpdateWiimoteMappings(const WiimoteUpdateFlags& f, unsigned port, unsigned
+       // Texel uses touch for IR. In gesture mode each stick drives one attachment.
+       if (irMode == 2 && device == RETRO_DEVICE_WIIMOTE_NC)
+       {
+-        const bool gestures = Libretro::Options::GetCached<std::string>(
+-            Libretro::Options::wiimote::SWING_MODIFIER) == MODIFIER_NO_MODIFIER;
+         auto* remote = wm->GetWiimoteGroup(WiimoteEmu::WiimoteGroup::Swing);
+         auto* tilt = wm->GetWiimoteGroup(WiimoteEmu::WiimoteGroup::Tilt);
+         auto* extension = wm->GetNunchukGroup(WiimoteEmu::NunchukGroup::Swing);
+@@ -1103,10 +1107,10 @@ void UpdateWiimoteMappings(const WiimoteUpdateFlags& f, unsigned port, unsigned
+         {
+           const std::string l = "`" + devAnalog + ":" + left[i] + "`";
+           const std::string r = "`" + devAnalog + ":" + right[i] + "`";
+-          remote->SetControlExpression(i, gestures ? r : "");
+-          extension->SetControlExpression(i, gestures ? l : "");
+-          stick->SetControlExpression(i, gestures ? "" : l);
+-          tilt->SetControlExpression(i, gestures ? "" : r);
++          remote->SetControlExpression(i, stick_gestures ? r : "");
++          extension->SetControlExpression(i, stick_gestures ? wrap("L3", l) : "");
++          stick->SetControlExpression(i, stick_gestures ? wrap("!L3", l) : l);
++          tilt->SetControlExpression(i, stick_gestures ? "" : r);
+         }
+       }
+ 
+@@ -1170,13 +1174,14 @@ void UpdateWiimoteMappings(const WiimoteUpdateFlags& f, unsigned port, unsigned
+   ControllerEmu::ControlGroup* wmHotkeys = wm->GetWiimoteGroup(WiimoteEmu::WiimoteGroup::Hotkeys);
+ 
+   // Sideways toggle
+-  if (wmHotkeys && f.sideways)
++  if (wmHotkeys && (f.sideways || f.swingModifier || f.irMode))
+   {
+     std::string sidewaysToggle =
+       Libretro::Options::GetCached<std::string>(Libretro::Options::wiimote::HOTKEY_SIDEWAYS_TOGGLE);
+ 
+     wmHotkeys->SetControlExpression(0,
+-      sidewaysToggle != MODIFIER_DISABLED_CONTROL ? sidewaysToggle : "");  // Sideways Toggle (L3 default)
++      sidewaysToggle != MODIFIER_DISABLED_CONTROL && !(stick_gestures && sidewaysToggle == "L3") ?
++          sidewaysToggle : "");  // Sideways Toggle (L3 default)
+   }
+ 
+   // Upright toggle

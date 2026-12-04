@@ -1,0 +1,316 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index f4bb7ad..d91f5ca 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -91,6 +91,7 @@
+ #include "pcsx2/ImGui/ImGuiManager.h"
+ #include "pcsx2/Input/InputManager.h"
+ #include "pcsx2/MTGS.h"
++#include "pcsx2/MTVU.h"
+ #include "pcsx2/PerformanceMetrics.h"
+ #include "pcsx2/SaveState.h"
+ #include "pcsx2/Memory.h"
+@@ -119,6 +120,8 @@ static retro_input_state_t input_state_cb;
+ static retro_log_printf_t log_cb;
+ static retro_set_rumble_state_t rumble_cb;
+ 
++namespace R5900::Interpreter::OpcodeImpl::COP1::ExactTable { void SetEnabled(bool); }
++
+ namespace LibretroCore
+ {
+ 	static bool InitializeConfig();
+@@ -504,6 +507,7 @@ void Host::OnVMStarted()
+ void Host::OnVMDestroyed()
+ {
+ 	NoJITImprovements::SetWordFetchGameEnabled(false);
++	R5900::Interpreter::OpcodeImpl::COP1::ExactTable::SetEnabled(false);
+ 	EECountedLoop::SetGameEnabled(false);
+ 	IopIdleLoop::SetGameEnabled(false);
+ #if defined(__aarch64__)
+@@ -524,6 +528,8 @@ void Host::OnGameChanged(const std::string& title, const std::string& elf_overri
+ {
+ 	const bool tested_disc = disc_serial == "SCUS-97399";
+ 	NoJITImprovements::SetWordFetchGameEnabled(tested_disc);
++	const char* exact_lookup = std::getenv("TEXEL_EXACT_DIVIDE");
++	R5900::Interpreter::OpcodeImpl::COP1::ExactTable::SetEnabled(tested_disc && (!exact_lookup || std::strcmp(exact_lookup, "off") != 0));
+ 	EECountedLoop::SetGameEnabled(tested_disc);
+ 	IopIdleLoop::SetGameEnabled(tested_disc);
+ #if defined(__aarch64__)
+@@ -2245,6 +2251,9 @@ RETRO_API bool retro_load_game_special(unsigned game_type, const struct retro_ga
+ 
+ // Optional deterministic input for comparing extended runs from the owner's combat slot.
+ // Both controller updates and the elapsed-field counter run on the EE thread.
++extern std::atomic<u64> texel_fight_writes, texel_fight_blits;
++static std::atomic<u64> texel_delivered_audio{0};
++namespace VU1Pipeline { extern std::atomic_bool packedFlagTrial; }
+ namespace TexelCombatInput
+ {
+ 	static bool Enabled()
+@@ -2260,6 +2269,31 @@ namespace TexelCombatInput
+ 	static int previousDirection = 2;
+ 	using Clock = std::chrono::steady_clock;
+ 	static Clock::time_point start, lastWindow;
++	// Each run drives the original pad script, without restoring between windows.
++	// A second run starts from the same slot and inverts every selection.
++	static bool candidate;
++	struct Sample { u64 writes, blits, audio, ee, vu, gs; };
++	static Sample previous{};
++	static Sample SampleWindow()
++	{
++		const auto& vu = vu1Thread.GetThreadHandle();
++		const auto& gs = MTGS::GetThreadHandle();
++		return {texel_fight_writes.load(std::memory_order_relaxed), texel_fight_blits.load(std::memory_order_relaxed),
++			texel_delivered_audio.load(std::memory_order_relaxed), Threading::GetThreadCpuTime(),
++			vu ? vu.GetCPUTime() : 0, gs ? gs.GetCPUTime() : 0};
++	}
++	static void SelectWindow(unsigned window)
++	{
++		constexpr bool order[8] = {false,true,true,false,true,false,false,true};
++		static const bool reverse = std::getenv("TEXEL_REVERSE_FIELD_ORDER") != nullptr;
++		static const char* path = std::getenv("TEXEL_FIELD_EXPERIMENT");
++		candidate = order[window % 8] != reverse;
++		const bool flags = path && (std::strcmp(path,"flags")==0 || std::strcmp(path,"both")==0);
++		const bool exact = path && (std::strcmp(path,"divide")==0 || std::strcmp(path,"both")==0);
++		VU1Pipeline::packedFlagTrial.store(candidate && flags,std::memory_order_relaxed);
++		R5900::Interpreter::OpcodeImpl::COP1::ExactTable::SetEnabled(candidate && exact);
++	}
++
+ 
+ 	static void Start()
+ 	{
+@@ -2277,6 +2311,8 @@ namespace TexelCombatInput
+ 			for (unsigned axis = Btn::PAD_L_UP; axis <= Btn::PAD_R_LEFT; ++axis)
+ 				pad->Set(axis, 0.0f);
+ 		}
++		SelectWindow(0);
++		previous = {};
+ 		start = lastWindow = Clock::now();
+ 		active.store(true, std::memory_order_release);
+ 		log_cb(RETRO_LOG_INFO, "texel-combat-input started at restore\n");
+@@ -2321,6 +2357,14 @@ namespace TexelCombatInput
+ 			const auto total = std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count();
+ 			log_cb(RETRO_LOG_INFO, "texel-combat-input fields=%u window_ns=%lld total_ns=%lld\n", field,
+ 				static_cast<long long>(ns), static_cast<long long>(total));
++			const auto current = SampleWindow();
++			if (field > 300)
++				log_cb(RETRO_LOG_INFO, "texel-matched-field end=%u candidate=%u ns=%lld writes=%llu blits=%llu audio=%llu ee=%llu vu=%llu gs=%llu hz=%llu\n",
++					field, static_cast<unsigned>(candidate), static_cast<long long>(ns),
++					current.writes-previous.writes,current.blits-previous.blits,current.audio-previous.audio,
++					current.ee-previous.ee,current.vu-previous.vu,current.gs-previous.gs,Threading::GetThreadTicksPerSecond());
++			previous=current;
++			SelectWindow(field/300);
+ 			lastWindow = now;
+ 		}
+ 	}
+@@ -2591,6 +2635,7 @@ RETRO_API void retro_run(void)
+ 			while (frames > 0)
+ 			{
+ 				const size_t sent = audio_batch_cb(p, frames);
++				texel_delivered_audio.fetch_add(sent,std::memory_order_relaxed);
+ 				p += sent * 2;
+ 				frames -= static_cast<u32>(sent);
+ 				if (!sent)
+diff --git a/pcsx2/FPU.cpp b/pcsx2/FPU.cpp
+index 27d5b74..1a37b37 100644
+--- a/pcsx2/FPU.cpp
++++ b/pcsx2/FPU.cpp
+@@ -682,8 +682,34 @@ static EEFPU_MODEL_CALL u32 eeDivideSignificandImpl(u32 sma, u32 smb)
+ 	return eeDivideSignificandPortable(sma, smb);
+ }
+ 
++
++	namespace ExactTable
++	{
++		static std::atomic_bool enabled{false};
++		void SetEnabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
++		// For every possible square-root input and every reciprocal, the original
++		// digit recurrence returns the integer floor or the next integer.
++		alignas(64) static constexpr unsigned char correction[] =
++#include "EEExactDivideTable.inc"
++		;
++		static_assert(sizeof(correction) == (3u << 20) + 1);
++		static __fi unsigned Get(u32 group, u32 fraction)
++		{
++			return (correction[(group << 20) + (fraction >> 3)] >> (fraction & 7)) & 1;
++		}
++	}
++
+ static __fi u32 eeDivideSignificand(u32 sma, u32 smb)
+ {
++	if (ExactTable::enabled.load(std::memory_order_relaxed))
++	{
++		if (sma == smb)
++			return 1u << 24;
++		if (smb == 0x800000)
++			return sma << 1;
++		if (sma == 0x800000)
++			return static_cast<u32>((1ull << 47) / smb) + ExactTable::Get(2, smb & 0x7fffff);
++	}
+ 	return eeDivideSignificandImpl<EE_DIVUNIT_ARM64 != 0>(sma, smb);
+ }
+ 
+@@ -750,6 +776,13 @@ static u32 eeISqrt48(u64 x)
+ 
+ static u32 eeSqrtSignificand(u32 m)
+ {
++	if (ExactTable::enabled.load(std::memory_order_relaxed))
++	{
++		const u32 group = m >> 25;
++		const u32 fraction = (m >> (1 + group)) & 0x7fffff;
++		return eeISqrt48(static_cast<u64>(m) << 22) + ExactTable::Get(group, fraction);
++	}
++
+ 	{
+ 		// The radicand in the law's frame, which places it 22 bits further up
+ 		// than the recurrence does. See the comment above eeDivideCap().
+diff --git a/pcsx2/PerformanceMetrics.cpp b/pcsx2/PerformanceMetrics.cpp
+index adb718a..8f34bf4 100644
+--- a/pcsx2/PerformanceMetrics.cpp
++++ b/pcsx2/PerformanceMetrics.cpp
+@@ -1,6 +1,8 @@
+ // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
+ // SPDX-License-Identifier: GPL-3.0+
+ 
++#include <objc/message.h>
++#include <objc/runtime.h>
+ #include <cstdlib>
+ #include <cstring>
+ #include <atomic>
+@@ -334,6 +336,7 @@ void PerformanceMetrics::Reset()
+ 
+ // Use the same internal-frame indicators as the performance overlay. This test
+ // runs on the GS thread and never requests a readback from the renderer.
++std::atomic<u64> texel_fight_writes{0}, texel_fight_blits{0};
+ static void ReportFieldWindow(bool register_write, bool framebuffer_blit, bool skipped)
+ {
+ 	static const bool enabled = [] {
+@@ -346,6 +349,8 @@ static void ReportFieldWindow(bool register_write, bool framebuffer_blit, bool s
+ 	using Clock = std::chrono::steady_clock;
+ 	static auto start = Clock::now();
+ 	static unsigned fields = 0, writes = 0, blits = 0, presents = 0;
++	if (register_write) texel_fight_writes.fetch_add(1, std::memory_order_relaxed);
++	if (framebuffer_blit) texel_fight_blits.fetch_add(1, std::memory_order_relaxed);
+ 	++fields;
+ 	writes += register_write;
+ 	blits += framebuffer_blit;
+@@ -355,6 +360,12 @@ static void ReportFieldWindow(bool register_write, bool framebuffer_blit, bool s
+ 	if (elapsed < std::chrono::seconds(1))
+ 		return;
+ 
++	static const auto send = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend);
++	static const auto number = reinterpret_cast<long (*)(id, SEL)>(objc_msgSend);
++	static const auto flag = reinterpret_cast<bool (*)(id, SEL)>(objc_msgSend);
++	static id process = send((id)objc_getClass("NSProcessInfo"), sel_registerName("processInfo"));
++	static SEL thermal = sel_registerName("thermalState"), low = sel_registerName("isLowPowerModeEnabled");
++	std::fprintf(stderr, "texel-power thermal=%ld low=%d\n", number(process, thermal), flag(process, low));
+ 	const bool use_writes = writes != 0 && !EmuConfig.Gamefixes.BlitInternalFPSHack;
+ 	std::fprintf(stderr, "texel-graphics-window ns=%lld fields=%u writes=%u blits=%u presents=%u method=%s\n",
+ 		static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()),
+diff --git a/pcsx2/VU1Pipeline.inl b/pcsx2/VU1Pipeline.inl
+index 6bd1775..b664e75 100644
+--- a/pcsx2/VU1Pipeline.inl
++++ b/pcsx2/VU1Pipeline.inl
+@@ -89,6 +89,23 @@ namespace VU1Pipeline
+ 		u8 viWrite, vfWrite, is, it, lop;
+ 		u8 qr, qw, pr, pw, sr, sw, sl, mr, mw, cr, cw, cl;
+ 	};
++
++	// Each pair of bits names one 32-bit flag slot, including repeated slots.
++	static constexpr u8 IdentityFlags = 0xe4;
++	static constexpr auto FlagTable = [] {
++		std::array<std::array<u8, 16>, 256> table{};
++		for (unsigned code = 0; code < table.size(); ++code)
++			for (unsigned byte = 0; byte < 16; ++byte)
++				table[code][byte] = static_cast<u8>(4 * ((code >> (2 * (byte / 4))) & 3) + byte % 4);
++		return table;
++	}();
++	static __fi void MoveFlagSlots(u32 (&flags)[4], u8 order)
++	{
++		const auto values = vreinterpretq_u8_u32(vld1q_u32(flags));
++		const auto indices = vld1q_u8(FlagTable[order].data());
++		vst1q_u32(flags, vreinterpretq_u32_u8(vqtbl1q_u8(values, indices)));
++	}
++
+ 	struct Block
+ 	{
+ 		PipeState entry, end;
+@@ -101,6 +118,7 @@ namespace VU1Pipeline
+ 		u8 branchKind;
+ 		u8 endQ, endP, ds, dc;
+ 		u8 remap[3][4];
++		u8 packedFlags[3]{}, movedFlags = 0;
+ 		Block* links[2]{};
+ 		u32 linkPC[2]{~0u, ~0u};
+ 	};
+@@ -262,7 +280,12 @@ namespace VU1Pipeline
+ 				if (r.end.needExactMatch & (1 << f))
+ 					SortFlag(cycleTable[f], order, r.mFC.cycles);
+ 				for (unsigned i = 0; i < 4; ++i)
++				{
+ 					b.remap[f][i] = order[i];
++					b.packedFlags[f] |= static_cast<u8>(order[i] << (2 * i));
++				}
++				if (b.packedFlags[f] != IdentityFlags)
++					b.movedFlags |= static_cast<u8>(1 << f);
+ 			}
+ 			b.supported = r.endKind != BlockEnd::EvilJump && r.endKind != BlockEnd::MBit;
+ 			bool hasEnd = false;
+@@ -1148,7 +1171,8 @@ namespace VU1Pipeline
+ 	}
+ 
+ 
+-	static bool Execute(u32 budget)
++	template <bool PackedFlags>
++	static bool ExecuteWithFlags(u32 budget)
+ 	{
+ 		if (!INSTANT_VU1 || EmuConfig.Cpu.VU1FPCR.GetRoundMode() != FPRoundMode::ChopZero || !EmuConfig.Cpu.VU1FPCR.GetFlushToZero() || budget < vu1RunCycles || (vu1Thread.vuFBRST & 0xc00) || VU1.fmaccount || VU1.ialucount || VU1.fdiv.enable || VU1.efu.enable || VU1.xgkickenable || VU1.VIBackupCycles || VU1.branch || VU1.ebit || EmuConfig.Gamefixes.XgKickHack)
+ 			return false;
+@@ -1227,12 +1251,24 @@ namespace VU1Pipeline
+ 				VU1Fast::EndProgram(VU1);
+ 				return true;
+ 			}
+-			if (b.end.needExactMatch & 1)
+-				LinkFlags(st.s, b.remap[0]);
+-			if (b.end.needExactMatch & 2)
+-				LinkFlags(st.m, b.remap[1]);
+-			if (b.end.needExactMatch & 4)
+-				LinkFlags(st.c, b.remap[2]);
++			if constexpr (PackedFlags)
++			{
++				if (b.movedFlags & 1)
++					MoveFlagSlots(st.s, b.packedFlags[0]);
++				if (b.movedFlags & 2)
++					MoveFlagSlots(st.m, b.packedFlags[1]);
++				if (b.movedFlags & 4)
++					MoveFlagSlots(st.c, b.packedFlags[2]);
++			}
++			else
++			{
++				if (b.end.needExactMatch & 1)
++					LinkFlags(st.s, b.remap[0]);
++				if (b.end.needExactMatch & 2)
++					LinkFlags(st.m, b.remap[1]);
++				if (b.end.needExactMatch & 4)
++					LinkFlags(st.c, b.remap[2]);
++			}
+ 			if (b.swapQ)
+ 				std::swap(st.q[0], st.q[1]);
+ 			if (b.swapP)
+@@ -1245,4 +1281,17 @@ namespace VU1Pipeline
+ 			block = b.links[edge];
+ 		}
+ 	}
++
++	std::atomic_bool packedFlagTrial{true};
++	static bool Execute(u32 budget)
++	{
++		static const bool allowed = [] {
++			const char* mode = std::getenv("TEXEL_VU_FLAG_SHUFFLE");
++			return !mode || std::strcmp(mode, "off") != 0;
++		}();
++		if (allowed && packedFlagTrial.load(std::memory_order_relaxed) && gameEnabled.load(std::memory_order_relaxed))
++			return ExecuteWithFlags<true>(budget);
++		return ExecuteWithFlags<false>(budget);
++	}
++
+ } // namespace VU1Pipeline

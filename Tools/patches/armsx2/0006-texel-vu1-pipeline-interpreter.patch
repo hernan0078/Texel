@@ -1,0 +1,1226 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 98e65de..b227dc2 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -99,6 +99,7 @@
+ #include "pcsx2/SPU2/spu2.h"
+ #include "pcsx2/Host/AudioStream.h"
+ #include "pcsx2/VMManager.h"
++#include "pcsx2/VU1Pipeline.h"
+ 
+ #include "svnrev.h"
+ 
+@@ -427,6 +428,9 @@ void Host::OnVMStarted()
+ 
+ void Host::OnVMDestroyed()
+ {
++#if defined(__aarch64__)
++	VU1Pipeline::SetGameEnabled(false);
++#endif
+ }
+ 
+ void Host::OnVMPaused()
+@@ -440,6 +444,10 @@ void Host::OnVMResumed()
+ void Host::OnGameChanged(const std::string& title, const std::string& elf_override, const std::string& disc_path,
+ 	const std::string& disc_serial, u32 disc_crc, u32 current_crc)
+ {
++#if defined(__aarch64__)
++	if (VU1Pipeline::SetGameEnabled(disc_serial == "SCUS-97399") && !disc_serial.empty())
++		INFO_LOG("VU1 pipeline interpreter selected for {}", disc_serial);
++#endif
+ 	if (!title.empty())
+ 		INFO_LOG("Game changed: {} (serial {}, CRC {:08X})", title, disc_serial, current_crc);
+ }
+diff --git a/pcsx2/VU1Pipeline.h b/pcsx2/VU1Pipeline.h
+new file mode 100644
+index 0000000..5c89539
+--- /dev/null
++++ b/pcsx2/VU1Pipeline.h
+@@ -0,0 +1,11 @@
++// SPDX-License-Identifier: GPL-3.0+
++#pragma once
++#include "common/Pcsx2Defs.h"
++
++namespace VU1Pipeline
++{
++	// Called at disc changes on the emulation thread. Returns the selected mode.
++	bool SetGameEnabled(bool enabled);
++	// MTVU only. Returns true if a speculative transfer was buffered for replay.
++	bool CaptureTransfer(u8* source, u32 size, bool complete);
++} // namespace VU1Pipeline
+diff --git a/pcsx2/VU1Pipeline.inl b/pcsx2/VU1Pipeline.inl
+new file mode 100644
+index 0000000..a0e205f
+--- /dev/null
++++ b/pcsx2/VU1Pipeline.inl
+@@ -0,0 +1,1089 @@
++// SPDX-License-Identifier: GPL-3.0+
++#include "arm64/vuaot/VuAotPipe.h"
++#include <arm_neon.h>
++#include <array>
++#include <memory>
++#include <vector>
++
++// The pipeline analyzer produces ordinary data. Every operation below executes in the interpreter.
++namespace VU1Pipeline
++{
++	using namespace vuaot;
++	// Only the MTVU thread touches decoded blocks or packet data. Disc changes are
++	// announced by the EE thread and observed at the next interpreter entry.
++	static std::atomic<bool> gameEnabled{false};
++	static bool Enabled()
++	{
++		if (!VU1Fast::s_enabled || !VU1Fast::s_flagHack || !VU1Fast::s_blocksOn || !VU1Fast::s_analysisOn)
++			return false;
++		enum class Mode
++		{
++			PerGame,
++			On,
++			Off
++		};
++		static const Mode mode = [] {
++			const char* value = std::getenv("TEXEL_VU1_PIPELINE");
++			if (!value)
++				return Mode::PerGame;
++			if (std::strcmp(value, "experimental") == 0)
++				return Mode::On;
++			if (std::strcmp(value, "off") == 0)
++				return Mode::Off;
++			return Mode::PerGame;
++		}();
++		return mode == Mode::PerGame ? gameEnabled.load(std::memory_order_relaxed) : mode == Mode::On;
++	}
++	bool SetGameEnabled(bool enabled)
++	{
++		gameEnabled.store(enabled, std::memory_order_relaxed);
++		return Enabled();
++	}
++
++	enum : u16
++	{
++		UpperFirst = 1,
++		PreserveVF = 2,
++		NoLowerVF = 4,
++		Immediate = 8,
++		UpperQ = 16,
++		SetMac = 32,
++		SetStatus = 64,
++		SetCause = 128,
++		SetClip = 256,
++		SetDiv = 512,
++		BackVI = 1024,
++		ReadOldIs = 2048,
++		ReadOldIt = 4096,
++		LowerQ = 8192,
++		LowerP = 16384,
++		CaptureFinalMac = 32768
++	};
++	struct State;
++	struct Op;
++	using PairHandler = void (*)(const Op&, State&, u64);
++	static PairHandler SelectPair(const Op&, const UpperInst&);
++	static void EndBlock(const Op&, State&, u64) {}
++	struct Op
++	{
++		PairHandler run;
++		const u32 *upperSource, *upperTarget, *lowerSource;
++		u32 *upperDest, *lowerDest;
++		const u32* upperScalar;
++		u16 pc, offset;
++		float scale;
++		u8 ls, lt, lmask;
++		FnPtr_VuVoid upper, lower;
++		u32 uc, lc;
++		u16 time, bits;
++		u8 fs, ft, dst, mask, bc, form, kind;
++		u8 viWrite, vfWrite, is, it, lop;
++		u8 qr, qw, pr, pw, sr, sw, sl, mr, mw, cr, cw, cl;
++	};
++	struct Block
++	{
++		PipeState entry, end;
++		std::vector<Op> ops;
++		BlockEnd finish;
++		u32 cycles, taken, fall, endpc;
++		bool branchE, swapQ, swapP;
++		bool supported = true;
++		u32 maxCycles = 0;
++		u8 branchKind;
++		u8 endQ, endP, ds, dc;
++		u8 remap[3][4];
++		Block* links[2]{};
++		u32 linkPC[2]{~0u, ~0u};
++	};
++	static bool WritesP(LOp op)
++	{
++		switch (op)
++		{
++			case LOp::EATAN:
++			case LOp::EATANxy:
++			case LOp::EATANxz:
++			case LOp::EEXP:
++			case LOp::ELENG:
++			case LOp::ERCPR:
++			case LOp::ERLENG:
++			case LOp::ERSADD:
++			case LOp::ERSQRT:
++			case LOp::ESADD:
++			case LOp::ESIN:
++			case LOp::ESQRT:
++			case LOp::ESUM:
++				return true;
++			default:
++				return false;
++		}
++	}
++	struct Program
++	{
++		std::array<u8, VU1_PROGSIZE> image;
++		std::unique_ptr<PipeAnalyzer> analyzer;
++		std::array<std::vector<std::unique_ptr<Block>>, VU1_PROGSIZE / 8> blocks;
++		bool supported = true;
++		bool flagHack;
++		size_t cachedPairs = 0;
++		bool full = false;
++		void ReclaimIfFull()
++		{
++			if (!full)
++				return;
++			for (auto& variants : blocks)
++				variants.clear();
++			cachedPairs = 0;
++			full = false;
++		}
++
++		Program(const u8* micro, bool flag)
++			: flagHack(flag)
++		{
++			std::memcpy(image.data(), micro, image.size());
++			PipeConfig cfg;
++			cfg.flagHack = flag;
++			analyzer = std::make_unique<PipeAnalyzer>(image.data(), cfg);
++			bool previous = false, first = false;
++			for (unsigned pc = 0; pc < VU1_PROGSIZE; pc += 8)
++			{
++				u32 words[2];
++				std::memcpy(words, image.data() + pc, 8);
++				const bool branch = !(words[1] & 0x80000000u) && DecodeLowerRef(words[0]).isBranch();
++				if (!pc)
++					first = branch;
++				if (previous && branch)
++					supported = false;
++				previous = branch;
++			}
++			if (previous && first)
++				supported = false;
++		}
++
++		Block* Lookup(u32 pc, const PipeState& state)
++		{
++			auto& list = blocks[(pc & VU1_PROGMASK) / 8];
++			for (const auto& b : list)
++				if (b->entry == state)
++					return b.get();
++			if (cachedPairs >= 65536)
++			{
++				full = true;
++				return nullptr;
++			}
++			const BlockResult r = analyzer->Analyze(pc & VU1_PROGMASK, state);
++			auto made = std::make_unique<Block>();
++			Block& b = *made;
++			b.entry = state;
++			b.end = r.end;
++			b.finish = r.endKind;
++			b.cycles = r.cycles;
++			b.taken = r.takenPC;
++			b.fall = r.fallPC;
++			b.endpc = r.endTPC;
++			b.branchE = r.eBitOnBranch;
++			b.branchKind = r.branchKind;
++			b.swapQ = r.qLane != 0;
++			b.swapP = r.pLane != 0;
++			b.endQ = r.qLane ^ (r.end.q != 0);
++			b.endP = r.pLane ^ (r.end.p != 0);
++			b.ds = GetLastFlagInst(r.entry, r.mFC.xStatus, 0, 1);
++			b.dc = GetLastFlagInst(r.entry, r.mFC.xClip, 2, 1);
++			const int* cycleTable[3] = {r.mFC.xStatus, r.mFC.xMac, r.mFC.xClip};
++			for (unsigned f = 0; f < 3; ++f)
++			{
++				int order[4] = {0, 1, 2, 3};
++				if (r.end.needExactMatch & (1 << f))
++					SortFlag(cycleTable[f], order, r.mFC.cycles);
++				for (unsigned i = 0; i < 4; ++i)
++					b.remap[f][i] = order[i];
++			}
++			b.supported = r.endKind != BlockEnd::EvilJump && r.endKind != BlockEnd::MBit;
++			bool hasEnd = false;
++			for (const auto& inst : r.insts)
++			{
++				hasEnd |= inst.upper.eBit;
++				if (inst.upper.cls == UClass::Bad)
++					b.supported = false;
++			}
++			if (r.endKind == BlockEnd::EBit && !hasEnd)
++				b.supported = false;
++			if (r.count + 1 > 65536 - cachedPairs)
++			{
++				full = true;
++				return nullptr;
++			}
++			cachedPairs += r.count + 1;
++			b.ops.reserve(r.count + 1);
++			// The last arithmetic producer may precede one or more blocks of NOPs or branches.
++			// Preserve its MAC even when none of this block's successors read the scheduled slot.
++			size_t lastMac = r.count;
++			for (size_t k = r.count; k > 0; --k)
++			{
++				if (VU1Fast::UpperMakesFlags(r.insts[k - 1].upper.word))
++				{
++					lastMac = k - 1;
++					break;
++				}
++			}
++			unsigned time = 0;
++			for (unsigned i = 0; i < r.count; ++i)
++			{
++				const auto& m = r.ops[i];
++				const auto& inst = r.insts[i];
++				const auto& u = inst.upper;
++				const auto& l = inst.lower;
++				auto& op = b.ops.emplace_back();
++				time += 1 + m.stall;
++				op.time = time;
++				op.uc = u.word;
++				op.lc = l.word;
++				op.upper = u.cls == UClass::None ? nullptr : VU1_ResolveUpper(u.word);
++				op.lower = m.lOp.isNOP || u.iBit ? nullptr : VU1_ResolveLower(l.word);
++				op.lop = (u8)(op.lower ? l.op : LOp::Unknown);
++				op.fs = u.fs;
++				op.ft = u.ft;
++				op.dst = u.isAcc ? 32 : u.fd;
++				op.mask = u.mask;
++				op.bc = u.bc;
++				op.form = (u8)u.form;
++				op.kind = (u8)FmacKind::None;
++				if (!m.sFlag.doFlag && !m.mFlag.doFlag && (u.kind == FmacKind::Add || u.kind == FmacKind::Sub || u.kind == FmacKind::Mul || u.kind == FmacKind::Madd || u.kind == FmacKind::Msub))
++					op.kind = (u8)u.kind;
++				op.is = l.is;
++				op.it = l.it;
++				op.viWrite = m.lOp.VI_write.reg;
++				op.vfWrite = m.lOp.VF_write.reg;
++				op.bits = (!m.swapOps ? UpperFirst : 0) | (m.backupVF ? PreserveVF : 0) | (m.lOp.noWriteVF ? NoLowerVF : 0) |
++				          (u.iBit ? Immediate : 0) | (u.form == FtForm::Q ? UpperQ : 0) | (m.mFlag.doFlag ? SetMac : 0) |
++				          (m.sFlag.doFlag ? SetStatus : 0) | (m.sFlag.doNonSticky ? SetCause : 0) | (m.cFlag.doFlag ? SetClip : 0) |
++				          (m.doDivFlag ? SetDiv : 0) | (m.lOp.backupVI ? BackVI : 0) | (m.lOp.memReadIs ? ReadOldIs : 0) |
++				          (m.lOp.memReadIt ? ReadOldIt : 0) | ((l.op == LOp::DIV || l.op == LOp::SQRT || l.op == LOp::RSQRT) ? LowerQ : 0) |
++				          (WritesP(l.op) ? LowerP : 0);
++				if (i == lastMac)
++				{
++					op.bits |= CaptureFinalMac;
++					op.kind = static_cast<u8>(FmacKind::None);
++				}
++				op.ls = l.fs;
++				op.lt = l.ft;
++				op.lmask = l.mask;
++				op.pc = inst.pc;
++				op.offset = l.op == LOp::ISUBIU ? -l.imm15 : l.op == LOp::IADDIU ? l.imm15 :
++				                                         l.op == LOp::IADDI      ? l.imm5 :
++				                                                                   l.imm11;
++				if (u.op >= UOp::FTOI0 && u.op <= UOp::ITOF15)
++				{
++					static constexpr int shifts[] = {0, 4, 12, 15};
++					const int index = static_cast<int>(u.op) - static_cast<int>(UOp::FTOI0);
++					const int shift = shifts[index & 3] * (index < 4 ? 1 : -1);
++					op.scale = std::bit_cast<float>(static_cast<u32>(127 + shift) << 23);
++				}
++				op.qr = m.readQ;
++				op.qw = m.writeQ;
++				op.pr = m.readP;
++				op.pw = m.writeP;
++				op.sr = m.sFlag.read;
++				op.sw = m.sFlag.write;
++				op.sl = m.sFlag.lastWrite;
++				op.mr = m.mFlag.read;
++				op.mw = m.mFlag.write;
++				op.cr = m.cFlag.read;
++				op.cw = m.cFlag.write;
++				op.cl = m.cFlag.lastWrite;
++				op.upperSource = VU1.VF[u.fs].UL;
++				op.upperTarget = VU1.VF[u.ft].UL;
++				op.upperScalar = &VU1.VF[u.ft].UL[u.bc];
++				op.upperDest = u.cls == UClass::Fmac2 ? VU1.VF[u.ft].UL : u.isAcc ? VU1.ACC.UL :
++				                                                                    VU1.VF[u.fd].UL;
++				op.lowerSource = VU1.VF[l.fs].UL;
++				op.lowerDest = VU1.VF[l.ft].UL;
++				op.run = SelectPair(op, u);
++			}
++			b.ops.emplace_back().run = EndBlock;
++			list.emplace_back(std::move(made));
++			return &b;
++		}
++	};
++
++	static std::vector<std::unique_ptr<Program>> programs;
++	static Program* current = nullptr;
++	static void MicroChanged() { current = nullptr; }
++	static void Invalidate()
++	{
++		current = nullptr;
++		programs.clear();
++	}
++	static Program& GetProgram()
++	{
++		const bool flags = EmuConfig.Speedhacks.vuFlagHack;
++		if (current && current->flagHack == flags)
++			return *current;
++		for (auto it = programs.rbegin(); it != programs.rend(); ++it)
++		{
++			if ((*it)->flagHack == flags && !std::memcmp((*it)->image.data(), VU1.Micro, VU1_PROGSIZE))
++			{
++				Program& result = **it;
++				if (it != programs.rbegin())
++					std::rotate(it.base() - 1, it.base(), programs.end());
++				current = &result;
++				return result;
++			}
++		}
++		if (programs.size() >= 12)
++			programs.erase(programs.begin());
++		current = programs.emplace_back(std::make_unique<Program>(VU1.Micro, flags)).get();
++		return *current;
++	}
++	struct State
++	{
++		u32 s[4], m[4], c[4], q[2], p[2], div = 0, jump = 0, exitMac = 0;
++		u16 backup = 0;
++		bool taken = false;
++	};
++
++	alignas(16) static constexpr u32 masks[16][4] = {
++		{0, 0, 0, 0}, {0, 0, 0, ~0u}, {0, 0, ~0u, 0}, {0, 0, ~0u, ~0u}, {0, ~0u, 0, 0}, {0, ~0u, 0, ~0u}, {0, ~0u, ~0u, 0}, {0, ~0u, ~0u, ~0u},
++		{~0u, 0, 0, 0}, {~0u, 0, 0, ~0u}, {~0u, 0, ~0u, 0}, {~0u, 0, ~0u, ~0u}, {~0u, ~0u, 0, 0}, {~0u, ~0u, 0, ~0u}, {~0u, ~0u, ~0u, 0}, {~0u, ~0u, ~0u, ~0u}};
++	static __fi float32x4_t Input(uint32x4_t v)
++	{
++		const auto sign = vandq_u32(v, vdupq_n_u32(0x80000000));
++		auto mag = vminq_u32(vandq_u32(v, vdupq_n_u32(0x7fffffff)), vdupq_n_u32(0x7f7fffff));
++		mag = vbicq_u32(mag, vcltq_u32(mag, vdupq_n_u32(0x00800000)));
++		return vreinterpretq_f32_u32(vorrq_u32(mag, sign));
++	}
++	static __fi void DataOp(const Op& op, const State& st)
++	{
++		const auto a = Input(vld1q_u32(VU1.VF[op.fs].UL));
++		uint32x4_t t;
++		switch ((FtForm)op.form)
++		{
++			case FtForm::Reg:
++				t = vld1q_u32(VU1.VF[op.ft].UL);
++				break;
++			case FtForm::Bc:
++				t = vdupq_n_u32(VU1.VF[op.ft].UL[op.bc]);
++				break;
++			case FtForm::I:
++				t = vdupq_n_u32(VU1.VI[REG_I].UL);
++				break;
++			default:
++				t = vdupq_n_u32(st.q[op.qr]);
++				break;
++		}
++		auto b = Input(t);
++		float32x4_t v;
++		switch ((FmacKind)op.kind)
++		{
++			case FmacKind::Add:
++				v = vaddq_f32(a, b);
++				break;
++			case FmacKind::Sub:
++				v = vsubq_f32(a, b);
++				break;
++			case FmacKind::Mul:
++				v = vmulq_f32(a, b);
++				break;
++			default:
++			{
++				const auto acc = Input(vld1q_u32(VU1.ACC.UL));
++				const auto product = Input(vreinterpretq_u32_f32(vmulq_f32(a, b)));
++				v = (FmacKind)op.kind == FmacKind::Msub ? vsubq_f32(acc, product) : vaddq_f32(acc, product);
++				break;
++			}
++		}
++		if (!op.dst)
++			return;
++		u32* dest = op.dst == 32 ? VU1.ACC.UL : VU1.VF[op.dst].UL;
++		const auto z = vreinterpretq_u32_f32(v);
++		if (op.mask == 15)
++			vst1q_u32(dest, z);
++		else
++			vst1q_u32(dest, vbslq_u32(vld1q_u32(masks[op.mask]), z, vld1q_u32(dest)));
++	}
++
++	static __fi u32 MergeDiv(u32 flags, u32 div)
++	{
++		return (flags & ~0x30u) | div | (div << 6);
++	}
++	static __fi void Upper(const Op& op, State& st)
++	{
++		if (op.kind != (u8)FmacKind::None)
++			DataOp(op, st);
++		else if (op.upper)
++		{
++			if (op.bits & UpperQ)
++				VU1.VI[REG_Q].UL = st.q[op.qr];
++			if (op.bits & SetStatus)
++				VU1.statusflag = st.s[op.sl];
++			if (op.bits & SetClip)
++				VU1.clipflag = st.c[op.cl];
++			VU1.code = op.uc;
++			op.upper();
++			if (op.bits & SetMac)
++				st.m[op.mw] = VU1.macflag;
++			if (op.bits & CaptureFinalMac)
++				st.exitMac = VU1.macflag;
++			if (op.bits & SetStatus)
++			{
++				const u32 previous = st.s[op.sl];
++				const u32 keep = (op.bits & SetCause) ? 0xfu : 0;
++				st.s[op.sw] = (previous & ~keep) | (VU1.statusflag & (0x3c0 | keep));
++			}
++			if (op.bits & SetClip)
++				st.c[op.cw] = VU1.clipflag;
++		}
++		if (op.bits & SetDiv)
++			st.s[op.sw] = MergeDiv(st.s[(op.bits & SetStatus) ? op.sw : op.sl], st.div);
++	}
++	static __fi void Lower(const Op& op, State& st, u32 pc)
++	{
++		const auto k = (LOp)op.lop;
++		if (!op.lower)
++			return;
++		if (op.bits & BackVI)
++			st.backup = VU1.VI[op.viWrite].US[0];
++		if (k >= LOp::B && k <= LOp::IBGEZ)
++		{
++			const u16 is = (op.bits & ReadOldIs) ? st.backup : VU1.VI[op.is].US[0];
++			const u16 it = (op.bits & ReadOldIt) ? st.backup : VU1.VI[op.it].US[0];
++			switch (k)
++			{
++				case LOp::IBEQ:
++					st.taken = is == it;
++					break;
++				case LOp::IBNE:
++					st.taken = is != it;
++					break;
++				case LOp::IBLTZ:
++					st.taken = (s16)is < 0;
++					break;
++				case LOp::IBGTZ:
++					st.taken = (s16)is > 0;
++					break;
++				case LOp::IBLEZ:
++					st.taken = (s16)is <= 0;
++					break;
++				case LOp::IBGEZ:
++					st.taken = (s16)is >= 0;
++					break;
++				default:
++					st.taken = true;
++					break;
++			}
++			if (k == LOp::JR || k == LOp::JALR)
++				st.jump = (is * 8) & VU1_PROGMASK;
++			if ((k == LOp::BAL || k == LOp::JALR) && op.it)
++				VU1.VI[op.it].US[0] = ((pc + 16) & VU1_PROGMASK) / 8;
++			return;
++		}
++		if (k >= LOp::FCEQ && k <= LOp::FCGET)
++		{
++			VU1.VI[REG_STATUS_FLAG].UL = st.s[op.sr];
++			VU1.VI[REG_MAC_FLAG].UL = st.m[op.mr];
++			VU1.VI[REG_CLIP_FLAG].UL = st.c[op.cr];
++			if (k == LOp::FSSET)
++				VU1.statusflag = st.s[(op.bits & (SetStatus | SetDiv)) ? op.sw : op.sl];
++		}
++		if (k == LOp::MFP)
++			VU1.VI[REG_P].UL = st.p[op.pr];
++		VECTOR original;
++		if (op.bits & NoLowerVF)
++			original = VU1.VF[op.vfWrite];
++		VU1.code = op.lc;
++		op.lower();
++		if (op.bits & NoLowerVF)
++			VU1.VF[op.vfWrite] = original;
++		if (op.bits & LowerQ)
++		{
++			st.q[op.qw] = VU1.q.UL;
++			st.div = VU1.statusflag & 0x30;
++		}
++		if (op.bits & LowerP)
++			st.p[op.pw] = VU1.p.UL;
++		if (k == LOp::FSSET)
++			st.s[op.sw] = VU1.statusflag;
++		if (k == LOp::FCSET)
++			st.c[op.cw] = VU1.clipflag;
++	}
++	// These are statically compiled handlers. An entry in a block points at the handler for
++	// its pair of operations. Common pairs share one dispatch and keep their operands live.
++	enum class UpperKernel
++	{
++		Idle,
++		ConvertInt,
++		ConvertFloat,
++		AddBC,
++		MulBC,
++		MaddBC,
++		MsubBC,
++		MulQ,
++		MulReg,
++		AddReg,
++		SubReg,
++		MaddReg,
++		MsubReg,
++		Other
++	};
++	enum class LowerKernel
++	{
++		Idle,
++		Load,
++		Store,
++		Add,
++		AddImmediate,
++		Move,
++		UpperImmediate,
++		Other
++	};
++
++	static __fi uint32x4_t ReadVector(const u32* value)
++	{
++		return vld1q_u32(value);
++	}
++	static __fi void WriteMasked(u32* destination, uint32x4_t value, u8 mask)
++	{
++		if (mask != 15)
++			value = vbslq_u32(vld1q_u32(masks[mask]), value, vld1q_u32(destination));
++		vst1q_u32(destination, value);
++	}
++	// On the chop + flush-to-zero FPCR selected at entry, finite operands produce finite
++	// results and the hardware flushes denormals. Clamp guest exponent 255 on input.
++	static __fi float32x4_t LoadChopped(uint32x4_t bits)
++	{
++		const auto maximum = vorrq_u32(vandq_u32(bits, vdupq_n_u32(0x80000000)), vdupq_n_u32(0x7f7fffff));
++		return vreinterpretq_f32_u32(vminq_u32(bits, maximum));
++	}
++	template <UpperKernel K>
++	static __fi float32x4_t Arithmetic(float32x4_t left, float32x4_t right, float32x4_t acc)
++	{
++#pragma clang fp contract(off)
++		if constexpr (K == UpperKernel::AddBC || K == UpperKernel::AddReg)
++			return vaddq_f32(left, right);
++		if constexpr (K == UpperKernel::SubReg)
++			return vsubq_f32(left, right);
++		const auto product = vmulq_f32(left, right);
++		if constexpr (K == UpperKernel::MaddBC || K == UpperKernel::MaddReg)
++			return vaddq_f32(acc, product);
++		if constexpr (K == UpperKernel::MsubBC || K == UpperKernel::MsubReg)
++			return vsubq_f32(acc, product);
++		return product;
++	}
++
++	template <UpperKernel K>
++	static __fi float32x4_t OrdinaryOrClamped(uint32x4_t left, uint32x4_t right, uint32x4_t acc)
++	{
++		const auto value = Arithmetic<K>(vreinterpretq_f32_u32(left), vreinterpretq_f32_u32(right), vreinterpretq_f32_u32(acc));
++		// With truncation and flush-to-zero, finite inputs produce finite results. An
++		// exponent-255 input to these operations always yields a non-finite result.
++		if (vmaxvq_u32(vshlq_n_u32(vreinterpretq_u32_f32(value), 1)) < 0xff000000u) [[likely]]
++			return value;
++		return Arithmetic<K>(LoadChopped(left), LoadChopped(right), LoadChopped(acc));
++	}
++
++	// The block engine uses the chop, flush-to-zero VU mode. Its finite single precision
++	// arithmetic saturates at FLT_MAX. A nonzero product flushed to zero sets underflow.
++	static __fi uint32x4_t NonZeroGuest(uint32x4_t bits)
++	{
++		return vtstq_u32(bits, vdupq_n_u32(0x7f800000u));
++	}
++	static __fi u32 PackMac(uint32x4_t result, uint32x4_t under, u8 mask)
++	{
++		alignas(16) static constexpr u32 laneBits[4] = {8, 4, 2, 1};
++		const auto lane = vld1q_u32(laneBits);
++		const auto zero = vceqzq_u32(vshlq_n_u32(result, 1));
++		const auto negative = vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(result), 31));
++		const auto z = vandq_u32(zero, lane);
++		const auto s = vandq_u32(negative, vshlq_n_u32(lane, 4));
++		const auto u = vandq_u32(under, vshlq_n_u32(lane, 8));
++		return vaddvq_u32(vandq_u32(vorrq_u32(z, vorrq_u32(s, u)), vld1q_u32(masks[mask])));
++	}
++	template <UpperKernel K>
++	static __fi void FinishFlags(const Op& op, State& state, uint32x4_t bits, uint32x4_t left, uint32x4_t right)
++	{
++		constexpr bool multiply = K == UpperKernel::MulBC || K == UpperKernel::MulQ || K == UpperKernel::MulReg;
++		constexpr bool accum = K == UpperKernel::MaddBC || K == UpperKernel::MsubBC || K == UpperKernel::MaddReg || K == UpperKernel::MsubReg;
++		auto under = vdupq_n_u32(0);
++		if constexpr (multiply)
++			under = vandq_u32(vceqzq_u32(vshlq_n_u32(bits, 1)), vandq_u32(NonZeroGuest(left), NonZeroGuest(right)));
++		const u32 mac = PackMac(bits, under, op.mask);
++		if (op.bits & SetMac)
++			state.m[op.mw] = mac;
++		if (op.bits & CaptureFinalMac)
++			state.exitMac = mac;
++		if (!(op.bits & SetStatus))
++			return;
++		const u32 nf = ((mac & 15) ? 1 : 0) | ((mac & 0xf0) ? 2 : 0) | ((mac & 0xf00) ? 4 : 0);
++		u32 extra = 0;
++		if constexpr (accum)
++		{
++			const auto product = vreinterpretq_u32_f32(OrdinaryOrClamped<UpperKernel::MulReg>(left, right, vdupq_n_u32(0)));
++			const auto zero = vceqzq_u32(vshlq_n_u32(product, 1));
++			const auto neg = vshrq_n_u32(product, 31);
++			const auto u = vandq_u32(zero, vandq_u32(NonZeroGuest(left), NonZeroGuest(right)));
++			const auto en = vld1q_u32(masks[op.mask]);
++			const auto lanes = vandq_u32(en, vorrq_u32(vandq_u32(zero, vdupq_n_u32(1)), vorrq_u32(vshlq_n_u32(neg, 1), vandq_u32(u, vdupq_n_u32(4)))));
++			const auto pair = vorr_u32(vget_low_u32(lanes), vget_high_u32(lanes));
++			extra = vget_lane_u32(pair, 0) | vget_lane_u32(pair, 1);
++		}
++		const u32 replace = (op.bits & SetCause) ? 0xfu : 0;
++		state.s[op.sw] = (state.s[op.sl] & ~replace) | (nf & replace) | ((nf | extra) << 6);
++	}
++
++	template <UpperKernel K>
++	static __fi void RunUpper(const Op& op, State& state)
++	{
++		if constexpr (K == UpperKernel::Idle)
++			return;
++		else if constexpr (K == UpperKernel::Other)
++			Upper(op, state);
++		else if constexpr (K == UpperKernel::ConvertInt || K == UpperKernel::ConvertFloat)
++		{
++			const auto source = ReadVector(op.upperSource);
++			uint32x4_t result;
++			if constexpr (K == UpperKernel::ConvertInt)
++			{
++				const auto converted = vcvtq_f32_s32(vreinterpretq_s32_u32(source));
++				result = vreinterpretq_u32_f32(vmulq_n_f32(converted, op.scale));
++			}
++			else
++			{
++				const auto scaled = vmulq_n_f32(vreinterpretq_f32_u32(source), op.scale);
++				const auto converted = vreinterpretq_u32_s32(vcvtq_s32_f32(scaled));
++				// FCVTZS saturates finite overflow. It converts NaNs to zero, whereas
++				// the reference uses the sign of the scaled value for all exponent-255 inputs.
++				const auto bits = vreinterpretq_u32_f32(scaled);
++				const auto nan = vmvnq_u32(vceqq_f32(scaled, scaled));
++				const auto saturated = veorq_u32(vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(bits), 31)), vdupq_n_u32(0x7fffffff));
++				result = vbslq_u32(nan, saturated, converted);
++			}
++			WriteMasked(op.upperDest, result, op.mask);
++		}
++		else
++		{
++			constexpr bool broadcast = K == UpperKernel::AddBC || K == UpperKernel::MulBC || K == UpperKernel::MaddBC || K == UpperKernel::MsubBC;
++			const auto left = ReadVector(op.upperSource);
++			uint32x4_t raw;
++			if constexpr (broadcast)
++				raw = vdupq_n_u32(*op.upperScalar);
++			else if constexpr (K == UpperKernel::MulQ)
++				raw = vdupq_n_u32(state.q[op.qr]);
++			else
++				raw = ReadVector(op.upperTarget);
++			constexpr bool usesAcc = K == UpperKernel::MaddBC || K == UpperKernel::MaddReg || K == UpperKernel::MsubBC || K == UpperKernel::MsubReg;
++			const auto acc = usesAcc ? ReadVector(VU1.ACC.UL) : vdupq_n_u32(0);
++			const auto result = OrdinaryOrClamped<K>(left, raw, acc);
++			const auto bits = vreinterpretq_u32_f32(result);
++			if (op.bits & (SetMac | SetStatus | CaptureFinalMac))
++				FinishFlags<K>(op, state, bits, left, raw);
++			if (op.dst)
++				WriteMasked(op.upperDest, bits, op.mask);
++		}
++	}
++	template <LowerKernel K>
++	static __fi void RunLower(const Op& op, State& state)
++	{
++		if constexpr (K == LowerKernel::Idle)
++			return;
++		else if constexpr (K == LowerKernel::UpperImmediate)
++			VU1.VI[REG_I].UL = op.lc;
++		else if constexpr (K == LowerKernel::Other)
++			Lower(op, state, op.pc);
++		else if constexpr (K == LowerKernel::Move)
++			WriteMasked(op.lowerDest, ReadVector(op.lowerSource), op.lmask);
++		else if constexpr (K == LowerKernel::Add || K == LowerKernel::AddImmediate)
++		{
++			if (op.bits & BackVI)
++				state.backup = VU1.VI[op.viWrite].US[0];
++			const u16 rhs = K == LowerKernel::Add ? VU1.VI[op.it].US[0] : op.offset;
++			VU1.VI[op.viWrite].US[0] = VU1.VI[op.is].US[0] + rhs;
++		}
++		else
++		{
++			const unsigned base = VU1.VI[K == LowerKernel::Load ? op.is : op.it].US[0];
++			u32* address = reinterpret_cast<u32*>(VU1.Mem + (((base + op.offset) & 0x3ff) << 4));
++			if constexpr (K == LowerKernel::Load)
++				WriteMasked(op.lowerDest, ReadVector(address), op.lmask);
++			else
++				WriteMasked(address, ReadVector(op.lowerSource), op.lmask);
++		}
++	}
++	template <UpperKernel U, LowerKernel L>
++	static void RunPair(const Op& op, State& state, u64 start)
++	{
++		if constexpr (L == LowerKernel::Other)
++			VU1.cycle = start + op.time;
++		RunUpper<U>(op, state);
++		if constexpr (U != UpperKernel::Other)
++		{
++			if (op.bits & SetDiv)
++				state.s[op.sw] = MergeDiv(state.s[(op.bits & SetStatus) ? op.sw : op.sl], state.div);
++		}
++		RunLower<L>(op, state);
++		const Op& next = *(&op + 1);
++		[[clang::musttail]] return next.run(next, state, start);
++	}
++	static void RunGeneral(const Op& op, State& st, u64 start)
++	{
++		VU1.cycle = start + op.time;
++		if (op.bits & UpperFirst)
++		{
++			Upper(op, st);
++			Lower(op, st, op.pc);
++		}
++		else if ((op.bits & PreserveVF) && !(op.bits & NoLowerVF))
++		{
++			const VECTOR old = VU1.VF[op.vfWrite];
++			Lower(op, st, op.pc);
++			const VECTOR changed = VU1.VF[op.vfWrite];
++			VU1.VF[op.vfWrite] = old;
++			Upper(op, st);
++			VU1.VF[op.vfWrite] = changed;
++		}
++		else
++		{
++			Lower(op, st, op.pc);
++			Upper(op, st);
++		}
++		if (op.bits & Immediate)
++			VU1.VI[REG_I].UL = op.lc;
++		const Op& next = *(&op + 1);
++		[[clang::musttail]] return next.run(next, st, start);
++	}
++	template <UpperKernel U>
++	static PairHandler SelectLower(const Op& op)
++	{
++		if (op.bits & Immediate)
++			return RunPair<U, LowerKernel::UpperImmediate>;
++		if (!op.lower)
++			return RunPair<U, LowerKernel::Idle>;
++		switch (static_cast<LOp>(op.lop))
++		{
++			case LOp::LQ:
++				return op.lt ? RunPair<U, LowerKernel::Load> : RunPair<U, LowerKernel::Idle>;
++			case LOp::SQ:
++				return RunPair<U, LowerKernel::Store>;
++			case LOp::MOVE:
++				return op.lt ? RunPair<U, LowerKernel::Move> : RunPair<U, LowerKernel::Idle>;
++			case LOp::IADD:
++				return op.viWrite ? RunPair<U, LowerKernel::Add> : RunPair<U, LowerKernel::Idle>;
++			case LOp::IADDI:
++			case LOp::IADDIU:
++			case LOp::ISUBIU:
++				return op.viWrite ? RunPair<U, LowerKernel::AddImmediate> : RunPair<U, LowerKernel::Idle>;
++			default:
++				return RunPair<U, LowerKernel::Other>;
++		}
++	}
++	static PairHandler SelectPair(const Op& op, const UpperInst& upper)
++	{
++		if (!(op.bits & UpperFirst) || (op.bits & (NoLowerVF | PreserveVF)))
++			return RunGeneral;
++		if (op.bits & SetClip)
++			return SelectLower<UpperKernel::Other>(op);
++		if (!op.upper)
++			return SelectLower<UpperKernel::Idle>(op);
++		if (upper.op >= UOp::FTOI0 && upper.op <= UOp::ITOF15)
++		{
++			if (!op.ft || !op.mask)
++				return SelectLower<UpperKernel::Idle>(op);
++			return upper.op >= UOp::ITOF0 ? SelectLower<UpperKernel::ConvertInt>(op) : SelectLower<UpperKernel::ConvertFloat>(op);
++		}
++		if (upper.kind != FmacKind::None)
++		{
++			if ((!op.dst || !op.mask) && !(op.bits & (SetMac | SetStatus | CaptureFinalMac)))
++				return SelectLower<UpperKernel::Idle>(op);
++			if (upper.form == FtForm::Bc)
++			{
++				switch (upper.kind)
++				{
++					case FmacKind::Madd:
++						return SelectLower<UpperKernel::MaddBC>(op);
++					case FmacKind::Msub:
++						return SelectLower<UpperKernel::MsubBC>(op);
++					case FmacKind::Add:
++						return SelectLower<UpperKernel::AddBC>(op);
++					case FmacKind::Mul:
++						return SelectLower<UpperKernel::MulBC>(op);
++					default:
++						break;
++				}
++			}
++			if (upper.kind == FmacKind::Mul && upper.form == FtForm::Q)
++				return SelectLower<UpperKernel::MulQ>(op);
++			if (upper.form == FtForm::Reg && upper.kind == FmacKind::Mul)
++				return SelectLower<UpperKernel::MulReg>(op);
++			if (upper.form == FtForm::Reg && upper.kind == FmacKind::Add)
++				return SelectLower<UpperKernel::AddReg>(op);
++			if (upper.form == FtForm::Reg && upper.kind == FmacKind::Sub)
++				return SelectLower<UpperKernel::SubReg>(op);
++			if (upper.form == FtForm::Reg && upper.kind == FmacKind::Madd)
++				return SelectLower<UpperKernel::MaddReg>(op);
++			if (upper.form == FtForm::Reg && upper.kind == FmacKind::Msub)
++				return SelectLower<UpperKernel::MsubReg>(op);
++		}
++		return SelectLower<UpperKernel::Other>(op);
++	}
++
++	static __fi void LinkFlags(u32* flags, const u8 order[4])
++	{
++		const u32 old[4] = {flags[0], flags[1], flags[2], flags[3]};
++		for (unsigned i = 0; i < 4; ++i)
++			flags[i] = old[order[i]];
++	}
++	// A direct, acyclic control-flow suffix has a finite worst-case issue cost for
++	// both sides of every branch. Those programs can issue XGKICK immediately.
++	// For other programs we buffer drawing packets until E and can retry on the reference path.
++	static constexpr u32 NoBound = ~0u, Visiting = NoBound - 1;
++	static u32 MaxCycles(Program& program, Block* block, unsigned depth, unsigned& visits)
++	{
++		if (!block || !block->supported || depth >= 96 || visits >= 192)
++			return NoBound;
++		if (block->maxCycles == Visiting)
++			return NoBound;
++		if (block->maxCycles)
++			return block->maxCycles;
++		if (block->finish == BlockEnd::EBit)
++			return block->maxCycles = block->cycles;
++		if (block->finish == BlockEnd::Jump)
++			return block->maxCycles = NoBound;
++		++visits;
++		block->maxCycles = Visiting;
++		u32 worst = 0;
++		const unsigned count = block->finish == BlockEnd::CondBranch ? 2 : 1;
++		for (unsigned edge = 0; edge < count; ++edge)
++		{
++			const u32 pc = edge ? block->fall : block->taken;
++			Block* next = program.Lookup(pc, block->end);
++			block->links[edge] = next;
++			block->linkPC[edge] = pc;
++			const u32 bound = MaxCycles(program, next, depth + 1, visits);
++			if (bound == NoBound || bound >= NoBound - 1 - block->cycles)
++				return block->maxCycles = NoBound;
++			worst = std::max(worst, bound);
++		}
++		return block->maxCycles = block->cycles + worst;
++	}
++	struct Rollback
++	{
++		VURegs regs;
++		alignas(16) std::array<u8, VU1_MEMSIZE> memory;
++		void Save()
++		{
++			regs = VU1;
++			std::memcpy(memory.data(), VU1.Mem, memory.size());
++		}
++		void Restore()
++		{
++			VU1 = regs;
++			std::memcpy(VU1.Mem, memory.data(), memory.size());
++		}
++	};
++	// The GS consumes the MTVU packet after FinishGSPacketMTVU. SIGNAL, FINISH
++	// and LABEL also notify the EE during the transfer. Those must run synchronously.
++	class PacketJournal
++	{
++		struct alignas(16) Quadword
++		{
++			u8 bytes[16];
++		};
++		struct Piece
++		{
++			u32 start, length;
++			bool complete;
++		};
++		static constexpr size_t MaxQwords = 65536;
++		std::vector<Quadword> data;
++		std::vector<Piece> pieces;
++		size_t packetStart = 0;
++		bool active = false;
++		bool retry = false;
++
++		bool OnlyDrawData()
++		{
++			size_t pos = packetStart;
++			while (pos < data.size())
++			{
++				Gif_Tag tag{};
++				tag.setTag(data[pos++].bytes, true);
++				const size_t payload = static_cast<size_t>(tag.len) / 16;
++				if (payload > data.size() - pos)
++					return false;
++				if (tag.hasAD)
++				{
++					for (size_t lane = 0; lane < payload; ++lane)
++					{
++						if (tag.curReg() == GIF_REG_A_D)
++						{
++							const u8 reg = data[pos + lane].bytes[8] & 0x7f;
++							if (reg == GIF_A_D_REG_SIGNAL || reg == GIF_A_D_REG_FINISH || reg == GIF_A_D_REG_LABEL)
++								return false;
++						}
++						tag.packedStep();
++					}
++				}
++				pos += payload;
++			}
++			return true;
++		}
++
++	public:
++		void Begin()
++		{
++			pieces.clear();
++			data.clear();
++			packetStart = 0;
++			retry = false;
++			active = true;
++		}
++		void Cancel() { active = false; }
++		bool NeedsRetry() const { return retry; }
++
++		bool Capture(u8* source, u32 size, bool complete)
++		{
++			if (!active)
++				return false;
++			if (retry)
++				return true;
++			const size_t count = size / 16;
++			if ((size & 15) || count > MaxQwords - data.size() || pieces.size() >= 8192)
++			{
++				retry = true;
++				return true;
++			}
++			const size_t start = data.size();
++			if (count)
++			{
++				data.resize(start + count);
++				std::memcpy(data[start].bytes, source, size);
++			}
++			pieces.push_back({static_cast<u32>(start), size, complete});
++			if (complete)
++			{
++				if (!OnlyDrawData())
++					retry = true;
++				packetStart = data.size();
++			}
++			return true;
++		}
++		bool Commit()
++		{
++			if (retry || packetStart != data.size())
++				return false;
++			active = false;
++			for (const Piece& part : pieces)
++			{
++				alignas(16) static u8 empty[16]{};
++				u8* source = part.length ? data[part.start].bytes : empty;
++				if (part.complete)
++					gifUnit.TransferGSPacketData(GIF_TRANS_XGKICK, source, part.length, true);
++				else
++					gifUnit.gifPath[GIF_PATH_1].CopyGSPacketData(source, part.length, true);
++			}
++			return true;
++		}
++	};
++	static PacketJournal pendingGraphics;
++	bool CaptureTransfer(u8* source, u32 size, bool complete)
++	{
++		return pendingGraphics.Capture(source, size, complete);
++	}
++
++
++	static bool Execute(u32 budget)
++	{
++		if (!INSTANT_VU1 || EmuConfig.Cpu.VU1FPCR.GetRoundMode() != FPRoundMode::ChopZero || !EmuConfig.Cpu.VU1FPCR.GetFlushToZero() || budget < vu1RunCycles || (vu1Thread.vuFBRST & 0xc00) || VU1.fmaccount || VU1.ialucount || VU1.fdiv.enable || VU1.efu.enable || VU1.xgkickenable || VU1.VIBackupCycles || VU1.branch || VU1.ebit || EmuConfig.Gamefixes.XgKickHack)
++			return false;
++		auto& program = GetProgram();
++		if (!program.supported)
++			return false;
++		program.ReclaimIfFull();
++		u32 pc = VU1.VI[REG_TPC].UL & VU1_PROGMASK;
++		State st;
++		st.exitMac = VU1.VI[REG_MAC_FLAG].UL;
++		for (unsigned i = 0; i < 4; ++i)
++		{
++			st.s[i] = VU1.VI[REG_STATUS_FLAG].UL;
++			st.m[i] = VU1.VI[REG_MAC_FLAG].UL;
++			st.c[i] = VU1.VI[REG_CLIP_FLAG].UL;
++		}
++		st.q[0] = st.q[1] = VU1.VI[REG_Q].UL;
++		st.p[0] = st.p[1] = VU1.VI[REG_P].UL;
++		PipeState entry;
++		Block* block = program.Lookup(pc, entry);
++		if (!block || !block->supported)
++			return false;
++		unsigned proofVisits = 0;
++		const u32 firstBound = MaxCycles(program, block, 0, proofVisits);
++		const bool bounded = firstBound != NoBound && firstBound <= budget;
++		static Rollback undo;
++		if (!bounded)
++		{
++			undo.Save();
++			pendingGraphics.Begin();
++		}
++		const u64 limit = VU1.cycle + budget;
++		for (;;)
++		{
++			if (!bounded && (!block || !block->supported || block->cycles > limit - VU1.cycle || pendingGraphics.NeedsRetry()))
++			{
++				pendingGraphics.Cancel();
++				undo.Restore();
++				return false;
++			}
++			// Direct paths were checked by MaxCycles. Speculative paths were
++			// checked above and still have no externally visible effects.
++			pxAssert(block && block->supported && block->cycles <= limit - VU1.cycle);
++			auto& b = *block;
++			const u64 start = VU1.cycle;
++			const Op& first = b.ops.front();
++			first.run(first, st, start);
++			VU1.cycle = start + b.cycles;
++			const bool conditional = b.branchKind >= 3 && b.branchKind <= 8;
++			const unsigned edge = conditional && !st.taken;
++			if (b.branchKind == 9 || b.branchKind == 10)
++				pc = st.jump;
++			else
++				pc = edge ? b.fall : b.taken;
++			if (b.finish == BlockEnd::EBit)
++			{
++				if (b.end.q > 4)
++					st.s[b.ds] = MergeDiv(st.s[b.ds], st.div);
++				VU1.VI[REG_STATUS_FLAG].UL = VU1.statusflag = st.s[b.ds];
++				VU1.VI[REG_MAC_FLAG].UL = VU1.macflag = st.exitMac;
++				VU1.VI[REG_CLIP_FLAG].UL = VU1.clipflag = st.c[b.dc];
++				VU1.VI[REG_Q].UL = VU1.q.UL = st.q[b.endQ];
++				VU1.VI[REG_P].UL = VU1.p.UL = st.p[b.endP];
++				VU1.VI[REG_TPC].UL = b.branchE ? pc : b.endpc;
++				if (!bounded)
++				{
++					if (VU1.xgkickenable)
++						_vuXGKICKTransfer(0, true);
++					if (!pendingGraphics.Commit())
++					{
++						pendingGraphics.Cancel();
++						undo.Restore();
++						return false;
++					}
++				}
++				VU1Fast::EndProgram(VU1);
++				return true;
++			}
++			if (b.end.needExactMatch & 1)
++				LinkFlags(st.s, b.remap[0]);
++			if (b.end.needExactMatch & 2)
++				LinkFlags(st.m, b.remap[1]);
++			if (b.end.needExactMatch & 4)
++				LinkFlags(st.c, b.remap[2]);
++			if (b.swapQ)
++				std::swap(st.q[0], st.q[1]);
++			if (b.swapP)
++				std::swap(st.p[0], st.p[1]);
++			if (!b.links[edge] || b.linkPC[edge] != pc)
++			{
++				b.links[edge] = program.Lookup(pc, b.end);
++				b.linkPC[edge] = pc;
++			}
++			block = b.links[edge];
++		}
++	}
++} // namespace VU1Pipeline
+diff --git a/pcsx2/VU1microInterp.cpp b/pcsx2/VU1microInterp.cpp
+index b87d479..2b23240 100644
+--- a/pcsx2/VU1microInterp.cpp
++++ b/pcsx2/VU1microInterp.cpp
+@@ -1505,6 +1505,11 @@ namespace VU1Fast
+ 	}
+ } // namespace VU1Fast
+ 
++#if defined(__aarch64__)
++#include "VU1Pipeline.h"
++#include "VU1Pipeline.inl"
++#endif
++
+ InterpVU1 CpuIntVU1;
+ 
+ InterpVU1::InterpVU1()
+@@ -1515,11 +1520,17 @@ InterpVU1::InterpVU1()
+ 
+ void InterpVU1::Clear(u32 addr, u32 size)
+ {
++#if defined(__aarch64__)
++	VU1Pipeline::MicroChanged();
++#endif
+ 	VU1Fast::Invalidate(addr, size);
+ }
+ 
+ void InterpVU1::Reset()
+ {
++#if defined(__aarch64__)
++	VU1Pipeline::Invalidate();
++#endif
+ 	VU1Fast::Invalidate(0, VU1_PROGSIZE);
+ 	VU1Fast::s_exitCycle = ~0ull;
+ 	DevCon.Warning("VU1 Int Reset");
+@@ -1577,7 +1588,10 @@ void InterpVU1::Execute(u32 cycles)
+ 	// fast one there too (the host tests do; the phone runs VU1 on the MTVU thread).
+ 	if (VU1Fast::s_enabled && (threaded || VU1Fast::s_unthreaded))
+ 	{
+-		VU1Fast::Execute(cycles, startcycles, threaded);
++#if defined(__aarch64__)
++		if (!threaded || !VU1Pipeline::Enabled() || !VU1Pipeline::Execute(cycles))
++#endif
++			VU1Fast::Execute(cycles, startcycles, threaded);
+ 		VU1.VI[REG_TPC].UL >>= 3;
+ 		VU1.nextBlockCycles = (VU1.cycle - cpuRegs.cycle) + 1;
+ #ifdef PCSX2_RECOMPILER_TESTS
+diff --git a/pcsx2/VUops.cpp b/pcsx2/VUops.cpp
+index 079ae48..03981b7 100644
+--- a/pcsx2/VUops.cpp
++++ b/pcsx2/VUops.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "Common.h"
+ #include "VUops.h"
++#include "VU1Pipeline.h"
+ #include "GS.h"
+ #include "Gif_Unit.h"
+ #include "MTVU.h"
+@@ -2415,10 +2416,18 @@ void _vuXGKICKTransfer(s32 cycles, bool flush)
+ 		// as microVU does (FinishGSPacketMTVU closes the packet after the program).
+ 		if (THREAD_VU1)
+ 		{
+-			if ((transfersize * 0x10) < VU1.xgkicksizeremaining)
+-				gifUnit.gifPath[GIF_PATH_1].CopyGSPacketData(&VU1.Mem[VU1.xgkickaddr], transfersize * 0x10, true);
+-			else
+-				gifUnit.TransferGSPacketData(GIF_TRANS_XGKICK, &vuRegs[1].Mem[VU1.xgkickaddr], transfersize * 0x10, true);
++			u8* const data = &VU1.Mem[VU1.xgkickaddr];
++			const u32 size = transfersize * 0x10;
++			const bool complete = size == VU1.xgkicksizeremaining;
++#if defined(__aarch64__)
++			if (!VU1Pipeline::CaptureTransfer(data, size, complete))
++#endif
++			{
++				if (complete)
++					gifUnit.TransferGSPacketData(GIF_TRANS_XGKICK, data, size, true);
++				else
++					gifUnit.gifPath[GIF_PATH_1].CopyGSPacketData(data, size, true);
++			}
+ 		}
+ 		else
+ 		{

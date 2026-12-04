@@ -1,0 +1,396 @@
+{
+  "sourceLanguage": "en",
+  "version": "1.0",
+  "strings": {
+    "NSAppleMusicUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zeigt den aktuellen Song und Interpreten an und steuert die Apple Music-Wiedergabe, während du spielst."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show the current song and artist, and control Apple Music playback while you play."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Muestra la canción y el artista actuales, y controla Apple Music mientras juegas."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Affiche le morceau et l’artiste en cours, et contrôle la lecture Apple Music pendant que vous jouez."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mostra il brano e l'artista in riproduzione e controlla Apple Music mentre giochi."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プレイ中に再生中の曲名とアーティストを表示し、Apple Musicの再生を操作します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "플레이하는 동안 현재 노래와 아티스트를 표시하고 Apple Music 재생을 제어합니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mostra a música e o artista atuais e controla a reprodução do Apple Music enquanto você joga."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在你玩游戏时显示当前歌曲和艺人，并控制 Apple Music 播放。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "遊玩時顯示目前的歌曲和演出者，並控制 Apple Music 播放。"
+          }
+        }
+      }
+    },
+    "NSPhotoLibraryAddUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Texel sichert Bildschirmfotos aus Spielen in Fotos, wenn du „Bildschirmfoto sichern“ wählst."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Texel saves game screenshots to Photos when you choose Save Screenshot."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Texel guarda capturas de pantalla de los juegos en Fotos cuando eliges Guardar captura."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Texel enregistre les captures d’écran des jeux dans Photos quand vous choisissez Enregistrer une capture d’écran."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Texel salva le istantanee dei giochi in Foto quando scegli Salva istantanea."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「スクリーンショットを保存」を選ぶと、Texelはゲームのスクリーンショットを写真に保存します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "스크린샷 저장을 선택하면 Texel이 게임 스크린샷을 사진에 저장합니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O Texel salva capturas de tela dos jogos nas Fotos quando você escolhe Salvar captura de tela."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当你选择“存储截屏”时，Texel 会将游戏截屏存储到“照片”。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "當你選擇「儲存截圖」時，Texel 會將遊戲截圖儲存到「照片」。"
+          }
+        }
+      }
+    },
+    "NSMotionUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wii- und Vita-Spiele können die Neigung und Drehung deines iPhone zur Steuerung nutzen."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wii and Vita games can use your iPhone’s tilt and rotation as controls."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Los juegos de Wii y Vita pueden usar la inclinación y la rotación de tu iPhone como controles."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les jeux Wii et Vita peuvent utiliser l’inclinaison et la rotation de votre iPhone comme commandes."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I giochi Wii e Vita possono usare l'inclinazione e la rotazione del tuo iPhone come comandi."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WiiとVitaのゲームでは、iPhoneの傾きと回転を操作に使えます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wii 및 Vita 게임에서 iPhone의 기울기와 회전을 조작에 사용할 수 있습니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jogos de Wii e Vita podem usar a inclinação e a rotação do seu iPhone como controle."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wii 和 Vita 游戏可以将 iPhone 的倾斜和旋转用作操作。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wii 和 Vita 遊戲可以將 iPhone 的傾斜和旋轉當作操控方式。"
+          }
+        }
+      }
+    },
+    "NSMicrophoneUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manche Spiele nutzen ein Konsolenmikrofon. Texel hört nur zu, während du ein Spiel spielst, das danach fragt."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some games use a console microphone. Texel only listens while you play a game that asks for it."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Algunos juegos usan un micrófono de consola. Texel solo escucha mientras juegas un juego que lo pide."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Certains jeux utilisent un micro de console. Texel n’écoute que pendant que vous jouez à un jeu qui le demande."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alcuni giochi usano un microfono della console. Texel ascolta solo mentre giochi a un gioco che lo richiede."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一部のゲームはゲーム機のマイクを使います。Texelがマイクを使うのは、マイクを必要とするゲームのプレイ中だけです。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일부 게임은 콘솔 마이크를 사용합니다. Texel은 마이크가 필요한 게임을 플레이하는 동안에만 소리를 듣습니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alguns jogos usam um microfone do console. O Texel só escuta enquanto você joga um jogo que pede isso."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分游戏会使用主机麦克风。Texel 仅在你游玩需要麦克风的游戏时才会收音。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分遊戲會使用主機的麥克風。Texel 只會在你遊玩需要它的遊戲時收音。"
+          }
+        }
+      }
+    },
+    "NSCameraUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manche Spiele nutzen eine Konsolenkamera. Texel nutzt sie nur, während du ein Spiel spielst, das danach fragt."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some games use a console camera. Texel only uses it while you play a game that asks for it."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Algunos juegos usan una cámara de consola. Texel solo la usa mientras juegas un juego que la pide."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Certains jeux utilisent une caméra de console. Texel ne l’utilise que pendant que vous jouez à un jeu qui la demande."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alcuni giochi usano una fotocamera della console. Texel la usa solo mentre giochi a un gioco che la richiede."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一部のゲームはゲーム機のカメラを使います。Texelがカメラを使うのは、カメラを必要とするゲームのプレイ中だけです。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일부 게임은 콘솔 카메라를 사용합니다. Texel은 카메라가 필요한 게임을 플레이하는 동안에만 카메라를 사용합니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alguns jogos usam uma câmera do console. O Texel só a usa enquanto você joga um jogo que pede isso."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分游戏会使用主机摄像头。Texel 仅在你游玩需要摄像头的游戏时才会使用它。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分遊戲會使用主機的相機。Texel 只會在你遊玩需要它的遊戲時使用相機。"
+          }
+        }
+      }
+    },
+    "NSBluetoothAlwaysUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Texel nutzt Bluetooth, um Controller zu verbinden."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Texel uses Bluetooth to connect game controllers."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Texel usa Bluetooth para conectar controles de juego."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Texel utilise le Bluetooth pour connecter des manettes de jeu."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Texel usa il Bluetooth per collegare i controller di gioco."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Texelはゲームコントローラの接続にBluetoothを使います。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Texel은 Bluetooth를 사용하여 게임 컨트롤러를 연결합니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O Texel usa o Bluetooth para conectar controles de jogo."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Texel 使用蓝牙连接游戏手柄。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Texel 使用藍牙連接遊戲控制器。"
+          }
+        }
+      }
+    }
+  }
+}

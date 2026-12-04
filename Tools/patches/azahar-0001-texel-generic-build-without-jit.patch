@@ -1,0 +1,63 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e99de6a..01aa03b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -369,6 +369,10 @@ endif()
+ if (NOT DEFINED ARCHITECTURE)
+     set(ARCHITECTURE "GENERIC")
+ endif()
++if (ENABLE_GENERIC)
++    # Texel: see src/common/arch.h.
++    add_compile_definitions(CITRA_GENERIC_ARCH)
++endif()
+ message(STATUS "Target architecture: ${ARCHITECTURE}")
+ 
+ 
+diff --git a/externals/CMakeLists.txt b/externals/CMakeLists.txt
+index cfb63c3..cee8065 100644
+--- a/externals/CMakeLists.txt
++++ b/externals/CMakeLists.txt
+@@ -132,6 +132,12 @@ if ("x86_64" IN_LIST ARCHITECTURE OR "arm64" IN_LIST ARCHITECTURE)
+     endif()
+ endif()
+ 
++# Texel: a build without Dynarmic (ENABLE_GENERIC) still needs tsl::robin_map, which upstream only gets
++# as a side effect of adding Dynarmic. Take the header-only library on its own.
++if (NOT TARGET tsl::robin_map)
++    add_subdirectory(dynarmic/externals/robin-map EXCLUDE_FROM_ALL)
++endif()
++
+ # getopt
+ if (MSVC)
+     add_subdirectory(getopt EXCLUDE_FROM_ALL)
+diff --git a/src/common/arch.h b/src/common/arch.h
+index 21bc789..288f53b 100644
+--- a/src/common/arch.h
++++ b/src/common/arch.h
+@@ -8,6 +8,13 @@
+ 
+ #define CITRA_ARCH(NAME) (CITRA_ARCH_##NAME)
+ 
++#ifdef CITRA_GENERIC_ARCH
++// Texel: ENABLE_GENERIC builds have no architecture-specific code (no Dynarmic, no shader JIT), whatever
++// the compiler targets. Upstream only honours the option in CMake, so the sources still asked for oaknut.
++#define CITRA_ARCH_x86_64 0
++#define CITRA_ARCH_arm64 0
++#else
+ #define CITRA_ARCH_x86_64 BOOST_ARCH_X86_64
+ #define CITRA_ARCH_arm64                                                                           \
+     (BOOST_ARCH_ARM >= BOOST_VERSION_NUMBER(8, 0, 0) && BOOST_ARCH_WORD_BITS == 64)
++#endif
+diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
+index 814863e..f756383 100644
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -570,6 +570,8 @@ endif()
+ if (NOT MSVC)
+     target_compile_definitions(citra_core PUBLIC HAVE_FASTINTERP)
+     target_sources(citra_core PRIVATE
++        # Texel: the fast interpreter uses the tick table that otherwise only comes in with Dynarmic.
++        $<$<NOT:$<OR:$<IN_LIST:x86_64,${ARCHITECTURE}>,$<IN_LIST:arm64,${ARCHITECTURE}>>>:arm/dynarmic/arm_tick_counts.cpp>
+         arm/fastinterp/fastinterp.cpp
+         arm/fastinterp/fastinterp.h
+         arm/fastinterp/fastinterp_cache.h

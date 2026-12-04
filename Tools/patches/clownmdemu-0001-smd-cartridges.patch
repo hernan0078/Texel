@@ -1,0 +1,61 @@
+diff --git a/source/libretro-interface.c b/source/libretro-interface.c
+index c85833d..5c2a2e5 100644
+--- a/source/libretro-interface.c
++++ b/source/libretro-interface.c
+@@ -1,6 +1,7 @@
+ #include "libretro-interface.h"
+ 
+ #include <assert.h>
++#include <ctype.h>
+ #include <limits.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+@@ -24,7 +25,7 @@
+ #define FRAMEBUFFER_WIDTH VDP_MAX_SCANLINE_WIDTH
+ #define FRAMEBUFFER_HEIGHT VDP_MAX_SCANLINES
+ 
+-#define CARTRIDGE_FILE_EXTENSIONS "bin|md|gen"
++#define CARTRIDGE_FILE_EXTENSIONS "bin|md|gen|smd"
+ #define CD_FILE_EXTENSIONS "cue|iso|chd"
+ 
+ /* Mixer data. */
+@@ -1041,14 +1042,35 @@ static bool LoadCartridge(const struct retro_game_info* const info)
+ 	if (buffer == NULL && LoadFileToBuffer(info->path, &local_rom_buffer, &buffer_size))
+ 		buffer = local_rom_buffer;
+ 
+-	if (buffer != NULL && CreateROMBuffer(buffer, buffer_size, &rom, &rom_length))
++	const char* const extension = info->path == NULL ? NULL : strrchr(info->path, '.');
++	bool loaded = false;
++
++	if (buffer != NULL && extension != NULL && strlen(extension) == 4 &&
++	    tolower((unsigned char)extension[1]) == 's' && tolower((unsigned char)extension[2]) == 'm' && tolower((unsigned char)extension[3]) == 'd')
+ 	{
+-		ClownMDEmu_SetCartridge(&clownmdemu, rom, rom_length);
+-		return true;
++		/* Super Magic Drive dumps have a 512-byte header and interleaved 16 KiB blocks. */
++		if (buffer_size > 512 && (buffer_size - 512) % 16384 == 0)
++		{
++			const unsigned char* const bytes = (const unsigned char*)buffer + 512;
++			size_t block, i;
++			rom_length = (buffer_size - 512) / 2;
++			rom = (cc_u16l*)malloc(rom_length * sizeof(*rom));
++			if (rom != NULL)
++			{
++				for (block = 0; block < buffer_size - 512; block += 16384)
++					for (i = 0; i < 8192; ++i)
++						rom[block / 2 + i] = (bytes[block + 8192 + i] << 8) | bytes[block + i];
++				loaded = true;
++			}
++		}
+ 	}
++	else if (buffer != NULL)
++		loaded = CreateROMBuffer(buffer, buffer_size, &rom, &rom_length);
+ 
+ 	free(local_rom_buffer);
+-	return false;
++	if (loaded)
++		ClownMDEmu_SetCartridge(&clownmdemu, rom, rom_length);
++	return loaded;
+ }
+ 
+ static bool LoadCD(const struct retro_game_info* const info)

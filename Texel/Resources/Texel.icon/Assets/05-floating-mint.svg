@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Floating mint texel</title>
+  <defs>
+    <linearGradient id="body-colour" gradientUnits="userSpaceOnUse" x1="512.000" y1="411.500" x2="728.000" y2="259.500">
+      <stop stop-color="#37C5AE" offset="0.0" />
+      <stop stop-color="#159E9E" offset="1.0" />
+    </linearGradient>
+    <linearGradient id="left-wall-colour" gradientUnits="userSpaceOnUse" x1="296.000" y1="259.500" x2="512.000" y2="411.500">
+      <stop stop-color="#2EA9AE" offset="0.0" />
+      <stop stop-color="#55D6BF" offset="1.0" />
+    </linearGradient>
+    <linearGradient id="top-colour" gradientUnits="userSpaceOnUse" x1="371.600" y1="180.950" x2="559.520" y2="349.560">
+      <stop stop-color="#99F4DB" offset="0.0" />
+      <stop stop-color="#66E8CE" offset="0.5" />
+      <stop stop-color="#4FD6C5" offset="1.0" />
+    </linearGradient>
+  </defs>
+  <path id="body" fill="url(#body-colour)" d="M305.909,231.272 Q305.909,224.440 316.012,217.751 L491.988,101.249 Q501.994,94.624 512.000,94.624 Q522.006,94.624 532.012,101.249 L707.988,217.751 Q718.091,224.440 718.091,231.272 L718.091,288.272 Q718.091,294.973 708.373,301.812 L531.627,426.188 Q521.814,433.094 512.000,433.094 Q502.186,433.094 492.373,426.188 L315.627,301.812 Q305.909,294.973 305.909,288.272 Z" />
+  <path id="left-wall" fill="url(#left-wall-colour)" d="M512.000,376.094 L512.000,433.094 Q502.186,433.094 492.373,426.188 L315.627,301.812 Q305.909,294.973 305.909,288.272 L305.909,231.272 L512.000,235.500 Z" />
+  <path id="top" fill="url(#top-colour)" d="M512.000,94.624 Q522.006,94.624 532.012,101.249 L707.988,217.751 Q718.091,224.440 718.091,231.272 Q718.091,237.973 708.373,244.812 L531.627,369.188 Q521.814,376.094 512.000,376.094 Q502.186,376.094 492.373,369.188 L315.627,244.812 Q305.909,237.973 305.909,231.272 Q305.909,224.440 316.012,217.751 L491.988,101.249 Q501.994,94.624 512.000,94.624 Z" />
+</svg>

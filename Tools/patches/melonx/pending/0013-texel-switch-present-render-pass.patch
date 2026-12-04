@@ -1,0 +1,40 @@
+Texel: present into the drawable with a render pass (BlitColor) instead of a compute write (PresentCopy).
+
+Ported from RewindBox (github.com/TarbleFR/RewindBox, GPL-3.0), build-utils/melonx/adapt_present_drawable_residency.py
+(default path only; Texel sets no scaling filter or MetalFX). Rewritten here as a plain edit.
+
+MoltenVK 1.4 on iOS 18 and later (Texel ships 1.4.1) adds an MTLResidencySet to its queues and then emits no
+useResource for argument-buffer descriptors. Only resources MoltenVK allocates join the set; the CAMetalLayer drawable
+never does. PresentCopy writes the drawable from a compute shader through a storage-image descriptor, so that write is
+not guaranteed to land: the screen can stay black, freeze or show an older frame while the game keeps running. A color
+attachment needs no residency, so Window.Present now draws the picture with HelperShader.BlitColor (the path upstream
+Ryujinx uses, and the one this Window already took for multisampled images); it also clears the letterbox to black.
+TEXEL_SWITCH_PRESENT=compute restores PresentCopy for comparisons.
+
+diff --git a/src/Ryujinx.Graphics.Vulkan/Window.cs b/src/Ryujinx.Graphics.Vulkan/Window.cs
+index a338867..b973cca 100644
+--- a/src/Ryujinx.Graphics.Vulkan/Window.cs
++++ b/src/Ryujinx.Graphics.Vulkan/Window.cs
+@@ -45,6 +45,9 @@ namespace Ryujinx.Graphics.Vulkan
+         private ScalingFilter _currentScalingFilter;
+         private bool _colorSpacePassthroughEnabled;
+ 
++        // TEXEL_SWITCH_PRESENT=compute restores the compute-shader write of the drawable, for comparisons.
++        private static readonly bool _computePresent = Environment.GetEnvironmentVariable("TEXEL_SWITCH_PRESENT") == "compute";
++
+         public unsafe Window(VulkanRenderer gd, SurfaceKHR surface, PhysicalDevice physicalDevice, Device device)
+         {
+             _gd = gd;
+@@ -454,7 +457,11 @@ namespace Ryujinx.Graphics.Vulkan
+                     new Extents2D(dstX0, dstY0, dstX1, dstY1)
+                     );
+             }
+-            else if (!view.Info.Target.IsMultisample)
++            // MoltenVK 1.4 on iOS 18 and later leaves the residency of argument-buffer resources to its residency set,
++            // which never holds the CAMetalLayer drawable, so a compute write of the drawable through a storage image
++            // descriptor may not land (black, frozen or older frames). A render pass color attachment is always
++            // resident, so the drawable is drawn into with BlitColor, as upstream Ryujinx does.
++            else if (!view.Info.Target.IsMultisample && _computePresent)
+             {
+                 _gd.HelperShader.PresentCopy(
+                     _gd,

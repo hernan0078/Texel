@@ -1,0 +1,97 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no, viewport-fit=cover">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  /* The picture keeps the console's 4:3 shape and fills as much of the view as it can. */
+  canvas { position: absolute; inset: 0; margin: auto; width: min(100vw, 133.333vh); height: min(100vh, 75vw); background: #000; outline: none; }
+</style>
+</head>
+<body>
+<canvas id="outputCanvas" width="640" height="480" tabindex="0"></canvas>
+<script type="module">
+// Texel's PlayStation 2 page: Play! compiled to WebAssembly. The app serves this folder and the disc image
+// from a local server; buttons arrive from the app as a bit mask and leave here as the key presses Play! reads.
+const tell = message => { try { webkit.messageHandlers.ps2.postMessage(message); } catch (e) {} };
+window.onerror = (message, source, line) => tell({ error: `${message} (${line})` });
+window.onunhandledrejection = event => tell({ error: String(event.reason && (event.reason.stack || event.reason)) });
+
+if (typeof SharedArrayBuffer !== 'function') {
+  tell({ error: 'This device has WebAssembly threads turned off (Lockdown Mode does that).' });
+} else {
+  const { default: Play } = await import('./Play.js');
+  const base = new URL('.', location.href).href;
+  const M = await Play({ locateFile: path => base + path, mainScriptUrlOrBlob: base + 'Play.js', print: () => {}, printErr: () => {} });
+  M.FS.mkdir('/work');
+  const size = Number((await fetch('disc.iso')).headers.get('X-Size'));
+
+  // Disc reads go through a small block cache: Play! issues thousands of tiny reads while it parses the disc.
+  const BLOCK = 256 * 1024, MAX_BLOCKS = 96, blocks = new Map();
+  async function block(index) {
+    let data = blocks.get(index);
+    if (data) { blocks.delete(index); blocks.set(index, data); return data; }
+    const start = index * BLOCK, end = Math.min(start + BLOCK, size) - 1;
+    data = new Uint8Array(await (await fetch('disc.iso', { headers: { Range: `bytes=${start}-${end}` } })).arrayBuffer());
+    blocks.set(index, data);
+    if (blocks.size > MAX_BLOCKS) blocks.delete(blocks.keys().next().value);
+    return data;
+  }
+  M.discImageDevice = {
+    done: false,
+    read(destination, offset, length) {
+      this.done = false;
+      const copy = async () => {
+        let position = offset, remaining = length, target = destination;
+        while (remaining > 0) {
+          const data = await block(Math.floor(position / BLOCK)), inner = position % BLOCK;
+          const count = Math.min(remaining, data.length - inner);
+          if (count <= 0) break;
+          M.HEAPU8.set(data.subarray(inner, inner + count), target);
+          position += count; target += count; remaining -= count;
+        }
+        this.done = true;
+      };
+      copy().catch(error => tell({ error: 'The disc could not be read: ' + error }));
+    },
+    getFileSize() { return size; },
+    isDone() { return this.done; },
+  };
+  M.ccall('initVm', '', [], []);
+  M.bootDiscImage('disc.iso');
+
+  // libretro pad bit (index) to the key Play! is bound to.
+  const KEYS = ['KeyZ', 'KeyA', 'Backspace', 'Enter', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+                'KeyX', 'KeyS', 'Key1', 'Key8', 'Key2', 'Key9', 'Key3', 'Key0'];
+  // Analog sticks: left x, left y, right x, right y, each 0..255 with 127 at rest (down and right are higher).
+  const axisValues = [127, 127, 127, 127];
+  axisValues.forEach((value, index) => M.setAnalog(index, value));
+  const canvas = document.getElementById('outputCanvas');
+  const held = new Set();
+  const set = (code, down) => {
+    if (down === held.has(code)) return;
+    if (down) held.add(code); else held.delete(code);
+    canvas.dispatchEvent(new KeyboardEvent(down ? 'keydown' : 'keyup', { code, bubbles: true }));
+  };
+  window.texelPad = (bits, lx, ly, rx, ry) => {
+    KEYS.forEach((code, index) => set(code, (bits & (1 << index)) !== 0));
+    [lx, ly, rx, ry].forEach((value, index) => {
+      const scaled = Math.max(0, Math.min(255, Math.round(127 + value * 128)));
+      if (scaled !== axisValues[index]) { axisValues[index] = scaled; M.setAnalog(index, scaled); }
+    });
+  };
+  window.texelPause = paused => { if (paused) M.pauseVm(); else M.resumeVm(); };
+
+  let last = performance.now();
+  setInterval(() => {
+    const frames = M.getFrames(); M.clearStats();
+    const now = performance.now();
+    tell({ fps: frames * 1000 / (now - last) });
+    last = now;
+  }, 1000);
+  tell({ started: true });
+}
+</script>
+</body>
+</html>

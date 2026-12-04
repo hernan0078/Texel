@@ -1,0 +1,490 @@
+diff --git a/pcsx2/VU1Pipeline.inl b/pcsx2/VU1Pipeline.inl
+index 6bd1775..249bfe0 100644
+--- a/pcsx2/VU1Pipeline.inl
++++ b/pcsx2/VU1Pipeline.inl
+@@ -2,6 +2,7 @@
+ #include "arm64/vuaot/VuAotPipe.h"
+ #include "common/ScopedGuard.h"
+ #include <arm_neon.h>
++#include <algorithm>
+ #include <array>
+ #include <memory>
+ #include <vector>
+@@ -21,6 +22,14 @@ namespace VU1Pipeline
+ 		}();
+ 		return allowed && gameEnabled.load(std::memory_order_relaxed);
+ 	}
++	static bool GroupHandlersEnabled()
++	{
++		static const bool allowed = [] {
++			const char* value = std::getenv("TEXEL_VU1_GROUP_HANDLERS");
++			return !value || std::strcmp(value, "off") != 0;
++		}();
++		return allowed && gameEnabled.load(std::memory_order_relaxed);
++	}
+ 	static bool Enabled()
+ 	{
+ 		if (!VU1Fast::s_enabled || !VU1Fast::s_flagHack || !VU1Fast::s_blocksOn || !VU1Fast::s_analysisOn)
+@@ -71,7 +80,14 @@ namespace VU1Pipeline
+ 	struct State;
+ 	struct Op;
+ 	using PairHandler = void (*)(const Op&, State&, u64);
+-	static PairHandler SelectPair(const Op&, const UpperInst&);
++	struct DecodedHandler
++	{
++		PairHandler run;
++		u16 dispatchClass;
++	};
++	static DecodedHandler SelectPair(const Op&, const UpperInst&);
++	static u32 ScheduleKey(const Op&, u16 dispatchClass);
++	static void BindSchedules(std::vector<Op>&, const std::vector<u32>&);
+ 	static void EndBlock(const Op&, State&, u64) {}
+ 	struct Op
+ 	{
+@@ -292,6 +308,10 @@ namespace VU1Pipeline
+ 					break;
+ 				}
+ 			}
++			const bool groupHandlers = r.count >= 8 && GroupHandlersEnabled();
++			std::vector<u32> schedule;
++			if (groupHandlers)
++				schedule.reserve(r.count);
+ 			unsigned time = 0;
+ 			for (unsigned i = 0; i < r.count; ++i)
+ 			{
+@@ -364,8 +384,13 @@ namespace VU1Pipeline
+ 				                                                                    VU1.VF[u.fd].UL;
+ 				op.lowerSource = VU1.VF[l.fs].UL;
+ 				op.lowerDest = VU1.VF[l.ft].UL;
+-				op.run = SelectPair(op, u);
++				const DecodedHandler handler = SelectPair(op, u);
++				op.run = handler.run;
++				if (groupHandlers)
++					schedule.push_back(ScheduleKey(op, handler.dispatchClass));
+ 			}
++			if (groupHandlers)
++				BindSchedules(b.ops, schedule);
+ 			b.ops.emplace_back().run = EndBlock;
+ 			list.emplace_back(std::move(made));
+ 			return &b;
+@@ -629,6 +654,56 @@ namespace VU1Pipeline
+ 		Other
+ 	};
+ 
++	// Native handler properties. Operands, lane masks, immediates and jump targets
++	// remain runtime data in each decoded Op.
++	enum ScheduleProperty : unsigned
++	{
++		FullUpper = 1, FullLower = 2, AccDestination = 4, NoDestination = 8,
++		WritesMac = 16, WritesStatus = 32, SavesFinalMac = 64, MergesDivide = 128,
++		WritesCause = 256, Dynamic = ~0u
++	};
++	template <unsigned properties>
++	static __fi u16 MathFlags(const Op& op)
++	{
++		if constexpr (properties == Dynamic)
++			return op.bits;
++		return ((properties & WritesMac) ? SetMac : 0) | ((properties & WritesStatus) ? SetStatus : 0) |
++			((properties & SavesFinalMac) ? CaptureFinalMac : 0) | ((properties & MergesDivide) ? SetDiv : 0) |
++			((properties & WritesCause) ? SetCause : 0);
++	}
++	constexpr u32 StepKey(UpperKernel upper, LowerKernel lower, unsigned properties)
++	{
++		return (static_cast<u32>(upper) << 16) | (static_cast<u32>(lower) << 12) | properties;
++	}
++	static u32 ScheduleKey(const Op& op, u16 dispatchClass)
++	{
++		if (dispatchClass == 0xfff)
++			return ~0u;
++		const auto upper = static_cast<UpperKernel>(dispatchClass >> 4);
++		const auto lower = static_cast<LowerKernel>(dispatchClass & 15);
++		unsigned properties = 0;
++		if (upper != UpperKernel::Other && (op.bits & SetDiv))
++			properties |= MergesDivide | ((op.bits & SetStatus) ? WritesStatus : 0);
++		if (upper != UpperKernel::Idle && upper != UpperKernel::Other)
++		{
++			if (op.mask == 15) properties |= FullUpper;
++			if (upper != UpperKernel::ConvertInt && upper != UpperKernel::ConvertFloat)
++			{
++				if (!op.dst) properties |= NoDestination;
++				if (upper < UpperKernel::MinReg)
++				{
++					if (op.dst == 32) properties |= AccDestination;
++					if (op.bits & SetMac) properties |= WritesMac;
++					if (op.bits & SetStatus) properties |= WritesStatus;
++					if (op.bits & CaptureFinalMac) properties |= SavesFinalMac;
++					if (op.bits & SetCause) properties |= WritesCause;
++				}
++			}
++		}
++		if ((lower == LowerKernel::Move || lower == LowerKernel::Load || lower == LowerKernel::Store) && op.lmask == 15)
++			properties |= FullLower;
++		return StepKey(upper, lower, properties);
++	}
+ 	static __fi uint32x4_t ReadVector(const u32* value)
+ 	{
+ 		return vld1q_u32(value);
+@@ -654,7 +729,14 @@ namespace VU1Pipeline
+ 			return vaddq_f32(left, right);
+ 		if constexpr (K == UpperKernel::SubReg)
+ 			return vsubq_f32(left, right);
+-		const auto product = vmulq_f32(left, right);
++		auto product = vmulq_f32(left, right);
++		if constexpr (K == UpperKernel::MaddBC || K == UpperKernel::MaddReg ||
++		              K == UpperKernel::MsubBC || K == UpperKernel::MsubReg)
++		{
++			// A VU multiply-accumulate rounds the product before the addition.
++			// Keep the two operations separate after inlining across guest pairs.
++			__asm__("" : "+w"(product));
++		}
+ 		if constexpr (K == UpperKernel::MaddBC || K == UpperKernel::MaddReg)
+ 			return vaddq_f32(acc, product);
+ 		if constexpr (K == UpperKernel::MsubBC || K == UpperKernel::MsubReg)
+@@ -691,19 +773,19 @@ namespace VU1Pipeline
+ 		return vaddvq_u32(vandq_u32(vorrq_u32(z, vorrq_u32(s, u)), vld1q_u32(masks[mask])));
+ 	}
+ 	template <UpperKernel K>
+-	static __fi void FinishFlags(const Op& op, State& state, uint32x4_t bits, uint32x4_t left, uint32x4_t right)
++	static __fi void FinishFlags(const Op& op, State& state, uint32x4_t bits, uint32x4_t left, uint32x4_t right, u16 flags, u8 mask)
+ 	{
+ 		constexpr bool multiply = K == UpperKernel::MulBC || K == UpperKernel::MulQ || K == UpperKernel::MulReg;
+ 		constexpr bool accum = K == UpperKernel::MaddBC || K == UpperKernel::MsubBC || K == UpperKernel::MaddReg || K == UpperKernel::MsubReg;
+ 		auto under = vdupq_n_u32(0);
+ 		if constexpr (multiply)
+ 			under = vandq_u32(vceqzq_u32(vshlq_n_u32(bits, 1)), vandq_u32(NonZeroGuest(left), NonZeroGuest(right)));
+-		const u32 mac = PackMac(bits, under, op.mask);
+-		if (op.bits & SetMac)
++		const u32 mac = PackMac(bits, under, mask);
++		if (flags & SetMac)
+ 			state.m[op.mw] = mac;
+-		if (op.bits & CaptureFinalMac)
++		if (flags & CaptureFinalMac)
+ 			state.exitMac = mac;
+-		if (!(op.bits & SetStatus))
++		if (!(flags & SetStatus))
+ 			return;
+ 		const u32 nf = ((mac & 15) ? 1 : 0) | ((mac & 0xf0) ? 2 : 0) | ((mac & 0xf00) ? 4 : 0);
+ 		u32 extra = 0;
+@@ -713,18 +795,21 @@ namespace VU1Pipeline
+ 			const auto zero = vceqzq_u32(vshlq_n_u32(product, 1));
+ 			const auto neg = vshrq_n_u32(product, 31);
+ 			const auto u = vandq_u32(zero, vandq_u32(NonZeroGuest(left), NonZeroGuest(right)));
+-			const auto en = vld1q_u32(masks[op.mask]);
++			const auto en = vld1q_u32(masks[mask]);
+ 			const auto lanes = vandq_u32(en, vorrq_u32(vandq_u32(zero, vdupq_n_u32(1)), vorrq_u32(vshlq_n_u32(neg, 1), vandq_u32(u, vdupq_n_u32(4)))));
+ 			const auto pair = vorr_u32(vget_low_u32(lanes), vget_high_u32(lanes));
+ 			extra = vget_lane_u32(pair, 0) | vget_lane_u32(pair, 1);
+ 		}
+-		const u32 replace = (op.bits & SetCause) ? 0xfu : 0;
++		const u32 replace = (flags & SetCause) ? 0xfu : 0;
+ 		state.s[op.sw] = (state.s[op.sl] & ~replace) | (nf & replace) | ((nf | extra) << 6);
+ 	}
+ 
+-	template <UpperKernel K>
++	template <UpperKernel K, unsigned properties = Dynamic>
+ 	static __fi void RunUpper(const Op& op, State& state)
+ 	{
++		const u16 flags = MathFlags<properties>(op);
++		const u8 mask = (properties != Dynamic && (properties & FullUpper)) ? 15 : op.mask;
++		const bool writesResult = (properties == Dynamic) ? op.dst != 0 : !(properties & NoDestination);
+ 		if constexpr (K == UpperKernel::Idle)
+ 			return;
+ 		else if constexpr (K == UpperKernel::Other)
+@@ -733,7 +818,7 @@ namespace VU1Pipeline
+ 						   K == UpperKernel::MinScalar || K == UpperKernel::MaxScalar)
+ 		{
+ 			VU1.code = op.uc;
+-			if (op.dst)
++			if (writesResult)
+ 			{
+ 				constexpr bool scalar = K == UpperKernel::MinScalar || K == UpperKernel::MaxScalar;
+ 				constexpr bool high = K == UpperKernel::MaxReg || K == UpperKernel::MaxScalar;
+@@ -745,7 +830,7 @@ namespace VU1Pipeline
+ 				const auto upper = vmaxq_s32(a, b);
+ 				const auto bothNegative = vreinterpretq_u32_s32(vshrq_n_s32(vandq_s32(a, b), 31));
+ 				const auto result = vbslq_s32(bothNegative, high ? lower : upper, high ? upper : lower);
+-				WriteMasked(op.upperDest, vreinterpretq_u32_s32(result), op.mask);
++				WriteMasked(op.upperDest, vreinterpretq_u32_s32(result), mask);
+ 			}
+ 		}
+ 		else if constexpr (K == UpperKernel::ConvertInt || K == UpperKernel::ConvertFloat)
+@@ -768,7 +853,7 @@ namespace VU1Pipeline
+ 				const auto saturated = veorq_u32(vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(bits), 31)), vdupq_n_u32(0x7fffffff));
+ 				result = vbslq_u32(nan, saturated, converted);
+ 			}
+-			WriteMasked(op.upperDest, result, op.mask);
++			WriteMasked(op.upperDest, result, mask);
+ 		}
+ 		else
+ 		{
+@@ -785,13 +870,15 @@ namespace VU1Pipeline
+ 			const auto acc = usesAcc ? ReadVector(VU1.ACC.UL) : vdupq_n_u32(0);
+ 			const auto result = OrdinaryOrClamped<K>(left, raw, acc);
+ 			const auto bits = vreinterpretq_u32_f32(result);
+-			if (op.bits & (SetMac | SetStatus | CaptureFinalMac))
+-				FinishFlags<K>(op, state, bits, left, raw);
+-			if (op.dst)
+-				WriteMasked(op.upperDest, bits, op.mask);
++			if (flags & (SetMac | SetStatus | CaptureFinalMac))
++				FinishFlags<K>(op, state, bits, left, raw, flags, mask);
++			if constexpr (properties != Dynamic && (properties & AccDestination))
++				WriteMasked(VU1.ACC.UL, bits, mask);
++			else if (writesResult)
++				WriteMasked(op.upperDest, bits, mask);
+ 		}
+ 	}
+-	template <LowerKernel K>
++	template <LowerKernel K, bool fullMask = false>
+ 	static __fi void RunLower(const Op& op, State& state)
+ 	{
+ 		if constexpr (K == LowerKernel::Idle)
+@@ -814,7 +901,7 @@ namespace VU1Pipeline
+ 			state.taken = (is == it) == (K == LowerKernel::Equal);
+ 		}
+ 		else if constexpr (K == LowerKernel::Move)
+-			WriteMasked(op.lowerDest, ReadVector(op.lowerSource), op.lmask);
++			WriteMasked(op.lowerDest, ReadVector(op.lowerSource), fullMask ? 15 : op.lmask);
+ 		else if constexpr (K == LowerKernel::Add || K == LowerKernel::AddImmediate)
+ 		{
+ 			if (op.bits & BackVI)
+@@ -827,26 +914,31 @@ namespace VU1Pipeline
+ 			const unsigned base = VU1.VI[K == LowerKernel::Load ? op.is : op.it].US[0];
+ 			u32* address = reinterpret_cast<u32*>(VU1.Mem + (((base + op.offset) & 0x3ff) << 4));
+ 			if constexpr (K == LowerKernel::Load)
+-				WriteMasked(op.lowerDest, ReadVector(address), op.lmask);
++				WriteMasked(op.lowerDest, ReadVector(address), fullMask ? 15 : op.lmask);
+ 			else
+-				WriteMasked(address, ReadVector(op.lowerSource), op.lmask);
++				WriteMasked(address, ReadVector(op.lowerSource), fullMask ? 15 : op.lmask);
+ 		}
+ 	}
+-	template <UpperKernel U, LowerKernel L>
+-	static void RunPair(const Op& op, State& state, u64 start)
++	template <UpperKernel U, LowerKernel L, unsigned properties = Dynamic>
++	static __fi void RunStep(const Op& op, State& state, u64 start)
+ 	{
+ 		// These handlers came from the generic lower path. Preserve the issue
+ 		// timestamp in case a lower instruction observes the current cycle.
+ 		if constexpr (L == LowerKernel::Other || L == LowerKernel::RawCall || L == LowerKernel::Equal ||
+ 					  L == LowerKernel::NotEqual || L == LowerKernel::Always)
+ 			VU1.cycle = start + op.time;
+-		RunUpper<U>(op, state);
++		RunUpper<U, properties>(op, state);
+ 		if constexpr (U != UpperKernel::Other)
+ 		{
+-			if (op.bits & SetDiv)
+-				state.s[op.sw] = MergeDiv(state.s[(op.bits & SetStatus) ? op.sw : op.sl], state.div);
++			if (MathFlags<properties>(op) & SetDiv)
++				state.s[op.sw] = MergeDiv(state.s[(MathFlags<properties>(op) & SetStatus) ? op.sw : op.sl], state.div);
+ 		}
+-		RunLower<L>(op, state);
++		RunLower<L, (properties != Dynamic && (properties & FullLower))>(op, state);
++	}
++	template <UpperKernel U, LowerKernel L>
++	static void RunPair(const Op& op, State& state, u64 start)
++	{
++		RunStep<U, L>(op, state, start);
+ 		const Op& next = *(&op + 1);
+ 		[[clang::musttail]] return next.run(next, state, start);
+ 	}
+@@ -877,48 +969,53 @@ namespace VU1Pipeline
+ 		const Op& next = *(&op + 1);
+ 		[[clang::musttail]] return next.run(next, st, start);
+ 	}
++	template <UpperKernel U, LowerKernel L>
++	static constexpr DecodedHandler DecodedPair()
++	{
++		return {RunPair<U,L>, static_cast<u16>((static_cast<u16>(U) << 4) | static_cast<u16>(L))};
++	}
+ 	template <UpperKernel U>
+-	static PairHandler SelectLower(const Op& op)
++	static DecodedHandler SelectLower(const Op& op)
+ 	{
+ 		if (op.bits & Immediate)
+-			return RunPair<U, LowerKernel::UpperImmediate>;
++			return DecodedPair<U, LowerKernel::UpperImmediate>();
+ 		if (!op.lower)
+-			return RunPair<U, LowerKernel::Idle>;
++			return DecodedPair<U, LowerKernel::Idle>();
+ 		switch (static_cast<LOp>(op.lop))
+ 		{
+ 			case LOp::LQ:
+-				return op.lt ? RunPair<U, LowerKernel::Load> : RunPair<U, LowerKernel::Idle>;
++				return op.lt ? DecodedPair<U, LowerKernel::Load>() : DecodedPair<U, LowerKernel::Idle>();
+ 			case LOp::SQ:
+-				return RunPair<U, LowerKernel::Store>;
++				return DecodedPair<U, LowerKernel::Store>();
+ 			case LOp::MOVE:
+-				return op.lt ? RunPair<U, LowerKernel::Move> : RunPair<U, LowerKernel::Idle>;
++				return op.lt ? DecodedPair<U, LowerKernel::Move>() : DecodedPair<U, LowerKernel::Idle>();
+ 			case LOp::IADD:
+-				return op.viWrite ? RunPair<U, LowerKernel::Add> : RunPair<U, LowerKernel::Idle>;
++				return op.viWrite ? DecodedPair<U, LowerKernel::Add>() : DecodedPair<U, LowerKernel::Idle>();
+ 			case LOp::IADDI:
+ 			case LOp::IADDIU:
+ 			case LOp::ISUBIU:
+-				return op.viWrite ? RunPair<U, LowerKernel::AddImmediate> : RunPair<U, LowerKernel::Idle>;
++				return op.viWrite ? DecodedPair<U, LowerKernel::AddImmediate>() : DecodedPair<U, LowerKernel::Idle>();
+ 			default:
+ 			{
+ 				const auto kind = static_cast<LOp>(op.lop);
+ 				if (op.bits & (BackVI | NoLowerVF | LowerQ | LowerP))
+-					return RunPair<U, LowerKernel::Other>;
++					return DecodedPair<U, LowerKernel::Other>();
+ 				if (kind == LOp::IBEQ)
+-					return RunPair<U, LowerKernel::Equal>;
++					return DecodedPair<U, LowerKernel::Equal>();
+ 				if (kind == LOp::IBNE)
+-					return RunPair<U, LowerKernel::NotEqual>;
++					return DecodedPair<U, LowerKernel::NotEqual>();
+ 				if (kind == LOp::B)
+-					return RunPair<U, LowerKernel::Always>;
++					return DecodedPair<U, LowerKernel::Always>();
+ 				if ((kind >= LOp::B && kind <= LOp::IBGEZ) || (kind >= LOp::FCEQ && kind <= LOp::FCGET) || kind == LOp::MFP)
+-					return RunPair<U, LowerKernel::Other>;
+-				return RunPair<U, LowerKernel::RawCall>;
++					return DecodedPair<U, LowerKernel::Other>();
++				return DecodedPair<U, LowerKernel::RawCall>();
+ 			}
+ 		}
+ 	}
+-	static PairHandler SelectPair(const Op& op, const UpperInst& upper)
++	static DecodedHandler SelectPair(const Op& op, const UpperInst& upper)
+ 	{
+ 		if (!(op.bits & UpperFirst) || (op.bits & (NoLowerVF | PreserveVF)))
+-			return RunGeneral;
++			return {RunGeneral, 0xfff};
+ 		if (op.bits & SetClip)
+ 			return SelectLower<UpperKernel::Other>(op);
+ 		if (!op.upper)
+@@ -983,6 +1080,130 @@ namespace VU1Pipeline
+ 		return SelectLower<UpperKernel::Other>(op);
+ 	}
+ 
++	template <u32 key>
++	static __fi void ScheduledStep(const Op& op, State& state, u64 start)
++	{
++		RunStep<static_cast<UpperKernel>(key >> 16), static_cast<LowerKernel>((key >> 12) & 15), key & 0x1ff>(op, state, start);
++	}
++	struct ScheduleEntry
++	{
++		const u32* keys;
++		size_t length;
++		PairHandler run;
++	};
++	template <u32... keys>
++	struct Schedule
++	{
++		static void Run(const Op& first, State& state, u64 start)
++		{
++			const Op* cursor = &first;
++			(ScheduledStep<keys>(*cursor++, state, start), ...);
++			[[clang::musttail]] return cursor->run(*cursor, state, start);
++		}
++		static constexpr std::array<u32, sizeof...(keys)> sequence{keys...};
++		static constexpr ScheduleEntry entry{sequence.data(), sequence.size(), Run};
++	};
++	static void BindSchedules(std::vector<Op>& ops, const std::vector<u32>& keys)
++	{
++		using U = UpperKernel;
++		using L = LowerKernel;
++		// These are sequences of host interpreter handlers. The decoder supplies
++		// every operand and can fall back at any position without changing timing.
++		static constexpr ScheduleEntry schedules[] = {
++			Schedule<
++				StepKey(U::ConvertInt, L::Load, 0),
++				StepKey(U::ConvertFloat, L::Add, 0),
++				StepKey(U::MaddBC, L::Load, FullUpper | AccDestination | MergesDivide),
++				StepKey(U::MaddBC, L::AddImmediate, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::Store, FullUpper),
++				StepKey(U::AddBC, L::Add, FullUpper | AccDestination | WritesMac | WritesStatus | WritesCause),
++				StepKey(U::MulQ, L::Store, WritesMac | WritesStatus | WritesCause),
++				StepKey(U::ConvertInt, L::NotEqual, 0),
++				StepKey(U::MulQ, L::Other, WritesMac | WritesStatus | SavesFinalMac | WritesCause)
++			>::entry,
++			Schedule<
++				StepKey(U::MaddBC, L::Idle, FullUpper),
++				StepKey(U::ConvertInt, L::Load, 0),
++				StepKey(U::ConvertInt, L::Add, FullUpper),
++				StepKey(U::MulBC, L::Load, AccDestination),
++				StepKey(U::MaddBC, L::Other, AccDestination),
++				StepKey(U::AddBC, L::Load, AccDestination),
++				StepKey(U::MaddBC, L::Idle, FullUpper),
++				StepKey(U::ConvertInt, L::Idle, MergesDivide),
++				StepKey(U::AddBC, L::Idle, FullUpper | AccDestination),
++				StepKey(U::ConvertInt, L::Idle, 0),
++				StepKey(U::MaddReg, L::Load, FullUpper | FullLower),
++				StepKey(U::MulQ, L::Idle, 0),
++				StepKey(U::MulQ, L::Idle, 0)
++			>::entry,
++			Schedule<
++				StepKey(U::ConvertInt, L::Load, 0),
++				StepKey(U::MaddBC, L::Idle, FullUpper),
++				StepKey(U::MaxReg, L::Load, FullUpper),
++				StepKey(U::AddBC, L::Idle, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::RawCall, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::Idle, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::Idle, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::Idle, FullUpper),
++				StepKey(U::ConvertInt, L::Idle, 0),
++				StepKey(U::MulBC, L::Add, AccDestination),
++				StepKey(U::MaddBC, L::Idle, AccDestination),
++				StepKey(U::AddBC, L::Other, AccDestination),
++				StepKey(U::MaddBC, L::RawCall, FullUpper)
++			>::entry,
++			Schedule<
++				StepKey(U::MulBC, L::Load, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::Idle, FullUpper | AccDestination | MergesDivide),
++				StepKey(U::MaddBC, L::Load, FullUpper | FullLower),
++				StepKey(U::AddBC, L::Idle, FullUpper | AccDestination),
++				StepKey(U::MaddReg, L::Idle, FullUpper),
++				StepKey(U::ConvertInt, L::Idle, FullUpper),
++				StepKey(U::MulQ, L::Add, 0),
++				StepKey(U::MulQ, L::UpperImmediate, 0),
++				StepKey(U::MinScalar, L::Add, FullUpper),
++				StepKey(U::ConvertInt, L::Idle, FullUpper),
++				StepKey(U::MulBC, L::Idle, FullUpper | AccDestination),
++				StepKey(U::ConvertFloat, L::Store, 0),
++				StepKey(U::MaddBC, L::Idle, FullUpper | AccDestination)
++			>::entry,
++			Schedule<
++				StepKey(U::MulBC, L::Idle, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::Idle, FullUpper | AccDestination),
++				StepKey(U::ConvertFloat, L::AddImmediate, 0),
++				StepKey(U::MaddBC, L::UpperImmediate, FullUpper),
++				StepKey(U::MinScalar, L::Store, FullUpper),
++				StepKey(U::AddBC, L::Add, FullUpper | AccDestination | WritesMac | WritesStatus | WritesCause),
++				StepKey(U::MaddBC, L::Store, FullUpper | AccDestination | WritesMac | WritesStatus | WritesCause),
++				StepKey(U::MaddBC, L::NotEqual, FullUpper | AccDestination | WritesMac | WritesStatus | SavesFinalMac | WritesCause)
++			>::entry,
++			Schedule<
++				StepKey(U::MaddBC, L::AddImmediate, FullUpper | AccDestination),
++				StepKey(U::MaddBC, L::Add, FullUpper),
++				StepKey(U::AddBC, L::RawCall, 0),
++				StepKey(U::SubReg, L::AddImmediate, 0),
++				StepKey(U::SubReg, L::Store, WritesMac | WritesStatus | WritesCause),
++				StepKey(U::ConvertInt, L::Other, 0),
++				StepKey(U::ConvertFloat, L::RawCall, 0),
++				StepKey(U::MulBC, L::AddImmediate, AccDestination | WritesMac | WritesStatus | MergesDivide | WritesCause),
++				StepKey(U::MsubBC, L::NotEqual, NoDestination | WritesMac | WritesStatus | WritesCause),
++				StepKey(U::AddBC, L::Other, WritesMac | WritesStatus | SavesFinalMac | WritesCause)
++			>::entry
++		};
++		for (size_t i = 0; i < keys.size();)
++		{
++			size_t consumed = 1;
++			for (const auto& entry : schedules)
++			{
++				if (entry.length <= keys.size() - i && std::equal(entry.keys, entry.keys + entry.length, keys.begin() + i))
++				{
++					ops[i].run = entry.run;
++					consumed = entry.length;
++					break;
++				}
++			}
++			i += consumed;
++		}
++	}
+ 	static __fi void LinkFlags(u32* flags, const u8 order[4])
+ 	{
+ 		const u32 old[4] = {flags[0], flags[1], flags[2], flags[3]};

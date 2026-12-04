@@ -1,0 +1,442 @@
+diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
+index c6e33fd..ab44eb5 100644
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -961,6 +961,17 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+         addend = 0;
+     }
+ 
++    /* Fault hooks need the slow path for denied accesses. Ordinary writable
++     * data owned by this engine cannot alias translated guest code. */
++#ifdef TEXEL_TCI_DATA_RAM
++    bool private_writable_data = is_ram &&
++        section->mr->perms == (UC_PROT_READ | UC_PROT_WRITE) &&
++        !(section->mr->ram_block->flags & RAM_PREALLOC) &&
++        !cpu->uc->snapshot_level && !cpu->uc->embedder_page_hooks &&
++        !tcg_uc_has_hookmem(cpu->uc->tcg_ctx);
++#else
++    const bool private_writable_data = false;
++#endif
+     write_address = address;
+     if (is_ram) {
+         iotlb = memory_region_get_ram_addr(section->mr) + xlat;
+@@ -971,7 +982,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+         if (prot & PAGE_WRITE) {
+             if (section->readonly) {
+                 write_address |= TLB_DISCARD_WRITE;
+-            } else if (cpu_physical_memory_is_clean(iotlb)) {
++            } else if (!private_writable_data && cpu_physical_memory_is_clean(iotlb)) {
+                 /* embedder: only watched pages can hold translated code (the
+                    embedder watches every page it sees translated, in every
+                    engine and alias); others keep the store fast path. */
+@@ -2280,6 +2291,16 @@ store_memop(void *haddr, uint64_t val, MemOp op)
+     }
+ }
+ 
++static inline void stop_failed_store(struct uc_struct *uc, uintptr_t retaddr)
++{
++    cpu_exit(uc->cpu);
++    if (uc->embedder_block_exits && uc->nested_level > 0 && !uc->cpu->stopped) {
++        /* There is no per-access stop check in this mode. Leave before
++         * later guest instructions can touch memory or advance the PC. */
++        cpu_loop_exit_restore(uc->cpu, retaddr);
++    }
++}
++
+ static inline void
+ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+              TCGMemOpIdx oi, uintptr_t retaddr, MemOp op)
+@@ -2384,7 +2405,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+             uc->invalid_addr = paddr;
+             uc->invalid_error = UC_ERR_WRITE_UNMAPPED;
+             // printf("***** Invalid memory write at " TARGET_FMT_lx "\n", addr);
+-            cpu_exit(uc->cpu);
++            stop_failed_store(uc, retaddr);
+             return;
+         } else {
+             uc->invalid_error = UC_ERR_OK;
+@@ -2395,7 +2416,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+             mr = uc->memory_mapping(uc, paddr);
+             if (mr == NULL) {
+                 uc->invalid_error = UC_ERR_MAP;
+-                cpu_exit(uc->cpu);
++                stop_failed_store(uc, retaddr);
+                 return;
+             }
+         }
+@@ -2433,7 +2454,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+             uc->invalid_addr = paddr;
+             uc->invalid_error = UC_ERR_WRITE_PROT;
+             // printf("***** Invalid memory write (ro) at " TARGET_FMT_lx "\n", addr);
+-            cpu_exit(uc->cpu);
++            stop_failed_store(uc, retaddr);
+             return;
+         }
+     }
+@@ -2443,7 +2464,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+         if (!mr) {
+             uc->invalid_addr = paddr;
+             uc->invalid_error = UC_ERR_NOMEM;
+-            cpu_exit(uc->cpu);
++            stop_failed_store(uc, retaddr);
+             return;
+         }
+         /* refill tlb after CoW */
+diff --git a/qemu/tcg/tcg.c b/qemu/tcg/tcg.c
+index 78dd4f0..3c1944b 100644
+--- a/qemu/tcg/tcg.c
++++ b/qemu/tcg/tcg.c
+@@ -3906,6 +3906,9 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb)
+     tcg_debug_assert(num_insns >= 0);
+     s->gen_insn_end_off[num_insns] = tcg_current_code_size(s);
+ 
++#ifdef TCI_FUSE_DATA_PAIRS
++    TCI_FUSE_DATA_PAIRS(s);
++#endif
+     /* Generate TB finalization at the end of block */
+ #ifdef TCG_TARGET_NEED_LDST_LABELS
+     i = tcg_out_ldst_finalize(s);
+diff --git a/qemu/tcg/tci.c b/qemu/tcg/tci.c
+index b5eecb2..1621c45 100644
+--- a/qemu/tcg/tci.c
++++ b/qemu/tcg/tci.c
+@@ -423,6 +423,89 @@ static bool tci_compare64(uint64_t u0, uint64_t u1, TCGCond condition)
+     return result;
+ }
+ 
++#if defined(TEXEL_TCI_PAIRS) && TCG_TARGET_REG_BITS == 64 && defined(TEXEL_TCI_HELPER_PC) && \
++    !defined(CONFIG_TCI_WASM_TIER) && (!defined(CONFIG_DEBUG_TCG) || defined(NDEBUG))
++#include "tci/texel-pairs.h"
++#define TCI_INTERPRET_PAIRS 1
++/* The remaining arithmetic instructions can embed immediates of varying sizes. */
++static inline unsigned tci_data_length(unsigned op, const uint8_t *pc)
++{
++    switch (op) {
++    case INDEX_op_ld_i32:
++    case INDEX_op_st_i32:
++        return 8;
++    case INDEX_op_movi_i32:
++        return 7;
++    case INDEX_op_movi_i64:
++        return 11;
++    case INDEX_op_mov_i32:
++    case INDEX_op_mov_i64:
++        return 4;
++    default:
++        return pc[1];
++    }
++}
++
++/* Each caller supplies a constant opcode, so the compiler emits only the
++ * matching operation. None of these accesses can raise a guest exception. */
++static inline void tci_data_op(unsigned op, tcg_target_ulong *regs, uint8_t *args,
++                               tcg_target_ulong cpu_base, bool direct_base)
++{
++    uint8_t dst = *args++;
++    tcg_target_ulong base;
++    uint32_t lhs, rhs;
++
++    switch (op) {
++    case INDEX_op_ld_i32:
++        base = direct_base ? cpu_base : tci_read_reg(regs, *args);
++        ++args;
++        tci_write_reg32(regs, dst, *(uint32_t *)(base + tci_read_s32(&args)));
++        return;
++    case INDEX_op_st_i32:
++        base = direct_base ? cpu_base : tci_read_reg(regs, *args);
++        ++args;
++        *(uint32_t *)(base + tci_read_s32(&args)) = tci_read_reg32(regs, dst);
++        return;
++    case INDEX_op_movi_i32:
++        tci_write_reg32(regs, dst, tci_read_i32(&args));
++        return;
++    case INDEX_op_movi_i64:
++        tci_write_reg(regs, dst, tci_read_i64(&args));
++        return;
++    case INDEX_op_mov_i32:
++        tci_write_reg32(regs, dst, tci_read_r32(regs, &args));
++        return;
++    case INDEX_op_mov_i64:
++        tci_write_reg(regs, dst, tci_read_r(regs, &args));
++        return;
++    case INDEX_op_setcond_i32:
++        lhs = tci_read_r32(regs, &args);
++        rhs = tci_read_ri32(regs, &args);
++        tci_write_reg32(regs, dst, tci_compare32(lhs, rhs, *args));
++        return;
++    }
++
++    lhs = tci_read_ri32(regs, &args);
++    rhs = tci_read_ri32(regs, &args);
++    switch (op) {
++    case INDEX_op_add_i32:
++        tci_write_reg32(regs, dst, lhs + rhs);
++        return;
++    case INDEX_op_sub_i32:
++        tci_write_reg32(regs, dst, lhs - rhs);
++        return;
++    case INDEX_op_and_i32:
++        tci_write_reg32(regs, dst, lhs & rhs);
++        return;
++    case INDEX_op_xor_i32:
++        tci_write_reg32(regs, dst, lhs ^ rhs);
++        return;
++    default:
++        g_assert_not_reached();
++    }
++}
++#endif
++
+ #ifdef CONFIG_SOFTMMU
+ #ifdef CONFIG_TCG_INTERPRETER
+ /* The same no-flags TLB hit used by the JIT backends. Watched pages,
+@@ -690,6 +773,32 @@ uintptr_t tcg_qemu_tb_exec(CPUArchState *env, uint8_t *tb_ptr)
+             tci_assert(tb_ptr == old_code_ptr + op_size);
+             tb_ptr = (uint8_t *)label;
+             continue;
++#ifdef TCI_INTERPRET_PAIRS
++#define TCI_RUN_DATA(id, first, second, direct)                               \
++        case id: {                                                            \
++            uint8_t *pc = tb_ptr - 2;                                         \
++            tci_data_op(INDEX_op_##first, regs, tb_ptr, (uintptr_t)env, direct); \
++            pc += tci_data_length(INDEX_op_##first, pc);                       \
++            tci_data_op(INDEX_op_##second, regs, pc + 2, (uintptr_t)env, direct); \
++            tb_ptr = pc + tci_data_length(INDEX_op_##second, pc);              \
++            break;                                                            \
++        }
++#define TCI_RUN_PAIR(a, b) TCI_RUN_DATA(TCI_PAIR_##a##_##b, a, b, false)
++#define TCI_RUN_ENV(a, b) TCI_RUN_DATA(TCI_ENV_##a##_##b, a, b, true)
++        TEXEL_TCI_PAIRS_LIST(TCI_RUN_PAIR, TCI_RUN_PAIR)
++        TEXEL_TCI_PAIRS_LIST(TCI_RUN_ENV, TCI_SKIP_PAIR)
++#undef TCI_RUN_ENV
++#undef TCI_RUN_PAIR
++#undef TCI_RUN_DATA
++        case TCI_ENV_LOAD:
++            tci_data_op(INDEX_op_ld_i32, regs, tb_ptr, (uintptr_t)env, true);
++            tb_ptr += 6;
++            break;
++        case TCI_ENV_STORE:
++            tci_data_op(INDEX_op_st_i32, regs, tb_ptr, (uintptr_t)env, true);
++            tb_ptr += 6;
++            break;
++#endif
+         case INDEX_op_setcond_i32:
+             t0 = *tb_ptr++;
+             t1 = tci_read_r32(regs, &tb_ptr);
+diff --git a/qemu/tcg/tci/tcg-target.h b/qemu/tcg/tci/tcg-target.h
+index 8b90ab7..58c7f87 100644
+--- a/qemu/tcg/tci/tcg-target.h
++++ b/qemu/tcg/tci/tcg-target.h
+@@ -135,7 +135,11 @@
+ /* Number of registers available.
+    For 32 bit hosts, we need more than 8 registers (call arguments). */
+ /* #define TCG_TARGET_NB_REGS 8 */
++#if defined(TEXEL_TCI_PAIRS) && TCG_TARGET_REG_BITS == 64 && !defined(CONFIG_TCI_WASM_TIER)
++#define TCG_TARGET_NB_REGS 32
++#else
+ #define TCG_TARGET_NB_REGS 16
++#endif
+ /* #define TCG_TARGET_NB_REGS 32 */
+ 
+ /* List of registers which are used by TCG. */
+diff --git a/qemu/tcg/tci/tcg-target.inc.c b/qemu/tcg/tci/tcg-target.inc.c
+index d8a2d98..fb500e9 100644
+--- a/qemu/tcg/tci/tcg-target.inc.c
++++ b/qemu/tcg/tci/tcg-target.inc.c
+@@ -270,6 +270,15 @@ static const TCGTargetOpDef *tcg_target_op_def(TCGOpcode op)
+ }
+ 
+ static const int tcg_target_reg_alloc_order[] = {
++#if TCG_TARGET_NB_REGS == 32
++    /* TCI keeps its virtual registers in an ordinary C array. Helpers
++     * receive their arguments by value; the remaining registers survive. */
++    TCG_REG_R7, TCG_REG_R8, TCG_REG_R9, TCG_REG_R10, TCG_REG_R11, TCG_REG_R12,
++    TCG_REG_R13, TCG_REG_R14, TCG_REG_R15, TCG_REG_R16, TCG_REG_R17, TCG_REG_R18,
++    TCG_REG_R19, TCG_REG_R20, TCG_REG_R21, TCG_REG_R22, TCG_REG_R23, TCG_REG_R24,
++    TCG_REG_R25, TCG_REG_R26, TCG_REG_R27, TCG_REG_R28, TCG_REG_R29,
++    TCG_REG_R0, TCG_REG_R1, TCG_REG_R2, TCG_REG_R3, TCG_REG_R5, TCG_REG_R6,
++#else
+     TCG_REG_R0,
+     TCG_REG_R1,
+     TCG_REG_R2,
+@@ -290,6 +299,7 @@ static const int tcg_target_reg_alloc_order[] = {
+     TCG_REG_R14,
+     TCG_REG_R15,
+ #endif
++#endif
+ };
+ 
+ #if MAX_OPC_PARAM_IARGS != 6
+@@ -887,7 +897,11 @@ static void tcg_target_init(TCGContext *s)
+     /* Registers available for 64 bit operations. */
+     s->tcg_target_available_regs[TCG_TYPE_I64] = BIT(TCG_TARGET_NB_REGS) - 1;
+     /* TODO: Which registers should be set here? */
++#if TCG_TARGET_NB_REGS == 32
++    s->tcg_target_call_clobber_regs = BIT(TCG_REG_R7) - 1;
++#else
+     s->tcg_target_call_clobber_regs = BIT(TCG_TARGET_NB_REGS) - 1;
++#endif
+ 
+     s->reserved_regs = 0;
+     tcg_regset_set_reg(s->reserved_regs, TCG_REG_CALL_STACK);
+@@ -903,3 +917,49 @@ static void tcg_target_init(TCGContext *s)
+ static inline void tcg_target_qemu_prologue(TCGContext *s)
+ {
+ }
++
++#if defined(TEXEL_TCI_PAIRS) && TCG_TARGET_REG_BITS == 64 && defined(TEXEL_TCI_HELPER_PC) && \
++    !defined(CONFIG_TCI_WASM_TIER) && (!defined(CONFIG_DEBUG_TCG) || defined(NDEBUG))
++#include "texel-pairs.h"
++static bool tci_uses_cpu_base(const uint8_t *pc)
++{
++    return (pc[0] != INDEX_op_ld_i32 && pc[0] != INDEX_op_st_i32) ||
++           (pc[1] == 8 && pc[3] == TCG_AREG0);
++}
++
++/* Only replace the first opcode. Preserve all label and fault offsets
++ * and allow a branch to enter the second instruction independently. */
++static void tci_fuse_data_pairs(uint8_t *pc, const uint8_t *end)
++{
++    static const uint8_t pairs[NB_OPS][NB_OPS] = {
++#define TCI_PAIR_INDEX(a, b) [INDEX_op_##a][INDEX_op_##b] = TCI_PAIR_##a##_##b,
++        TEXEL_TCI_PAIRS_LIST(TCI_PAIR_INDEX, TCI_PAIR_INDEX)
++#undef TCI_PAIR_INDEX
++    };
++    static const uint8_t cpu_pairs[TCI_PAIR_END] = {
++#define TCI_ENV_INDEX(a, b) [TCI_PAIR_##a##_##b] = TCI_ENV_##a##_##b,
++        TEXEL_TCI_PAIRS_LIST(TCI_ENV_INDEX, TCI_SKIP_PAIR)
++#undef TCI_ENV_INDEX
++    };
++
++    while (end - pc >= 2 && pc[1] >= 2 && pc[1] <= end - pc) {
++        uint8_t *second = pc + pc[1];
++        if (end - second >= 2 && pc[0] < NB_OPS && second[0] < NB_OPS &&
++            second[1] >= 2 && second[1] <= end - second) {
++            uint8_t pair = pairs[pc[0]][second[0]];
++            if (pair) {
++                uint8_t cpu_pair = cpu_pairs[pair];
++                pc[0] = cpu_pair && tci_uses_cpu_base(pc) && tci_uses_cpu_base(second) ? cpu_pair : pair;
++                pc = second + second[1];
++                continue;
++            }
++        }
++        if (pc[1] == 8 && pc[3] == TCG_AREG0) {
++            if (pc[0] == INDEX_op_ld_i32) pc[0] = TCI_ENV_LOAD;
++            else if (pc[0] == INDEX_op_st_i32) pc[0] = TCI_ENV_STORE;
++        }
++        pc = second;
++    }
++}
++#define TCI_FUSE_DATA_PAIRS(s) tci_fuse_data_pairs((uint8_t *)(s)->code_buf, (uint8_t *)(s)->code_ptr)
++#endif
+diff --git a/qemu/tcg/tci/texel-pairs.h b/qemu/tcg/tci/texel-pairs.h
+new file mode 100644
+index 0000000..48b7913
+--- /dev/null
++++ b/qemu/tcg/tci/texel-pairs.h
+@@ -0,0 +1,51 @@
++/* Signed TCI handlers for adjacent, nontrapping operations. */
++#pragma once
++
++/* Pure operations may share a signed handler. Pairs accessing CPU state
++ * can also specialize their base register. Guest loads, stores, helpers
++ * and branches always retain their original instruction boundary. */
++#define TCI_SKIP_PAIR(first, second)
++#define TEXEL_TCI_PAIRS_LIST(memory, alu) \
++    memory(st_i32, ld_i32) \
++    memory(ld_i32, add_i32) \
++    memory(ld_i32, st_i32) \
++    memory(st_i32, movi_i64) \
++    memory(mov_i64, st_i32) \
++    memory(and_i32, st_i32) \
++    memory(st_i32, st_i32) \
++    memory(movi_i32, st_i32) \
++    memory(st_i32, movi_i32) \
++    memory(add_i32, st_i32) \
++    memory(ld_i32, ld_i32) \
++    memory(st_i32, xor_i32) \
++    memory(st_i32, mov_i64) \
++    alu(xor_i32, xor_i32) \
++    memory(sub_i32, st_i32) \
++    alu(xor_i32, and_i32) \
++    memory(ld_i32, sub_i32) \
++    memory(st_i32, setcond_i32) \
++    memory(setcond_i32, st_i32) \
++    memory(ld_i32, xor_i32) \
++    memory(ld_i32, and_i32) \
++    memory(st_i32, add_i32) \
++    alu(add_i32, xor_i32) \
++    alu(movi_i64, movi_i32) \
++    memory(ld_i32, mov_i64) \
++    memory(mov_i32, st_i32) \
++    memory(st_i32, mov_i32) \
++    alu(movi_i32, mov_i32) \
++    alu(mov_i64, mov_i64)
++
++enum {
++    TCI_PAIR_BASE = NB_OPS - 1,
++#define TCI_PAIR_ID(first, second) TCI_PAIR_##first##_##second,
++    TEXEL_TCI_PAIRS_LIST(TCI_PAIR_ID, TCI_PAIR_ID)
++#undef TCI_PAIR_ID
++    TCI_ENV_LOAD,
++    TCI_ENV_STORE,
++#define TCI_ENV_PAIR_ID(first, second) TCI_ENV_##first##_##second,
++    TEXEL_TCI_PAIRS_LIST(TCI_ENV_PAIR_ID, TCI_SKIP_PAIR)
++#undef TCI_ENV_PAIR_ID
++    TCI_PAIR_END
++};
++_Static_assert(TCI_PAIR_END <= 256, "TCI pair must fit in a byte");
+diff --git a/uc.c b/uc.c
+index 8d0470e..a37ab1b 100644
+--- a/uc.c
++++ b/uc.c
+@@ -1435,6 +1435,32 @@ static uc_err mem_map_check(uc_engine *uc, uint64_t address, uint64_t size,
+     return UC_ERR_OK;
+ }
+ 
++/* A synchronous view for host services while the guest CPU is stopped.
++ * Only private, non-executable RAM can be changed through this interface.
++ * The caller must release the view before resuming or changing any mapping. */
++UNICORN_EXPORT
++void *uc_embedder_ram_view(uc_engine *uc, uint64_t address, size_t length,
++                           uint32_t permissions)
++{
++    if (!uc || !uc->init_done || uc->nested_level || uc->snapshot_level ||
++        !length || !permissions || (permissions & ~(UC_PROT_READ | UC_PROT_WRITE)) ||
++        uc->embedder_page_hooks || HOOK_EXISTS(uc, UC_HOOK_MEM_WRITE) ||
++        HOOK_EXISTS(uc, UC_HOOK_MEM_READ) || HOOK_EXISTS(uc, UC_HOOK_MEM_READ_AFTER)) {
++        return NULL;
++    }
++    MemoryRegion *mr = uc->memory_mapping(uc, address);
++    if (!mr || !mr->ram || !mr->ram_block || mr->container != uc->system_memory ||
++        (mr->perms & permissions) != permissions || address < mr->addr ||
++        address >= mr->end || length > mr->end - address) {
++        return NULL;
++    }
++    if ((permissions & UC_PROT_WRITE) &&
++        ((mr->perms & UC_PROT_EXEC) || mr->readonly || (mr->ram_block->flags & RAM_PREALLOC))) {
++        return NULL;
++    }
++    return mr->ram_block->host + (address - mr->addr);
++}
++
+ UNICORN_EXPORT
+ uc_err uc_mem_map(uc_engine *uc, uint64_t address, uint64_t size,
+                   uint32_t perms)
+@@ -1836,6 +1862,16 @@ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
+         return UC_ERR_NOMEM;
+     }
+ 
++#ifdef TEXEL_TCI_DATA_RAM
++    /* A previous writable data mapping may have cached its direct store
++     * path. Drop it before changing permissions, including partial splits.
++     * An executable mapping must also discard any translations left over
++     * from before this memory was writable data. */
++    uc->tcg_flush_tlb(uc);
++    if (perms & UC_PROT_EXEC) {
++        uc->uc_invalidate_tb(uc, address, size);
++    }
++#endif
+     // Now we know entire region is mapped, so change permissions
+     // We may need to split regions if this area spans adjacent regions
+     addr = address;

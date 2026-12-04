@@ -1,0 +1,174 @@
+diff --git a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
+index 54df4dc..8c21997 100644
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -2,8 +2,12 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include <algorithm>
++#include <array>
++#include <charconv>
+ #include <list>
+ #include <numeric>
++#include <string_view>
+ #include <vector>
+ #include <math.h>
+ #include <stdint.h>
+@@ -42,6 +46,8 @@
+ #include "common/logging/filter.h"
+ #include "common/settings.h"
+ #include "common/string_util.h"
++#include "core/cheats/cheats.h"
++#include "core/cheats/gateway_cheat.h"
+ #include "core/core.h"
+ #include "core/frontend/applets/default_applets.h"
+ #include "core/frontend/image_interface.h"
+@@ -68,6 +74,28 @@ public:
+ 
+ CitraLibRetro* emu_instance;
+ 
++// Keep frontend-managed cheats separate from Azahar's native title file.
++static std::array<std::shared_ptr<Cheats::GatewayCheat>, 64> frontend_cheats;
++
++static void detach_cheat(const std::shared_ptr<Cheats::GatewayCheat>& cheat) {
++    auto& system = Core::System::GetInstance();
++    if (!cheat || !system.IsPoweredOn())
++        return;
++    auto& engine = system.CheatEngine();
++    auto active = engine.GetCheats();
++    auto it = std::find(active.begin(), active.end(), cheat);
++    if (it != active.end())
++        engine.RemoveCheat(static_cast<std::size_t>(it - active.begin()));
++}
++
++extern "C" RETRO_API uint64_t retro_texel_get_3ds_title_id() {
++    auto& system = Core::System::GetInstance();
++    u64 id{};
++    if (emu_instance && emu_instance->game_loaded && system.IsPoweredOn())
++        system.GetAppLoader().ReadProgramId(id);
++    return id;
++}
++
+ void retro_init() {
+     emu_instance = new CitraLibRetro();
+     Common::Log::LibRetroStart(LibRetro::GetLoggingBackend());
+@@ -91,6 +119,7 @@ void retro_init() {
+ }
+ 
+ void retro_deinit() {
++    retro_cheat_reset();
+     LOG_DEBUG(Frontend, "Shutting down core...");
+     if (Core::System::GetInstance().IsPoweredOn()) {
+         Core::System::GetInstance().Shutdown();
+@@ -99,6 +128,7 @@ void retro_deinit() {
+     LibRetro::Input::Shutdown();
+ 
+     delete emu_instance;
++    emu_instance = nullptr;
+ 
+     Common::Log::Stop();
+ }
+@@ -414,6 +444,13 @@ static bool do_load_game() {
+         return false;
+     }
+ 
++    // Vulkan can finish booting after retro_load_game has returned.
++    for (const auto& cheat : frontend_cheats) {
++        if (cheat) {
++            detach_cheat(cheat);
++            Core::System::GetInstance().CheatEngine().AddCheat(cheat);
++        }
++    }
+     u64 program_id{};
+     Core::System::GetInstance().GetAppLoader().ReadProgramId(program_id);
+     Core::System::GetInstance().GPU().ApplyPerProgramSettings(program_id);
+@@ -643,6 +680,7 @@ bool retro_load_game(const struct retro_game_info* info) {
+ }
+ 
+ void retro_unload_game() {
++    retro_cheat_reset();
+     LOG_DEBUG(Frontend, "Unloading game...");
+     Core::System::GetInstance().Shutdown();
+ }
+@@ -757,6 +795,69 @@ size_t retro_get_memory_size(unsigned id) {
+     return 0;
+ }
+ 
+-void retro_cheat_reset() {}
++void retro_cheat_reset() {
++    for (auto& cheat : frontend_cheats) {
++        detach_cheat(cheat);
++        cheat.reset();
++    }
++}
+ 
+-void retro_cheat_set(unsigned index, bool enabled, const char* code) {}
++void retro_cheat_set(unsigned index, bool enabled, const char* code) {
++    if (index >= frontend_cheats.size())
++        return;
++    auto& slot = frontend_cheats[index];
++    detach_cheat(slot);
++    slot.reset();
++    if (!enabled || !code)
++        return;
++    // Accept only bounded direct memory writes, explicit base addresses and reset.
++    // Never pass loops, pointer/conditional sequences or executable payloads through.
++    std::string_view text(code);
++    if (text.empty() || text.size() > 128 * 18)
++        return;
++    std::vector<Cheats::GatewayCheat::CheatLine> lines;
++    bool has_write = false;
++    u64 base = 0;
++    while (!text.empty()) {
++        const auto end = text.find('\n');
++        const auto line = text.substr(0, end);
++        if (line.size() != 17 || line[8] != ' ' || lines.size() == 128)
++            return;
++        u32 left{}, right{};
++        auto first = std::from_chars(line.data(), line.data() + 8, left, 16);
++        auto second = std::from_chars(line.data() + 9, line.data() + 17, right, 16);
++        if (first.ptr != line.data() + 8 || second.ptr != line.data() + 17 ||
++            first.ec != std::errc{} || second.ec != std::errc{})
++            return;
++        if (left == 0xD3000000) {
++            base = right;
++        } else if (left == 0xD2000000 && right == 0) {
++            base = 0;
++        } else {
++            const u32 type = left >> 28;
++            if (type > 2)
++                return;
++            const u32 width = 4u >> type;
++            const u64 address = base + (left & 0x0FFFFFFF);
++            const auto within = [&](u64 start, u64 end) { return address >= start && address + width <= end; };
++            const bool ram = within(Memory::PROCESS_IMAGE_VADDR, Memory::PROCESS_IMAGE_VADDR_END) ||
++                             within(Memory::HEAP_VADDR, Memory::HEAP_VADDR_END) ||
++                             within(Memory::LINEAR_HEAP_VADDR, Memory::LINEAR_HEAP_VADDR_END) ||
++                             within(Memory::NEW_LINEAR_HEAP_VADDR, Memory::NEW_LINEAR_HEAP_VADDR_END);
++            if (!ram || address % width != 0 || (type == 1 && right > 0xFFFF) ||
++                (type == 2 && right > 0xFF))
++                return;
++            has_write = true;
++        }
++        lines.emplace_back(std::string(line));
++        if (end == std::string_view::npos)
++            break;
++        text.remove_prefix(end + 1);
++    }
++    if (!has_write)
++        return;
++    slot = std::make_shared<Cheats::GatewayCheat>("Texel", std::move(lines), "");
++    slot->SetEnabled(true);
++    if (Core::System::GetInstance().IsPoweredOn())
++        Core::System::GetInstance().CheatEngine().AddCheat(slot);
++}
+diff --git a/src/citra_libretro/libretro.osx.def b/src/citra_libretro/libretro.osx.def
+index 53a556a..fd8db6c 100644
+--- a/src/citra_libretro/libretro.osx.def
++++ b/src/citra_libretro/libretro.osx.def
+@@ -25,3 +25,4 @@ _retro_unload_game
+ _retro_get_region
+ _retro_get_memory_data
+ _retro_get_memory_size
++_retro_texel_get_3ds_title_id

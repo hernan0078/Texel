@@ -1,0 +1,134 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 836114a..4f4efaa 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -38,6 +38,8 @@ if(ANDROID)
+ endif()
+ 
+ add_library(CodeGen 
++	src/Jitter_CodeGen_Interp.cpp
++	include/Jitter_CodeGen_Interp.h
+ 	src/AArch32Assembler.cpp
+ 	src/AArch64Assembler.cpp
+ 	src/CoffObjectFile.cpp
+@@ -118,6 +120,10 @@ add_library(CodeGen
+ 
+ target_link_libraries(CodeGen PUBLIC Framework ${CODEGEN_LIBS})
+ target_include_directories(CodeGen PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
++set(CODEGEN_INTERP OFF CACHE BOOL "Use the bytecode interpreter backend instead of JIT")
++if(CODEGEN_INTERP)
++	target_compile_definitions(CodeGen PUBLIC CODEGEN_INTERP=1)
++endif()
+ enable_testing()
+ 
+ set(CodeGenTest_SRC
+diff --git a/src/Jitter_CodeGenFactory.cpp b/src/Jitter_CodeGenFactory.cpp
+index 4c6d781..b304a7b 100644
+--- a/src/Jitter_CodeGenFactory.cpp
++++ b/src/Jitter_CodeGenFactory.cpp
+@@ -2,7 +2,11 @@
+ 
+ // clang-format off
+ 
+-#ifdef _WIN32
++#if defined(CODEGEN_INTERP)
++
++	#include "Jitter_CodeGen_Interp.h"
++
++#elif defined(_WIN32)
+ 
+ 	#ifdef _M_X64
+ 		#include "Jitter_CodeGen_x86_64.h"
+@@ -47,7 +51,11 @@
+ 
+ Jitter::CCodeGen* Jitter::CreateCodeGen()
+ {
+-#ifdef _WIN32
++#if defined(CODEGEN_INTERP)
++
++	return new Jitter::CCodeGen_Interp();
++
++#elif defined(_WIN32)
+ 	
+ 	#ifdef _M_X64
+ 		auto codeGen = new Jitter::CCodeGen_x86_64();
+diff --git a/src/MemoryFunction.cpp b/src/MemoryFunction.cpp
+index 73a3dab..0ad23e9 100644
+--- a/src/MemoryFunction.cpp
++++ b/src/MemoryFunction.cpp
+@@ -10,11 +10,17 @@
+ 
+ #define BLOCK_ALIGN 0x10
+ 
+-#ifdef _WIN32
++#ifdef __APPLE__
++	#include <libkern/OSCacheControl.h>
++#endif
++
++#if defined(CODEGEN_INTERP)
++	#define MEMFUNC_USE_INTERP
++	#include "Jitter_CodeGen_Interp.h"
++#elif defined(_WIN32)
+ 	#define MEMFUNC_USE_WIN32
+ #elif defined(__APPLE__)
+ 	#include "TargetConditionals.h"
+-	#include <libkern/OSCacheControl.h>
+ 
+ 	#if TARGET_OS_OSX
+ 		#define MEMFUNC_USE_MMAP
+@@ -35,7 +41,9 @@
+ 	#define MEMFUNC_USE_MMAP
+ #endif
+ 
+-#if defined(MEMFUNC_USE_WIN32)
++#if defined(MEMFUNC_USE_INTERP)
++//Bytecode lives in ordinary heap memory
++#elif defined(MEMFUNC_USE_WIN32)
+ #include <windows.h>
+ #elif defined(MEMFUNC_USE_MACHVM)
+ #include <mach/mach_init.h>
+@@ -90,7 +98,11 @@ CMemoryFunction::CMemoryFunction()
+ CMemoryFunction::CMemoryFunction(const void* code, size_t size)
+ : m_code(nullptr)
+ {
+-#if defined(MEMFUNC_USE_WIN32)
++#if defined(MEMFUNC_USE_INTERP)
++	m_size = size;
++	m_code = framework_aligned_alloc(size, BLOCK_ALIGN);
++	memcpy(m_code, code, size);
++#elif defined(MEMFUNC_USE_WIN32)
+ 	m_size = size;
+ 	m_code = framework_aligned_alloc(size, BLOCK_ALIGN);
+ 	memcpy(m_code, code, size);
+@@ -146,7 +158,8 @@ CMemoryFunction::~CMemoryFunction()
+ 
+ void CMemoryFunction::ClearCache()
+ {
+-#ifdef __APPLE__
++#if defined(MEMFUNC_USE_INTERP)
++#elif defined(__APPLE__)
+ 	sys_icache_invalidate(m_code, m_size);
+ #elif defined(MEMFUNC_USE_MMAP)
+ 	#if defined(__arm__) || defined(__aarch64__)
+@@ -159,7 +172,9 @@ void CMemoryFunction::Reset()
+ {
+ 	if(m_code != nullptr)
+ 	{
+-#if defined(MEMFUNC_USE_WIN32)
++#if defined(MEMFUNC_USE_INTERP)
++		framework_aligned_free(m_code);
++#elif defined(MEMFUNC_USE_WIN32)
+ 		framework_aligned_free(m_code);
+ #elif defined(MEMFUNC_USE_MACHVM)
+ 		vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(m_code), m_size);
+@@ -194,6 +209,10 @@ CMemoryFunction& CMemoryFunction::operator =(CMemoryFunction&& rhs)
+ 
+ void CMemoryFunction::operator()(void* context)
+ {
++#if defined(MEMFUNC_USE_INTERP)
++	Jitter::InterpRun(m_code, context);
++	return;
++#endif
+ 	typedef void (*FctType)(void*);
+ 	auto fct = reinterpret_cast<FctType>(m_code);
+ 	fct(context);

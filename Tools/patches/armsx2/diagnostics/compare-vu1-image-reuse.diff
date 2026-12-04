@@ -1,0 +1,44 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index a7cd493..1cebcd0 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -2207,6 +2207,7 @@ extern "C" RETRO_API unsigned texel_play_vblank_count(void)
+ #include <objc/runtime.h>
+ #endif
+ 
++namespace VU1Pipeline { extern std::atomic<bool> compareImageReuse; }
+ namespace InterpreterComparison
+ {
+ 	using Clock = std::chrono::steady_clock;
+@@ -2269,6 +2270,11 @@ namespace InterpreterComparison
+ 	}
+ 	static void Select(bool candidate)
+ 	{
++		if (const char* probe = std::getenv("TEXEL_VU1_IMAGE_COMPARE"); probe && std::strcmp(probe, "1") == 0)
++		{
++			VU1Pipeline::compareImageReuse.store(candidate, std::memory_order_relaxed);
++			return;
++		}
+ 		if (CompareIOP())
+ 			IopIdleLoop::SetGameEnabled(candidate);
+ 		else if (CompareEE())
+diff --git a/pcsx2/VU1Pipeline.inl b/pcsx2/VU1Pipeline.inl
+index 150097b..088da17 100644
+--- a/pcsx2/VU1Pipeline.inl
++++ b/pcsx2/VU1Pipeline.inl
+@@ -13,13 +13,14 @@ namespace VU1Pipeline
+ 	// Only the MTVU thread touches decoded blocks or packet data. Disc changes are
+ 	// announced by the EE thread and observed at the next interpreter entry.
+ 	static std::atomic<bool> gameEnabled{false};
++	std::atomic<bool> compareImageReuse{true};
+ 	static bool ImageReuseEnabled()
+ 	{
+ 		static const bool allowed = [] {
+ 			const char* value = std::getenv("TEXEL_VU1_IMAGE_REUSE");
+ 			return !value || std::strcmp(value, "off") != 0;
+ 		}();
+-		return allowed && gameEnabled.load(std::memory_order_relaxed);
++		return allowed && compareImageReuse.load(std::memory_order_relaxed) && gameEnabled.load(std::memory_order_relaxed);
+ 	}
+ 	static bool Enabled()
+ 	{

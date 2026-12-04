@@ -1,0 +1,61 @@
+Texel: test and profile switches for the Switch engine.
+TEXEL_SWITCH_VERBOSE=1 keeps Ryujinx debug and stub log messages; the game's own (lm) messages are always logged, for diagnosing games that stop or exit.
+TEXEL_SWITCH_RES_SCALE sets the render scale (0.5 to 2) for Texel's performance profiles.
+TEXEL_SWITCH_FRAME_IMAGES=1 shows any game through Core Animation frame images (as Hollow Knight does).
+TEXEL_SWITCH_LANGUAGE sets the system language (a SystemLanguage name; region follows) for Texel's per-game language.
+
+diff --git a/src/Texel.Switch/Core.cs b/src/Texel.Switch/Core.cs
+index c54e376..12ccc0d 100644
+--- a/src/Texel.Switch/Core.cs
++++ b/src/Texel.Switch/Core.cs
+@@ -125,17 +125,36 @@ namespace Texel.SwitchCore
+                 string game = Marshal.PtrToStringUTF8(gamePath);
+                 string vulkanLibrary = Marshal.PtrToStringUTF8(vulkanPath);
+                 Logger.SetEnable(LogLevel.Trace, false);
+-                Logger.SetEnable(LogLevel.Debug, false);
+-                Logger.SetEnable(LogLevel.Stub, false);
++                // TEXEL_SWITCH_VERBOSE=1 keeps Ryujinx's debug and stub messages (unimplemented services) for diagnosis.
++                bool verbose = System.Environment.GetEnvironmentVariable("TEXEL_SWITCH_VERBOSE") == "1";
++                Logger.SetEnable(LogLevel.Debug, verbose);
++                Logger.SetEnable(LogLevel.Stub, verbose);
++                Logger.SetEnable(LogLevel.Guest, true); // the game's own log messages (lm service), a few per second
+                 InitializeStorage(Marshal.PtrToStringUTF8(dataPath), vulkanLibrary);
+                 GraphicsConfig.EnableShaderCache = false;
++                // Texel's performance profile: TEXEL_SWITCH_RES_SCALE renders the game's targets at this fraction of
++                // the console's 720p (0.5 to 2). Below 1 trades sharpness for GPU time and memory.
++                GraphicsConfig.ResScale = float.TryParse(System.Environment.GetEnvironmentVariable("TEXEL_SWITCH_RES_SCALE"),
++                    System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float scale)
++                    && scale >= 0.5f && scale <= 2f ? scale : 1f;
+                 GraphicsConfig.EnableMacroHLE = true;
+                 GraphicsConfig.EnableMacroJit = false;
+                 using var vk = new Vk(new DefaultNativeContext(vulkanLibrary));
+                 var renderer = new VulkanRenderer(vk, (instance, api) => CreateSurface(instance, api, layer),
+                     () => ["VK_KHR_surface", "VK_EXT_metal_surface"], string.Empty);
++                // Texel's per-game language: TEXEL_SWITCH_LANGUAGE is a SystemLanguage name (default AmericanEnglish).
++                // The game picks it if it includes that language. Region follows it only where it matters.
++                SystemLanguage language = Enum.TryParse(System.Environment.GetEnvironmentVariable("TEXEL_SWITCH_LANGUAGE"), out SystemLanguage chosen)
++                    ? chosen : SystemLanguage.AmericanEnglish;
++                RegionCode region = language switch
++                {
++                    SystemLanguage.Japanese => RegionCode.Japan,
++                    SystemLanguage.BritishEnglish or SystemLanguage.French or SystemLanguage.German or SystemLanguage.Italian or
++                        SystemLanguage.Spanish or SystemLanguage.Dutch or SystemLanguage.Portuguese or SystemLanguage.Russian => RegionCode.Europe,
++                    _ => RegionCode.USA,
++                };
+                 var config = new HleConfiguration(MemoryConfiguration.MemoryConfiguration4GiB,
+-                    SystemLanguage.AmericanEnglish, RegionCode.USA, VSyncMode.Switch, false, false, 100, false,
++                    language, region, VSyncMode.Switch, false, false, 100, false,
+                     IntegrityCheckLevel.ErrorOnInvalid, 0, 0, "UTC", MemoryManagerMode.SoftwarePageTable, false,
+                     AspectRatio.Fixed16x9, 1, false, string.Empty, MultiplayerMode.Disabled, true, string.Empty,
+                     string.Empty, false, 0, false, 60)
+@@ -163,7 +182,9 @@ namespace Texel.SwitchCore
+                     };
+                     if (!loaded) throw new InvalidOperationException("Could not load this Switch program. Check the game and its required keys.");
+                     ulong applicationPid = device.Processes.ActiveApplication.ProcessId;
+-                    bool useFrameImages = showFrame != null && (device.Processes.ActiveApplication.PreferFrameImages || (device.Processes.ActiveApplication.ProgramId == 0x0100633007d48000UL && System.Environment.GetEnvironmentVariable("TEXEL_HOLLOW_LAYER") != "0"));
++                    bool useFrameImages = showFrame != null && (device.Processes.ActiveApplication.PreferFrameImages || (device.Processes.ActiveApplication.ProgramId == 0x0100633007d48000UL && System.Environment.GetEnvironmentVariable("TEXEL_HOLLOW_LAYER") != "0")
++                        // Test switch: show any game through Core Animation frame images instead of the swapchain.
++                        || System.Environment.GetEnvironmentVariable("TEXEL_SWITCH_FRAME_IMAGES") == "1");
+                     if (useFrameImages) Logger.Info?.Print(LogClass.Gpu, "Using Core Animation frame images for Shovel Knight v3.00");
+                     renderer.SynchronousFrameCapture = (pixels, width, height, isBgra, flipX, flipY) =>
+                     {

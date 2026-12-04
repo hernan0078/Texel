@@ -1,0 +1,150 @@
+diff --git a/Source/Core/Core/HW/DVD/DVDInterface.h b/Source/Core/Core/HW/DVD/DVDInterface.h
+index 2e3c562..c488ab4 100644
+--- a/Source/Core/Core/HW/DVD/DVDInterface.h
++++ b/Source/Core/Core/HW/DVD/DVDInterface.h
+@@ -145,6 +145,8 @@ public:
+   void EjectDisc(const Core::CPUThreadGuard& guard, EjectCause cause);
+   void ChangeDisc(const Core::CPUThreadGuard& guard, const std::vector<std::string>& paths);
+   void ChangeDisc(const Core::CPUThreadGuard& guard, const std::string& new_path);
++  bool IsDiscChangePending() const { return !m_disc_path_to_insert.empty(); }
++  size_t GetAutoDiscIndex() const { return m_auto_disc_change_index; }
+   bool AutoChangeDisc(const Core::CPUThreadGuard& guard);
+ 
+   // This function returns true and calls SConfig::SetRunningGameMetadata(Volume&, Partition&)
+diff --git a/Source/Core/DolphinLibretro/Boot.cpp b/Source/Core/DolphinLibretro/Boot.cpp
+index 9ee4e18..7c00d85 100644
+--- a/Source/Core/DolphinLibretro/Boot.cpp
++++ b/Source/Core/DolphinLibretro/Boot.cpp
+@@ -760,6 +760,8 @@ bool retro_load_game(const struct retro_game_info* game)
+     }
+   }
+ 
++  Config::SetCurrent(Config::MAIN_AUTO_DISC_CHANGE, normalized_game_paths.size() > 1);
++
+   for (auto& normalized_game_path : normalized_game_paths)
+     Libretro::disk_paths.push_back(Libretro::VFile::DenormalizePath(normalized_game_path));
+ 
+@@ -925,22 +927,24 @@ static bool retro_set_eject_state(bool ejected)
+   if (eject_state == ejected)
+     return false;
+ 
+-  eject_state = ejected;
+-
+-  Core::RunOnCPUThread(Core::System::GetInstance(), [ejected] {
+-    auto& system = Core::System::GetInstance();
++  auto& system = Core::System::GetInstance();
++  bool changed = false;
++  Core::RunOnCPUThread(system, [&system, &changed, ejected] {
+     Core::CPUThreadGuard guard{system};
+-
++    auto& drive = system.GetDVDInterface();
++    // An automatic or manual insertion takes emulated time. Ignore a second swap
++    // until the first completes so the UI and the guest keep the same disc.
++    if (drive.IsDiscChangePending())
++      return;
+     if (ejected)
+-      system.GetDVDInterface().EjectDisc(guard, DVD::EjectCause::User);
++      drive.EjectDisc(guard, DVD::EjectCause::User);
+     else if (disk_index < disk_paths.size())
+-    {
+-      const std::string path = Libretro::VFile::NormalizePath(disk_paths[disk_index]);
+-      system.GetDVDInterface().ChangeDisc(guard, path);
+-    }
+-  }, true); // wait_for_completion = true
+-
+-  return true;
++      drive.ChangeDisc(guard, Libretro::VFile::NormalizePath(disk_paths[disk_index]));
++    changed = true;
++  }, true);
++  if (changed)
++    eject_state = ejected;
++  return changed;
+ }
+ 
+ static bool retro_get_eject_state()
+@@ -950,6 +954,11 @@ static bool retro_get_eject_state()
+ 
+ static unsigned retro_get_image_index()
+ {
++  auto& system = Core::System::GetInstance();
++  if (!eject_state && disk_paths.size() > 1 && Core::IsRunning(system))
++    Core::RunOnCPUThread(system, [&system] {
++      disk_index = static_cast<unsigned>(system.GetDVDInterface().GetAutoDiscIndex());
++    }, true);
+   return disk_index;
+ }
+ 
+diff --git a/Source/Core/DolphinLibretro/Input.cpp b/Source/Core/DolphinLibretro/Input.cpp
+index 4ced7bf..138e5f8 100644
+--- a/Source/Core/DolphinLibretro/Input.cpp
++++ b/Source/Core/DolphinLibretro/Input.cpp
+@@ -1088,6 +1088,28 @@ void UpdateWiimoteMappings(const WiimoteUpdateFlags& f, unsigned port, unsigned
+           wmTilt->SetControlExpression(3, "`" + devAnalog + ":X1+`");  // Right
+         }
+       }
++      // Texel uses touch for IR. In gesture mode each stick drives one attachment.
++      if (irMode == 2 && device == RETRO_DEVICE_WIIMOTE_NC)
++      {
++        const bool gestures = Libretro::Options::GetCached<std::string>(
++            Libretro::Options::wiimote::SWING_MODIFIER) == MODIFIER_NO_MODIFIER;
++        auto* remote = wm->GetWiimoteGroup(WiimoteEmu::WiimoteGroup::Swing);
++        auto* tilt = wm->GetWiimoteGroup(WiimoteEmu::WiimoteGroup::Tilt);
++        auto* extension = wm->GetNunchukGroup(WiimoteEmu::NunchukGroup::Swing);
++        auto* stick = wm->GetNunchukGroup(WiimoteEmu::NunchukGroup::Stick);
++        const char* left[] = {"Y0-", "Y0+", "X0-", "X0+"};
++        const char* right[] = {"Y1-", "Y1+", "X1-", "X1+"};
++        for (unsigned i = 0; i < 4; ++i)
++        {
++          const std::string l = "`" + devAnalog + ":" + left[i] + "`";
++          const std::string r = "`" + devAnalog + ":" + right[i] + "`";
++          remote->SetControlExpression(i, gestures ? r : "");
++          extension->SetControlExpression(i, gestures ? l : "");
++          stick->SetControlExpression(i, gestures ? "" : l);
++          tilt->SetControlExpression(i, gestures ? "" : r);
++        }
++      }
++
+     }
+ 
+     if (f.irDeadzone)
+@@ -1134,8 +1156,15 @@ void UpdateWiimoteMappings(const WiimoteUpdateFlags& f, unsigned port, unsigned
+     ControllerEmu::ControlGroup* wmSwing = wm->GetWiimoteGroup(WiimoteEmu::WiimoteGroup::Swing);
+ 
+     const int swingAngle = Libretro::Options::GetCached<int>(Libretro::Options::wiimote::SWING_ANGLE);
+-    static_cast<ControllerEmu::NumericSetting<double>*>(wmSwing->numeric_settings[0].get())
+-      ->SetValue(swingAngle);                                           // Swing/Angle
++    // Force inherits a dead-zone setting before its own numeric settings.
++    for (const auto& setting : wmSwing->numeric_settings)
++    {
++      if (std::string_view(setting->GetININame()) == "Angle")
++      {
++        static_cast<ControllerEmu::NumericSetting<double>*>(setting.get())->SetValue(swingAngle);
++        break;
++      }
++    }
+   }
+ 
+   ControllerEmu::ControlGroup* wmHotkeys = wm->GetWiimoteGroup(WiimoteEmu::WiimoteGroup::Hotkeys);
+@@ -1760,6 +1789,13 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
+         wmButtons->SetControlExpression(3, "A");  // 2
+       }
+ 
++      wmButtons->SetControlExpression(4, "Select");                // -
++      wmButtons->SetControlExpression(5, "Start");                 // +
++    }
++
++    if (device != RETRO_DEVICE_WIIMOTE_NC || Libretro::Input::sensor_enabled[port][SENSOR_ACCELEROMETER] ||
++        Libretro::Input::sensor_enabled[port][SENSOR_GYRO])
++    {
+       if (dsu_enabled)
+       {
+         auto* wmAccel = static_cast<ControllerEmu::IMUAccelerometer*>(
+@@ -1859,8 +1895,6 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
+         wmTilt->SetControlExpression(2, "`" + devAnalog + ":X0-`");  // Left
+         wmTilt->SetControlExpression(3, "`" + devAnalog + ":X0+`");  // Right
+       }
+-      wmButtons->SetControlExpression(4, "Select");                // -
+-      wmButtons->SetControlExpression(5, "Start");                 // +
+     }
+ 
+     wmButtons->SetControlExpression(6, "R3");  // Home

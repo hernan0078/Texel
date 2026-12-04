@@ -1,0 +1,21 @@
+Texel: upstream Azahar PR #2850, "video_core: vulkan: Flush instead of Finish when duplicate
+frames are skipped" (PabloMK7, commit f95d6990, merged 25 Nov 2026 as fd1f96dd).
+https://github.com/azahar-emu/azahar/pull/2850 . GPL-2.0-or-later, as Azahar.
+A frame that draws nothing new submitted its work and then blocked the emulation thread until the
+GPU was idle (Scheduler::Finish); it now submits without waiting (Scheduler::Flush).
+
+diff --git a/src/video_core/renderer_vulkan/renderer_vulkan.cpp b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+index 219d11c..e94eeb1 100644
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+@@ -1174,8 +1174,9 @@ void RendererVulkan::SwapBuffers() {
+         secondary_window->PollEvents();
+     }
+ #endif
++    // Submit the work of a skipped frame without waiting for the GPU.
+     if (!screenRendered) {
+-        scheduler.Finish();
++        scheduler.Flush();
+     }
+ 
+     system.perf_stats->EndSwap();

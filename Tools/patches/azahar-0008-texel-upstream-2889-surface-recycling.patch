@@ -1,0 +1,200 @@
+Texel: upstream Azahar PR #2889, "video_core: Fix surface recycling" (PabloMK7, commit 77f60019,
+merged 26 Nov 2026 as 6d6e846a). https://github.com/azahar-emu/azahar/pull/2889 .
+GPL-2.0-or-later, as Azahar. Sentenced surfaces stay recyclable for 9 frames, so a render target or
+texture that is dropped and recreated (same parameters) reuses its images instead of allocating new
+ones. Patch 0009 adds RewindBox's memory budget on top.
+
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache.h b/src/video_core/rasterizer_cache/rasterizer_cache.h
+index 7313f0d..2e25674 100644
+--- a/src/video_core/rasterizer_cache/rasterizer_cache.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
+@@ -129,21 +129,32 @@ void RasterizerCache<T>::TickFrame() {
+     }
+ }
+ 
++template <class T>
++void RasterizerCache<T>::SentenceSurface(SurfaceId surface_id) {
++    sentenced.push_back({
++        .surface_id = surface_id,
++        .resource_tick = runtime.GetResourceTick(),
++        .frame = renderer.GetCurrentFrame(),
++    });
++}
++
+ template <class T>
+ void RasterizerCache<T>::RunGarbageCollector() {
+     const u64 resource_free_tick = runtime.GetResourceFreeTick();
++    const u64 current_frame = renderer.GetCurrentFrame();
+     for (auto it = sentenced.begin(); it != sentenced.end();) {
+-        const auto [surface_id, resource_last_used_tick] = *it;
+         // Tick-values less than or equal to the current resource-tick are possibly still in-use.
+         // Tick-values larger than the current resource-tick are not being utilized anymore and can
+         // be safely deleted.
+-        if (resource_free_tick <= resource_last_used_tick) {
+-            // Resource is still in-use, skip deletion
++        const bool in_use = resource_free_tick <= it->resource_tick;
++        // Keep recently sentenced surfaces for a few frames.
++        const bool recyclable = current_frame < it->frame + RECYCLE_FRAMES;
++        if (in_use || recyclable) {
+             it++;
+             continue;
+         }
+-        RemoveFramebuffers(surface_id);
+-        slot_surfaces.erase(surface_id);
++        RemoveFramebuffers(it->surface_id);
++        slot_surfaces.erase(it->surface_id);
+         it = sentenced.erase(it);
+     }
+ }
+@@ -176,7 +187,7 @@ void RasterizerCache<T>::RemoveTextureCubeFace(SurfaceId surface_id) {
+         }
+         if (std::none_of(cube.face_ids.begin(), cube.face_ids.end(),
+                          [](SurfaceId id) { return id; })) {
+-            sentenced.emplace_back(cube.surface_id, runtime.GetResourceTick());
++            SentenceSurface(cube.surface_id);
+             it = texture_cube_cache.erase(it);
+         } else {
+             it++;
+@@ -612,7 +623,7 @@ SurfaceId RasterizerCache<T>::GetTextureSurface(const Pica::Texture::TextureInfo
+         SurfaceId tmp_surface_id = CreateSurface(params, initial_flags);
+         Surface& src_surface = slot_surfaces[src_surface_id];
+         Surface& tmp_surface = slot_surfaces[tmp_surface_id];
+-        sentenced.emplace_back(tmp_surface_id, runtime.GetResourceTick());
++        SentenceSurface(tmp_surface_id);
+ 
+         const TextureBlit blit = {
+             .src_level = src_surface.LevelOf(params.addr),
+@@ -1225,7 +1236,7 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
+             if (!replaced.IsCustom()) {
+                 replaced.flags &= ~SurfaceFlagBits::Custom;
+             }
+-            sentenced.emplace_back(old_id, runtime.GetResourceTick());
++            SentenceSurface(old_id);
+         }
+ 
+         // swap_and_insert can grow slot_surfaces, so the reference above may be dangling
+@@ -1486,23 +1497,24 @@ template <class T>
+ SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
+                                             const SurfaceFlagBits& initial_flags) {
+     const SurfaceId surface_id = [&] {
+-        const u64 resource_free_tick = runtime.GetResourceFreeTick();
++        const u64 resource_recycle_tick = runtime.GetResourceRecycleTick();
+         // Try to find a matching texture in the deletion queue
+-        const auto it = std::find_if(sentenced.begin(), sentenced.end(), [&](const auto& pair) {
++        const auto it = std::find_if(sentenced.begin(), sentenced.end(), [&](const auto& entry) {
++            const Surface& surface = slot_surfaces[entry.surface_id];
+             return
+                 // Only recycle the texture if:
+-                // The texture-runtime is completely done with it
+-                (resource_free_tick > pair.second)
++                // The texture-runtime allows it to be reused
++                (resource_recycle_tick > entry.resource_tick)
+                 // The surface parameters match the incoming texture
+-                && (slot_surfaces[pair.first] == params)
++                && (surface == params)
+                 // Its resolution scale is equal or less than the incoming texture
+-                && (slot_surfaces[pair.first].res_scale <= params.res_scale)
++                && (surface.res_scale <= params.res_scale)
+                 // Its sample count is equal or less than the incoming texture
+-                && (slot_surfaces[pair.first].sample_count <= params.sample_count);
++                && (surface.sample_count <= params.sample_count);
+         });
+         // If a matching texture was found in the deletion queue, recycle it.
+         if (it != sentenced.end()) {
+-            const SurfaceId surface_id = it->first;
++            const SurfaceId surface_id = it->surface_id;
+             sentenced.erase(it);
+             return surface_id;
+         }
+@@ -1556,7 +1568,7 @@ void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
+ 
+     if (surface.type != SurfaceType::Fill) {
+         RemoveTextureCubeFace(surface_id);
+-        sentenced.emplace_back(surface_id, runtime.GetResourceTick());
++        SentenceSurface(surface_id);
+         return;
+     }
+ 
+diff --git a/src/video_core/rasterizer_cache/rasterizer_cache_base.h b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+index 0f5883f..5621495 100644
+--- a/src/video_core/rasterizer_cache/rasterizer_cache_base.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache_base.h
+@@ -164,6 +164,9 @@ private:
+     SurfaceId FindMatch(const SurfaceParams& params, ScaleMatch match_scale_type,
+                         std::optional<SurfaceInterval> validate_interval = std::nullopt);
+ 
++    /// Queues a surface for deletion. It can be recycled until the garbage collector deletes it.
++    void SentenceSurface(SurfaceId surface_id);
++
+     /// Unregisters sentenced surfaces that have surpassed the destruction threshold.
+     void RunGarbageCollector();
+ 
+@@ -211,6 +214,15 @@ private:
+     void UpdatePagesCachedCount(PAddr addr, u32 size, int delta);
+ 
+ private:
++    /// Frames a sentenced surface is kept for recycling after the runtime is done with it.
++    static constexpr u64 RECYCLE_FRAMES = 9;
++
++    struct SentencedSurface {
++        SurfaceId surface_id;
++        u64 resource_tick; ///< Runtime resource tick when the surface was sentenced.
++        u64 frame;         ///< Renderer frame when the surface was sentenced.
++    };
++
+     Memory::MemorySystem& memory;
+     CustomTexManager& custom_tex_manager;
+     Runtime& runtime;
+@@ -220,7 +232,7 @@ private:
+     tsl::robin_pg_map<u64, std::vector<SurfaceId>, Common::IdentityHash<u64>> page_table;
+     std::unordered_map<FramebufferParams, FramebufferId> framebuffers;
+     std::unordered_map<SamplerParams, SamplerId> samplers;
+-    std::list<std::pair<SurfaceId, u64>> sentenced;
++    std::list<SentencedSurface> sentenced;
+     Common::SlotVector<Surface> slot_surfaces;
+     Common::SlotVector<Sampler> slot_samplers;
+     Common::SlotVector<Framebuffer> slot_framebuffers;
+diff --git a/src/video_core/renderer_opengl/gl_texture_runtime.h b/src/video_core/renderer_opengl/gl_texture_runtime.h
+index 985fe18..0b9e847 100644
+--- a/src/video_core/renderer_opengl/gl_texture_runtime.h
++++ b/src/video_core/renderer_opengl/gl_texture_runtime.h
+@@ -4,6 +4,8 @@
+ 
+ #pragma once
+ 
++#include <limits>
++
+ #include "video_core/rasterizer_cache/framebuffer_base.h"
+ #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
+ #include "video_core/rasterizer_cache/surface_base.h"
+@@ -51,6 +53,13 @@ public:
+         return GetResourceTick();
+     }
+ 
++    /// Gets an opaque tick-value used to indicate to the garbage collector what surfaces can be
++    /// recycled. OpenGL runs all work on a texture in submission order, so a surface can be
++    /// recycled while the GPU still uses it.
++    u64 GetResourceRecycleTick() {
++        return std::numeric_limits<u64>::max();
++    }
++
+     /// Submits and waits for current GPU work.
+     void Finish();
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_texture_runtime.h b/src/video_core/renderer_vulkan/vk_texture_runtime.h
+index b10fd4d..16df4d2 100644
+--- a/src/video_core/renderer_vulkan/vk_texture_runtime.h
++++ b/src/video_core/renderer_vulkan/vk_texture_runtime.h
+@@ -138,6 +138,12 @@ public:
+     /// safely deleted.
+     u64 GetResourceFreeTick();
+ 
++    /// Gets an opaque tick-value used to indicate to the garbage collector what surfaces can be
++    /// recycled.
++    u64 GetResourceRecycleTick() {
++        return GetResourceFreeTick();
++    }
++
+     /// Submits and waits for current GPU work.
+     void Finish();
+ 

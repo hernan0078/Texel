@@ -1,0 +1,66 @@
+From: Texel
+Subject: [PATCH] Texel Switch: optional core placement by guest thread name (TEXEL_SWITCH_QOS)
+
+Experiment. The iPhone Air has two performance cores; in Hollow Knight's King's Pass the game's MainThread and
+its FMOD audio mixer each used one whole, and the render thread spent 70% of its time on efficiency cores.
+TEXEL_SWITCH_QOS=audio-low gives FMOD threads the utility QoS class and MainThread and GfxDeviceWorker
+user-interactive. Unset, nothing changes.
+---
+diff --git a/src/Ryujinx.HLE/HOS/Kernel/Threading/HostThreadQos.cs b/src/Ryujinx.HLE/HOS/Kernel/Threading/HostThreadQos.cs
+new file mode 100644
+index 0000000..1f5abdd
+--- /dev/null
++++ b/src/Ryujinx.HLE/HOS/Kernel/Threading/HostThreadQos.cs
+@@ -0,0 +1,40 @@
++using System;
++using System.Runtime.InteropServices;
++
++namespace Ryujinx.HLE.HOS.Kernel.Threading
++{
++    /// <summary>
++    /// Texel: chooses an iOS quality-of-service class for a guest thread from the name the game gave it. A phone
++    /// such as the iPhone Air has two performance cores; a game's main and render threads and its audio mixer
++    /// all want one. With TEXEL_SWITCH_QOS=audio-low the FMOD threads ask for the utility class (efficiency
++    /// cores first) and the main and render threads for user-interactive (performance cores first). Unset, nothing
++    /// changes.
++    /// </summary>
++    static class HostThreadQos
++    {
++        private const int UserInteractive = 0x21;
++        private const int Utility = 0x11;
++
++        private static readonly string Mode = Environment.GetEnvironmentVariable("TEXEL_SWITCH_QOS");
++
++        [DllImport("libc")]
++        private static extern int pthread_set_qos_class_self_np(int qosClass, int relativePriority);
++
++        public static void Apply(string guestName)
++        {
++            if (Mode != "audio-low" || !OperatingSystem.IsIOS() || string.IsNullOrEmpty(guestName))
++            {
++                return;
++            }
++
++            if (guestName.Contains("FMOD", StringComparison.Ordinal))
++            {
++                pthread_set_qos_class_self_np(Utility, 0);
++            }
++            else if (guestName == "MainThread" || guestName.Contains("GfxDeviceWorker", StringComparison.Ordinal))
++            {
++                pthread_set_qos_class_self_np(UserInteractive, 0);
++            }
++        }
++    }
++}
+diff --git a/src/Ryujinx.HLE/HOS/Kernel/Threading/KScheduler.cs b/src/Ryujinx.HLE/HOS/Kernel/Threading/KScheduler.cs
+index 330624b..6461135 100644
+--- a/src/Ryujinx.HLE/HOS/Kernel/Threading/KScheduler.cs
++++ b/src/Ryujinx.HLE/HOS/Kernel/Threading/KScheduler.cs
+@@ -294,6 +294,7 @@ namespace Ryujinx.HLE.HOS.Kernel.Threading
+             {
+                 currentThread.HostThread.Name = $"<{currentThread.GetThreadName()}>";
+                 currentThread.IsThreadNamed = true;
++                HostThreadQos.Apply(currentThread.GetThreadName());
+             }
+ 
+             // If the thread is already scheduled and running on the core, we have nothing to do.

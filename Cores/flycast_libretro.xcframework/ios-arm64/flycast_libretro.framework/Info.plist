@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>flycast_libretro</string>
+<key>CFBundleIdentifier</key><string>app.texel.core.flycast</string>
+<key>CFBundleName</key><string>flycast_libretro</string><key>CFBundlePackageType</key><string>FMWK</string>
+<key>CFBundleVersion</key><string>1</string><key>CFBundleShortVersionString</key><string>1</string>
+<key>MinimumOSVersion</key><string>18.0</string></dict></plist>

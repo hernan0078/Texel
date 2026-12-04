@@ -1,0 +1,253 @@
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index ec8242f..889cac3 100644
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -69,7 +69,6 @@
+ 
+ #define PATH_SIZE 2048
+ 
+-#define ISHEXDEC ((codeLine[cursor]>='0') && (codeLine[cursor]<='9')) || ((codeLine[cursor]>='a') && (codeLine[cursor]<='f')) || ((codeLine[cursor]>='A') && (codeLine[cursor]<='F'))
+ 
+ /* Forward declarations */
+ void inputGetKeys_default_descriptor(void);
+@@ -2236,48 +2235,50 @@ unsigned retro_api_version(void) { return RETRO_API_VERSION; }
+ 
+ void retro_cheat_reset(void)
+ {
+-    cheat_delete_all(&g_cheat_ctx);
++    cheat_update_frontend(&g_cheat_ctx, &g_dev.r4300, NULL, NULL, 0);
+ }
+ 
+-void retro_cheat_set(unsigned index, bool enabled, const char* codeLine)
++static int gameshark_word(const char** input, unsigned digits, uint32_t* value)
+ {
+-    char name[256];
+-    m64p_cheat_code mupenCode[256];
+-    int matchLength=0,partCount=0;
+-    uint32_t codeParts[256];
+-    int cursor;
+-
+-    //Generate a name
+-    sprintf(name, "cheat_%u",index);
+-
+-    //Break the code into Parts
+-    for (cursor=0;;cursor++)
+-    {
+-        if (ISHEXDEC){
+-            matchLength++;
+-        } else {
+-            if (matchLength){
+-               char codePartS[matchLength];
+-               strncpy(codePartS,codeLine+cursor-matchLength,matchLength);
+-               codePartS[matchLength]=0;
+-               codeParts[partCount++]=strtoul(codePartS,NULL,16);
+-               matchLength=0;
+-            }
+-        }
+-        if (!codeLine[cursor]){
+-            break;
+-        }
++    const char* p = *input;
++    *value = 0;
++    while (*p == '+' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
++    for (unsigned i = 0; i < digits; i++) {
++        const char c = *p++;
++        unsigned nibble;
++        if (c >= '0' && c <= '9') nibble = c - '0';
++        else if (c >= 'A' && c <= 'F') nibble = c - 'A' + 10;
++        else if (c >= 'a' && c <= 'f') nibble = c - 'a' + 10;
++        else return 0;
++        *value = (*value << 4) | nibble;
+     }
++    *input = p;
++    return 1;
++}
+ 
+-    //Assign the parts to mupenCode
+-    for (cursor=0;2*cursor+1<partCount;cursor++){
+-        mupenCode[cursor].address=codeParts[2*cursor];
+-        mupenCode[cursor].value=codeParts[2*cursor+1];
++void retro_cheat_set(unsigned index, bool enabled, const char* text)
++{
++    char name[32];
++    snprintf(name, sizeof(name), "cheat_%u", index);
++    if (!enabled) {
++        cheat_update_frontend(&g_cheat_ctx, &g_dev.r4300, name, NULL, 0);
++        return;
+     }
+ 
+-    //Assign to mupenCode
+-    cheat_add_new(&g_cheat_ctx, name, mupenCode, partCount / 2);
+-    cheat_set_enabled(&g_cheat_ctx, name, enabled);
++    m64p_cheat_code codes[128];
++    unsigned count = 0;
++    if (!text) return;
++    while (*text) {
++        uint32_t value;
++        if (count == sizeof(codes) / sizeof(codes[0]) ||
++            !gameshark_word(&text, 8, &codes[count].address) ||
++            !gameshark_word(&text, 4, &value))
++            return;
++        codes[count++].value = value;
++        text += strspn(text, "+ \t\r\n");
++    }
++    if (!count) return;
++    cheat_update_frontend(&g_cheat_ctx, &g_dev.r4300, name, codes, count);
+ }
+ 
+ void retro_return(void)
+diff --git a/mupen64plus-core/src/main/cheat.c b/mupen64plus-core/src/main/cheat.c
+index eb41b78..72781a7 100644
+--- a/mupen64plus-core/src/main/cheat.c
++++ b/mupen64plus-core/src/main/cheat.c
+@@ -103,6 +103,10 @@ static int address_equal_to_16bit(struct r4300_core* r4300, uint32_t address, ui
+  */
+ static int execute_cheat(struct r4300_core* r4300, uint32_t address, uint32_t value, uint32_t* old_value)
+ {
++    /* GameShark's address field is wider than the installed RDRAM. */
++    const uint32_t offset = address & 0xFFFFFF;
++    if (offset >= r4300->rdram->dram_size || ((address & 0x01000000) && (offset & 1)))
++        return 0;
+     switch (address & 0xFF000000)
+     {
+     case 0x80000000:
+@@ -149,6 +153,24 @@ static int execute_cheat(struct r4300_core* r4300, uint32_t address, uint32_t va
+     }
+ }
+ 
++/* Only native writes with a captured original value can be undone. A game
++ * may have changed the location since the last VI. Keep that newer value. */
++static void restore_cheat(struct r4300_core* r4300, cheat_t* cheat)
++{
++    struct list_head* item;
++    for (item = cheat->cheat_codes.prev; item != &cheat->cheat_codes; item = item->prev) {
++        cheat_code_t* code = list_entry(item, cheat_code_t, list);
++        if (code->old_value == CHEAT_CODE_MAGIC_VALUE)
++            continue;
++        const int halfword = (code->address & 0x01000000) != 0;
++        if ((code->address & 0xffffff) < r4300->rdram->dram_size &&
++            (halfword ? read_address_16bit(r4300, code->address) == (uint16_t)code->value :
++                        read_address_8bit(r4300, code->address) == (uint8_t)code->value))
++            execute_cheat(r4300, code->address, code->old_value, NULL);
++        code->old_value = CHEAT_CODE_MAGIC_VALUE;
++    }
++}
++
+ static cheat_t *find_or_create_cheat(struct cheat_ctx* ctx, const char *name)
+ {
+     cheat_t *cheat;
+@@ -213,6 +235,13 @@ void cheat_apply_cheats(struct cheat_ctx* ctx, struct r4300_core* r4300, int ent
+         return;
+ 
+     list_for_each_entry_t(cheat, &ctx->active_cheats, cheat_t, list) {
++        /* A console reset starts a new game boot with new RAM. Keep the slot
++         * enabled, but capture its original values from this boot. */
++        if (entry == ENTRY_BOOT) {
++            cheat->was_enabled = 0;
++            list_for_each_entry_t(code, &cheat->cheat_codes, cheat_code_t, list)
++                code->old_value = CHEAT_CODE_MAGIC_VALUE;
++        }
+         if (cheat->enabled)
+         {
+             cheat->was_enabled = 1;
+@@ -290,14 +319,7 @@ void cheat_apply_cheats(struct cheat_ctx* ctx, struct r4300_core* r4300, int ent
+             switch(entry)
+             {
+             case ENTRY_VI:
+-                list_for_each_entry_t(code, &cheat->cheat_codes, cheat_code_t, list) {
+-                    /* set memory back to old value and clear saved copy of old value */
+-                    if(code->old_value != CHEAT_CODE_MAGIC_VALUE)
+-                    {
+-                        execute_cheat(r4300, code->address, code->old_value, NULL);
+-                        code->old_value = CHEAT_CODE_MAGIC_VALUE;
+-                    }
+-                }
++                restore_cheat(r4300, cheat);
+                 break;
+             default:
+                 break;
+@@ -307,24 +329,58 @@ void cheat_apply_cheats(struct cheat_ctx* ctx, struct r4300_core* r4300, int ent
+ }
+ 
+ 
+-void cheat_delete_all(struct cheat_ctx* ctx)
++static void delete_cheat(cheat_t* cheat)
+ {
+-    cheat_t *cheat, *safe_cheat;
+-    cheat_code_t *code, *safe_code;
++    cheat_code_t *code, *next;
++    list_for_each_entry_safe_t(code, next, &cheat->cheat_codes, cheat_code_t, list) {
++        list_del(&code->list);
++        free(code);
++    }
++    list_del(&cheat->list);
++    free(cheat->name);
++    free(cheat);
++}
+ 
+-    if (list_empty(&ctx->active_cheats))
++/* Roll back the old frontend writes in reverse order when changing a slot.
++ * Remaining slots capture their inputs again on the next VI. A replacement
++ * keeps its place in the list, including when two cheats affect the same byte.
++ * ROM compatibility hacks are managed separately by the core. */
++void cheat_update_frontend(struct cheat_ctx* ctx, struct r4300_core* r4300, const char* name,
++                           m64p_cheat_code* codes, int count)
++{
++    cheat_t* cheat;
++    int unwind = name == NULL;
++    if (!ctx->active_cheats.next)
+         return;
+-
+-    list_for_each_entry_safe_t(cheat, safe_cheat, &ctx->active_cheats, cheat_t, list) {
+-        free(cheat->name);
+-
+-        list_for_each_entry_safe_t(code, safe_code, &cheat->cheat_codes, cheat_code_t, list) {
+-            list_del(&code->list);
+-            free(code);
++    if (name) {
++        list_for_each_entry_t(cheat, &ctx->active_cheats, cheat_t, list) {
++            if (!strcmp(cheat->name, name)) {
++                unwind = 1;
++                break;
++            }
++        }
++    }
++    if (unwind) {
++        struct list_head* item = ctx->active_cheats.prev;
++        while (item != &ctx->active_cheats) {
++            cheat = list_entry(item, cheat_t, list);
++            item = item->prev;
++            if (strncmp(cheat->name, "cheat_", 6))
++                continue;
++            restore_cheat(r4300, cheat);
++            if (!codes && (!name || !strcmp(cheat->name, name)))
++                delete_cheat(cheat);
+         }
+-        list_del(&cheat->list);
+-        free(cheat);
+     }
++    if (codes)
++        cheat_add_new(ctx, name, codes, count);
++}
++
++void cheat_delete_all(struct cheat_ctx* ctx)
++{
++    cheat_t *cheat, *next;
++    list_for_each_entry_safe_t(cheat, next, &ctx->active_cheats, cheat_t, list)
++        delete_cheat(cheat);
+ }
+ 
+ int cheat_set_enabled(struct cheat_ctx* ctx, const char* name, int enabled)
+diff --git a/mupen64plus-core/src/main/cheat.h b/mupen64plus-core/src/main/cheat.h
+index 2023577..8f27816 100644
+--- a/mupen64plus-core/src/main/cheat.h
++++ b/mupen64plus-core/src/main/cheat.h
+@@ -46,6 +46,8 @@ void cheat_init(struct cheat_ctx* ctx);
+ void cheat_uninit(struct cheat_ctx* ctx);
+ int cheat_add_new(struct cheat_ctx* ctx, const char* name, m64p_cheat_code* code_list, int num_codes);
+ int cheat_set_enabled(struct cheat_ctx* ctx, const char* name, int enabled);
++void cheat_update_frontend(struct cheat_ctx* ctx, struct r4300_core* r4300, const char* name,
++                           m64p_cheat_code* codes, int count);
+ void cheat_delete_all(struct cheat_ctx* ctx);
+ int cheat_add_hacks(struct cheat_ctx* ctx, const char* rom_cheats);
+ 

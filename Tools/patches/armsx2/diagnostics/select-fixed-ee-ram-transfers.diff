@@ -1,0 +1,27 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 57dccb0..5fe1c1b 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -527,7 +527,11 @@ void Host::OnGameChanged(const std::string& title, const std::string& elf_overri
+ {
+ 	const bool tested_disc = disc_serial == "SCUS-97399";
+ 	NoJITImprovements::SetWordFetchGameEnabled(tested_disc);
+-	NoJITImprovements::SetTransferRuns(false);
++	const char* transfer = std::getenv("TEXEL_FIXED_TRANSFER_RUNS");
++	const bool useTransfers = tested_disc && transfer && std::strcmp(transfer, "grouped") == 0;
++	NoJITImprovements::SetTransferRuns(useTransfers);
++	if (tested_disc && transfer)
++		std::fprintf(stderr, "texel-transfer-fixed grouped=%u\n", static_cast<unsigned>(useTransfers));
+ 	EECountedLoop::SetGameEnabled(tested_disc);
+ 	IopIdleLoop::SetGameEnabled(tested_disc);
+ #if defined(__aarch64__)
+@@ -2284,6 +2288,9 @@ namespace TexelCombatInput
+ 		constexpr bool order[8] = {false,true,true,false,true,false,false,true};
+ 		static const bool reverse = std::getenv("TEXEL_REVERSE_FIELD_ORDER") != nullptr;
+ 		candidate = order[window % 8] != reverse;
++		static const char* fixed = std::getenv("TEXEL_FIXED_TRANSFER_RUNS");
++		if (fixed)
++			candidate = std::strcmp(fixed, "grouped") == 0;
+ 		NoJITImprovements::SetTransferRuns(candidate);
+ 	}
+ 

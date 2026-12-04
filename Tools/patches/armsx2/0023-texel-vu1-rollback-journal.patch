@@ -1,0 +1,164 @@
+diff --git a/pcsx2/VU1Pipeline.inl b/pcsx2/VU1Pipeline.inl
+index 6bd1775..cbf7fa1 100644
+--- a/pcsx2/VU1Pipeline.inl
++++ b/pcsx2/VU1Pipeline.inl
+@@ -520,6 +520,77 @@ namespace VU1Pipeline
+ 		if (op.bits & SetDiv)
+ 			st.s[op.sw] = MergeDiv(st.s[(op.bits & SetStatus) ? op.sw : op.sl], st.div);
+ 	}
++	// Texel: undo for speculative (unbounded) runs. Instead of copying all 16 KB of VU1 memory before every
++	// such program, keep the old contents of each quadword the program's stores are about to overwrite, the
++	// first time each one is written. TEXEL_VU1_ROLLBACK=full restores the full copy.
++	struct MemJournal
++	{
++		bool on = false;
++		u64 saved[VU1_MEMSIZE / 16 / 64];
++		alignas(16) u8 old[VU1_MEMSIZE];
++		__fi void Note(u32 qw)
++		{
++			qw &= VU1_MEMSIZE / 16 - 1;
++			const u64 bit = 1ull << (qw & 63);
++			u64& word = saved[qw >> 6];
++			if (word & bit)
++				return;
++			word |= bit;
++			std::memcpy(old + qw * 16, VU1.Mem + qw * 16, 16);
++		}
++		void Begin()
++		{
++			std::memset(saved, 0, sizeof(saved));
++			on = true;
++		}
++		void Restore()
++		{
++			for (u32 i = 0; i < std::size(saved); ++i)
++			{
++				for (u64 word = saved[i]; word; word &= word - 1)
++				{
++					const u32 qw = i * 64 + static_cast<u32>(__builtin_ctzll(word));
++					std::memcpy(VU1.Mem + qw * 16, old + qw * 16, 16);
++				}
++			}
++			on = false;
++		}
++	};
++	static MemJournal journal;
++	static bool FullRollback()
++	{
++		static const bool full = [] {
++			const char* value = std::getenv("TEXEL_VU1_ROLLBACK");
++			return value && std::strcmp(value, "full") == 0;
++		}();
++		return full;
++	}
++	// TEXEL_VU1_ROLLBACK=audit: also take the full copy, and after each speculative program that completes,
++	// undo it through the journal, compare with the copy, and redo it.
++	static bool AuditRollback()
++	{
++		static const bool audit = [] {
++			const char* value = std::getenv("TEXEL_VU1_ROLLBACK");
++			return value && std::strcmp(value, "audit") == 0;
++		}();
++		return audit;
++	}
++	// The quadword a store executed through its interpreter handler writes, read from the same registers the
++	// handler reads (VUops.cpp: _vuSQ, _vuSQD, _vuSQI, _vuISW, _vuISWR).
++	static __fi void JournalStore(LOp kind, u32 code)
++	{
++		const u32 is = (code >> 11) & 0x1f, it = (code >> 16) & 0x1f;
++		const s32 imm = (code & 0x400) ? static_cast<s32>(code & 0x3ff) - 0x400 : static_cast<s32>(code & 0x3ff);
++		switch (kind)
++		{
++			case LOp::SQ: journal.Note(static_cast<u32>(imm + VU1.VI[it].SS[0])); break;
++			case LOp::SQD: journal.Note(static_cast<u32>(VU1.VI[it].US[0]) - 1); break;
++			case LOp::SQI: journal.Note(VU1.VI[it].US[0]); break;
++			case LOp::ISW: journal.Note(static_cast<u32>(imm + VU1.VI[is].SS[0])); break;
++			case LOp::ISWR: journal.Note(VU1.VI[is].US[0]); break;
++			default: break;
++		}
++	}
+ 	static __fi void Lower(const Op& op, State& st, u32 pc)
+ 	{
+ 		const auto k = (LOp)op.lop;
+@@ -575,6 +646,8 @@ namespace VU1Pipeline
+ 		if (op.bits & NoLowerVF)
+ 			original = VU1.VF[op.vfWrite];
+ 		VU1.code = op.lc;
++		if (journal.on) [[unlikely]]
++			JournalStore(k, op.lc);
+ 		op.lower();
+ 		if (op.bits & NoLowerVF)
+ 			VU1.VF[op.vfWrite] = original;
+@@ -803,6 +876,8 @@ namespace VU1Pipeline
+ 		else if constexpr (K == LowerKernel::RawCall)
+ 		{
+ 			VU1.code = op.lc;
++			if (journal.on) [[unlikely]]
++				JournalStore(static_cast<LOp>(op.lop), op.lc);
+ 			op.lower();
+ 		}
+ 		else if constexpr (K == LowerKernel::Always)
+@@ -829,7 +904,11 @@ namespace VU1Pipeline
+ 			if constexpr (K == LowerKernel::Load)
+ 				WriteMasked(op.lowerDest, ReadVector(address), op.lmask);
+ 			else
++			{
++				if (journal.on) [[unlikely]]
++					journal.Note(base + op.offset);
+ 				WriteMasked(address, ReadVector(op.lowerSource), op.lmask);
++			}
+ 		}
+ 	}
+ 	template <UpperKernel U, LowerKernel L>
+@@ -1029,12 +1108,40 @@ namespace VU1Pipeline
+ 		void Save()
+ 		{
+ 			regs = VU1;
+-			std::memcpy(memory.data(), VU1.Mem, memory.size());
++			if (FullRollback() || AuditRollback())
++				std::memcpy(memory.data(), VU1.Mem, memory.size());
++			if (!FullRollback())
++				journal.Begin();
++		}
++		void Audit()
++		{
++			static u64 checked, mismatched, quadwords;
++			alignas(16) static u8 after[VU1_MEMSIZE];
++			std::memcpy(after, VU1.Mem, sizeof(after));
++			for (u64 word : journal.saved)
++				quadwords += __builtin_popcountll(word);
++			journal.Restore();
++			const bool same = !std::memcmp(VU1.Mem, memory.data(), memory.size());
++			std::memcpy(VU1.Mem, after, sizeof(after));
++			++checked;
++			mismatched += !same;
++			if (!same || (checked & 0x3ffff) == 0)
++				std::fprintf(stderr, "texel-vu1-journal-audit checked=%llu mismatched=%llu avg_quadwords=%.1f\n",
++					(unsigned long long)checked, (unsigned long long)mismatched, checked ? double(quadwords) / checked : 0.0);
+ 		}
+ 		void Restore()
+ 		{
+ 			VU1 = regs;
+-			std::memcpy(VU1.Mem, memory.data(), memory.size());
++			if (FullRollback())
++				std::memcpy(VU1.Mem, memory.data(), memory.size());
++			else
++				journal.Restore();
++		}
++		void Keep()
++		{
++			if (AuditRollback() && journal.on)
++				Audit();
++			journal.on = false;
+ 		}
+ 	};
+ 	// The GS consumes the MTVU packet after FinishGSPacketMTVU. SIGNAL, FINISH
+@@ -1224,6 +1331,8 @@ namespace VU1Pipeline
+ 						return false;
+ 					}
+ 				}
++				if (!bounded)
++					undo.Keep();
+ 				VU1Fast::EndProgram(VU1);
+ 				return true;
+ 			}

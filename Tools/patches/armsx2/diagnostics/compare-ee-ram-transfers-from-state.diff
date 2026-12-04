@@ -1,0 +1,12 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 5668edb..877f014 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -2359,6 +2359,7 @@ namespace InterpreterComparison
+ 	}
+ 	static void Select(bool candidate)
+ 	{
++		if (std::getenv("TEXEL_COMPARE_TRANSFER_RUNS")) { NoJITImprovements::SetTransferRuns(candidate); return; }
+ 		if (CompareIOP())
+ 			IopIdleLoop::SetGameEnabled(candidate);
+ 		else if (CompareEE())

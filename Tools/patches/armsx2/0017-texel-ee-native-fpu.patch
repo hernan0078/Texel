@@ -1,0 +1,232 @@
+diff --git a/pcsx2/FPU.cpp b/pcsx2/FPU.cpp
+index 27d5b74..14248a8 100644
+--- a/pcsx2/FPU.cpp
++++ b/pcsx2/FPU.cpp
+@@ -10,6 +10,7 @@
+ #include "common/FPControl.h"
+ 
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <iterator>
+ 
+@@ -318,6 +319,45 @@ bool checkDivideByZero(u32& xReg, u32 yDivisorReg, u32 zDividendReg, u32 cFlagsT
+       intDoBranch( _BranchTarget_ );            \
+    } else cpuRegs.pc += 4;
+ 
++/*	Texel 0017: native single-precision arithmetic for the main CPU's FPU, the way upstream PCSX2's interpreter
++	and recompilers compute it. Operands are folded like the recompiler's clamp (exponent 0 is a signed zero,
++	exponent 255 is +/-FLT_MAX, since the EE has no denormals, infinities or NaNs), the operation runs in hardware
++	and is rounded to nearest, and the result is saturated or flushed the same way. The O/U flags still come from
++	raiseOrClearOU(). It skips this file's bit-exact model of the EE's truncating adder and multiplier, which cost
++	about 6% of the CPU thread in God of War's fight on an iPhone 18 Pro. TEXEL_EE_FPU=exact restores the model. */
++static bool eeNativeFpu()
++{
++	static const bool native = [] {
++		const char* value = std::getenv("TEXEL_EE_FPU");
++		return !(value && std::strcmp(value, "exact") == 0);
++	}();
++	return native;
++}
++
++static __fi double eeNativeIn(u32 bits)
++{
++	const u32 exponent = bits & 0x7F800000u;
++	if (exponent == 0)
++		return (bits & 0x80000000u) ? -0.0 : 0.0;
++	if (exponent == 0x7F800000u)
++		bits = (bits & 0x80000000u) | posFmax;
++	float value;
++	std::memcpy(&value, &bits, sizeof(value));
++	return value;
++}
++
++static __fi u32 eeNativeOut(double result)
++{
++	if (std::fabs(result) > 3.4028234663852886e38) // beyond FLT_MAX: saturate instead of rounding to infinity
++		return (std::signbit(result) ? 0x80000000u : 0u) | posFmax;
++	const float value = static_cast<float>(result);
++	u32 bits;
++	std::memcpy(&bits, &value, sizeof(bits));
++	if ((bits & 0x7F800000u) == 0) // denormal: flush to signed zero
++		bits &= 0x80000000u;
++	return bits;
++}
++
+ namespace R5900 {
+ namespace Interpreter {
+ namespace OpcodeImpl {
+@@ -821,12 +861,26 @@ void ABS_S() {
+ 	write.
+ */
+ void ADD_S() {
++	if (eeNativeFpu())
++	{
++		const double sum = eeNativeIn( _FsValUl_ ) + eeNativeIn( _FtValUl_ );
++		_SetFdVal_( eeNativeOut( sum ) );
++		raiseOrClearOU( sum );
++		return;
++	}
+ 	const double sum = eeGuardedSum( _FsValUl_, _FtValUl_, false );
+ 	_SetFdVal_( eeRoundToSingle( sum, true ) );
+ 	raiseOrClearOU( sum );
+ }
+ 
+ void ADDA_S() {
++	if (eeNativeFpu())
++	{
++		const double sum = eeNativeIn( _FsValUl_ ) + eeNativeIn( _FtValUl_ );
++		_SetFAVal_( eeNativeOut( sum ) );
++		raiseOrClearOU( sum );
++		return;
++	}
+ 	const double sum = eeGuardedSum( _FsValUl_, _FtValUl_, false );
+ 	_SetFAVal_( eeRoundToSingle( sum, true ) );
+ 	raiseOrClearOU( sum );
+@@ -902,7 +956,7 @@ void DIV_S() {
+ 		_SetFdVal_( saturated );
+ 		return;
+ 	}
+-	_SetFdVal_( eeDivide( _FsValUl_, _FtValUl_ ) );
++	_SetFdVal_( eeNativeFpu() ? eeNativeOut( eeNativeIn( _FsValUl_ ) / eeNativeIn( _FtValUl_ ) ) : eeDivide( _FsValUl_, _FtValUl_ ) );
+ }
+ 
+ /*	The EE multiplier's one-ULP deficit.
+@@ -1106,6 +1160,20 @@ static u32 eeMulAccumulate(u32 fs, u32 ft, u32 accbits, bool issub, double* sum)
+ }
+ 
+ void MADD_S() {
++	if (eeNativeFpu())
++	{
++		const double product = eeNativeIn( _FsValUl_ ) * eeNativeIn( _FtValUl_ );
++		raiseOrClearOU( product );
++		if (madAccumulandOverflowed( product ))
++		{
++			_SetFdVal_( eeNativeOut( product ) ^ (0u) );
++			return;
++		}
++		const double sum = eeNativeIn( _FAValUl_ ) + eeNativeIn( eeNativeOut( product ) );
++		_SetFdVal_( eeNativeOut( sum ) );
++		raiseOrClearOU( sum );
++		return;
++	}
+ 	const double product = eeToDouble( _FsValUl_ ) * eeToDouble( _FtValUl_ );
+ 	double sum = 0.0;
+ 	_SetFdVal_( eeMulAccumulate( _FsValUl_, _FtValUl_, _FAValUl_, false, &sum ) );
+@@ -1115,6 +1183,20 @@ void MADD_S() {
+ }
+ 
+ void MADDA_S() {
++	if (eeNativeFpu())
++	{
++		const double product = eeNativeIn( _FsValUl_ ) * eeNativeIn( _FtValUl_ );
++		raiseOrClearOU( product );
++		if (madAccumulandOverflowed( product ))
++		{
++			_SetFAVal_( eeNativeOut( product ) ^ (0u) );
++			return;
++		}
++		const double sum = eeNativeIn( _FAValUl_ ) + eeNativeIn( eeNativeOut( product ) );
++		_SetFAVal_( eeNativeOut( sum ) );
++		raiseOrClearOU( sum );
++		return;
++	}
+ 	const double product = eeToDouble( _FsValUl_ ) * eeToDouble( _FtValUl_ );
+ 	double sum = 0.0;
+ 	_SetFAVal_( eeMulAccumulate( _FsValUl_, _FtValUl_, _FAValUl_, false, &sum ) );
+@@ -1143,6 +1225,20 @@ void MOV_S() {
+ }
+ 
+ void MSUB_S() {
++	if (eeNativeFpu())
++	{
++		const double product = eeNativeIn( _FsValUl_ ) * eeNativeIn( _FtValUl_ );
++		raiseOrClearOU( product );
++		if (madAccumulandOverflowed( product ))
++		{
++			_SetFdVal_( eeNativeOut( product ) ^ (0x80000000u) );
++			return;
++		}
++		const double sum = eeNativeIn( _FAValUl_ ) - eeNativeIn( eeNativeOut( product ) );
++		_SetFdVal_( eeNativeOut( sum ) );
++		raiseOrClearOU( sum );
++		return;
++	}
+ 	const double product = eeToDouble( _FsValUl_ ) * eeToDouble( _FtValUl_ );
+ 	double sum = 0.0;
+ 	_SetFdVal_( eeMulAccumulate( _FsValUl_, _FtValUl_, _FAValUl_, true, &sum ) );
+@@ -1152,6 +1248,20 @@ void MSUB_S() {
+ }
+ 
+ void MSUBA_S() {
++	if (eeNativeFpu())
++	{
++		const double product = eeNativeIn( _FsValUl_ ) * eeNativeIn( _FtValUl_ );
++		raiseOrClearOU( product );
++		if (madAccumulandOverflowed( product ))
++		{
++			_SetFAVal_( eeNativeOut( product ) ^ (0x80000000u) );
++			return;
++		}
++		const double sum = eeNativeIn( _FAValUl_ ) - eeNativeIn( eeNativeOut( product ) );
++		_SetFAVal_( eeNativeOut( sum ) );
++		raiseOrClearOU( sum );
++		return;
++	}
+ 	const double product = eeToDouble( _FsValUl_ ) * eeToDouble( _FtValUl_ );
+ 	double sum = 0.0;
+ 	_SetFAVal_( eeMulAccumulate( _FsValUl_, _FtValUl_, _FAValUl_, true, &sum ) );
+@@ -1173,12 +1283,26 @@ void MTC1() {
+ 	is a magnitude test on the exact result and a one-ULP move cannot change it.
+ */
+ void MUL_S() {
++	if (eeNativeFpu())
++	{
++		const double product = eeNativeIn( _FsValUl_ ) * eeNativeIn( _FtValUl_ );
++		_SetFdVal_( eeNativeOut( product ) );
++		raiseOrClearOU( product );
++		return;
++	}
+ 	const double exact = eeToDouble( _FsValUl_ ) * eeToDouble( _FtValUl_ );
+ 	_SetFdVal_( eeMulRound( _FsValUl_, _FtValUl_, exact ) );
+ 	raiseOrClearOU( exact );
+ }
+ 
+ void MULA_S() {
++	if (eeNativeFpu())
++	{
++		const double product = eeNativeIn( _FsValUl_ ) * eeNativeIn( _FtValUl_ );
++		_SetFAVal_( eeNativeOut( product ) );
++		raiseOrClearOU( product );
++		return;
++	}
+ 	const double exact = eeToDouble( _FsValUl_ ) * eeToDouble( _FtValUl_ );
+ 	_SetFAVal_( eeMulRound( _FsValUl_, _FtValUl_, exact ) );
+ 	raiseOrClearOU( exact );
+@@ -1250,12 +1374,26 @@ void SQRT_S() {
+ }
+ 
+ void SUB_S() {
++	if (eeNativeFpu())
++	{
++		const double sum = eeNativeIn( _FsValUl_ ) - eeNativeIn( _FtValUl_ );
++		_SetFdVal_( eeNativeOut( sum ) );
++		raiseOrClearOU( sum );
++		return;
++	}
+ 	const double sum = eeGuardedSum( _FsValUl_, _FtValUl_, true );
+ 	_SetFdVal_( eeRoundToSingle( sum, true ) );
+ 	raiseOrClearOU( sum );
+ }
+ 
+ void SUBA_S() {
++	if (eeNativeFpu())
++	{
++		const double sum = eeNativeIn( _FsValUl_ ) - eeNativeIn( _FtValUl_ );
++		_SetFAVal_( eeNativeOut( sum ) );
++		raiseOrClearOU( sum );
++		return;
++	}
+ 	const double sum = eeGuardedSum( _FsValUl_, _FtValUl_, true );
+ 	_SetFAVal_( eeRoundToSingle( sum, true ) );
+ 	raiseOrClearOU( sum );

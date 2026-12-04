@@ -1,0 +1,27 @@
+diff --git a/src/core/core.cpp b/src/core/core.cpp
+index f55b92a..1241206 100644
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -648,6 +648,22 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
+         }
+     }
+     running_core = cpu_cores[0].get();
++    // Texel: say which CPU backend was built, so a no-JIT configuration can be confirmed from the log.
++#if CITRA_ARCH(x86_64) || CITRA_ARCH(arm64)
++    const bool texel_jit_compiled_in = true;
++#else
++    const bool texel_jit_compiled_in = false;
++#endif
++#ifdef HAVE_FASTINTERP
++    const bool texel_fastinterp = !Settings::values.use_cpu_jit && Settings::values.use_fastinterp;
++#else
++    const bool texel_fastinterp = false;
++#endif
++    LOG_INFO(Core, "CPU backend: {} ({} cores, use_cpu_jit={}, Dynarmic compiled in: {})",
++             Settings::values.use_cpu_jit && texel_jit_compiled_in
++                 ? "Dynarmic JIT"
++                 : (texel_fastinterp ? "FastInterp interpreter" : "DynCom interpreter"),
++             num_cores, Settings::values.use_cpu_jit.GetValue(), texel_jit_compiled_in);
+ 
+     kernel->SetCPUs(cpu_cores);
+     kernel->SetRunningCPU(cpu_cores[0].get());

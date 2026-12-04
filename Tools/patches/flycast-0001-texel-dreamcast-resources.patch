@@ -1,0 +1,108 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index fee2357..bed1bc9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -222,6 +222,10 @@ elseif(LIBRETRO)
+ 		find_library(FOUNDATION Foundation)
+ 		target_link_libraries(${PROJECT_NAME} PRIVATE ${FOUNDATION})
+ 	endif()
++	if(IOS)
++		target_compile_definitions(${PROJECT_NAME} PRIVATE IOS)
++		target_link_libraries(${PROJECT_NAME} PRIVATE "-framework OpenGLES")
++	endif()
+ 	if(ANDROID OR USE_GLES)
+ 		target_compile_definitions(${PROJECT_NAME} PRIVATE GLES GLES3 HAVE_OPENGLES HAVE_OPENGLES3 HAVE_OIT)
+ 		if(ANDROID)
+diff --git a/core/hw/naomi/naomi_roms.cpp b/core/hw/naomi/naomi_roms.cpp
+index 84f00d3..a0e6f55 100644
+--- a/core/hw/naomi/naomi_roms.cpp
++++ b/core/hw/naomi/naomi_roms.cpp
+@@ -21,6 +21,10 @@
+     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
+  */
+ #include "naomi_roms.h"
++#ifdef TEXEL_DREAMCAST_ONLY
++const BIOS_t BIOS[] = {{}};
++const Game Games[] = {{}};
++#else
+ #include "naomi_roms_eeprom.h"
+ #include "naomi_roms_input.h"
+ 
+@@ -8515,3 +8519,5 @@ const Game Games[] =
+ 		nullptr
+ 	}
+ };
++
++#endif
+diff --git a/core/reios/reios.cpp b/core/reios/reios.cpp
+index 0ecde79..2d1ff04 100644
+--- a/core/reios/reios.cpp
++++ b/core/reios/reios.cpp
+@@ -761,7 +761,8 @@ void reios_reset(u8* rom)
+ 	memset(pFont, 0, 536496);
+ 	size_t size;
+ 	std::unique_ptr<u8[]> fontData = resource::load("fonts/biosfont.bin", size);
+-	memcpy(pFont, fontData.get(), size);
++	if (fontData && size <= 536496)
++		memcpy(pFont, fontData.get(), size);
+ 
+ 	gdrom_hle_reset();
+ }
+diff --git a/resources/resources.cmake b/resources/resources.cmake
+index 9bf4830..7bfdc00 100644
+--- a/resources/resources.cmake
++++ b/resources/resources.cmake
+@@ -1,51 +1,7 @@
+ cmrc_add_resource_library(flycast-resources ALIAS flycast::res NAMESPACE flycast)
+ 
+-cmrc_add_resources(flycast-resources
+-        WHENCE resources
+-        resources/flash/alienfnt.nvmem.zip	# network settings
+-        resources/flash/gunsur2.nvmem.zip
+-        resources/flash/mazan.nvmem.zip		# free play, calibrated
+-        resources/flash/otrigger.nvmem.zip
+-        resources/flash/wldkicks.nvmem.zip	# free play
+-        resources/flash/wldkicksj.nvmem.zip	# free play
+-        resources/flash/wldkicksu.nvmem.zip	# free play
+-        resources/flash/f355.nvmem.zip		# printer on
+-        resources/flash/f355twin.nvmem.zip	# printer on
+-        resources/flash/f355twn2.nvmem.zip	# printer on
+-        resources/flash/dirtypig.nvmem.zip	# 4 players
+-        resources/flash/dirtypig.nvmem2.zip
+-        resources/flash/vf4.nvmem.zip		# card all day, stage select
+-        resources/flash/vf4evob.nvmem.zip	# card all day, stage select
+-        resources/flash/vf4tuned.nvmem.zip  # card all day, stage select, 45 sec time limit, 3 match
+-        resources/flash/magicpop.nvmem.zip	# debug: comm and all errors disabled
+-        resources/flash/ochaken.nvmem.zip	# debug: comm and all errors disabled
+-        resources/flash/puyomedal.nvmem.zip	# debug: comm and all errors disabled
+-        resources/flash/unomedal.nvmem.zip	# debug: comm and all errors disabled
+-        resources/flash/westdrmg.nvmem.zip	# debug: comm and all errors disabled
+-        resources/flash/smarinef.nvmem.zip	# standard cabinet
+-        resources/picture/f355_print_template.png)
+-
+-cmrc_add_resources(flycast-resources
+-        fonts/printer_ascii8x16.bin.zip
+-        fonts/printer_ascii12x24.bin.zip
+-        fonts/printer_kanji16x16.bin.zip
+-        fonts/printer_kanji24x24.bin.zip)
+-
+-if(NOT LIBRETRO)
+-    cmrc_add_resources(flycast-resources
+-            fonts/Roboto-Medium.ttf.zip
+-            fonts/Roboto-Bold.ttf.zip
+-            fonts/fa-solid-900.ttf.zip)
+-    if(ANDROID OR IOS)
+-        cmrc_add_resources(flycast-resources
+-                WHENCE resources
+-                resources/picture/buttons.png
+-                resources/picture/buttons-arcade.png)
+-    endif()
+-endif()
+-
+-cmrc_add_resources(flycast-resources fonts/biosfont.bin.zip)
+-
++# Texel builds the Dreamcast libretro frontend. Arcade cabinet assets and
++# firmware data do not belong in its app bundle.
+ cmrc_add_resources(flycast-resources
+ 	WHENCE resources
+ 	resources/i18n/fr.po

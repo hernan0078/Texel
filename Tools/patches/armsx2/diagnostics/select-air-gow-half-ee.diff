@@ -1,0 +1,57 @@
+diff --git a/pcsx2/VMManager.cpp b/pcsx2/VMManager.cpp
+index de6a07b..ccc803a 100644
+--- a/pcsx2/VMManager.cpp
++++ b/pcsx2/VMManager.cpp
+@@ -109,6 +109,9 @@
+ 
+ #ifdef __APPLE__
+ #include <TargetConditionals.h>
++#if TARGET_OS_IOS && !TARGET_OS_SIMULATOR
++#include <sys/sysctl.h>
++#endif
+ #include "common/Darwin/DarwinMisc.h"
+ #endif
+ 
+@@ -1026,6 +1029,22 @@ void VMManager::WarnAboutUnconfiguredController()
+ #endif
+ }
+ 
++#if defined(__APPLE__) && TARGET_OS_IOS && !TARGET_OS_SIMULATOR
++static bool UseTexelAirFightProfile()
++{
++	static const bool enabled = [] {
++		const char* option = std::getenv("TEXEL_GOW_CPU_PROFILE");
++		if (option && std::strcmp(option, "off") == 0)
++			return false;
++		char model[64] = {};
++		size_t size = sizeof(model);
++		return sysctlbyname("hw.machine", model, &size, nullptr, 0) == 0 &&
++			std::strcmp(model, "iPhone18,4") == 0;
++	}();
++	return enabled;
++}
++#endif
++
+ void VMManager::ApplyGameFixes()
+ {
+ 	// Cleared here rather than where it is set, because the setter only runs when a
+@@ -1080,6 +1099,19 @@ void VMManager::ApplyGameFixes()
+ 	game->applyGameFixes(EmuConfig, EmuConfig.EnableGameFixes, overrides);
+ 	game->applyGSHardwareFixes(EmuConfig.GS, overrides);
+ 
++#if defined(__APPLE__) && TARGET_OS_IOS && !TARGET_OS_SIMULATOR
++	// Select the existing 50% EE rate for the tested disc on the iPhone Air.
++	// The VM timing and GS count every field. Explicit per-game settings take priority.
++	if (s_disc_serial == "SCUS-97399" && !EmuConfig.Cpu.Recompiler.EnableEE &&
++		EmuConfig.EnableGameFixes && EmuConfig.Speedhacks.EECycleRate == 0 &&
++		EmuConfig.Speedhacks.EECycleSkip == 0 && !EmuConfig.GameDBSetEECycleRate &&
++		!overrides.Has(SpeedHack::EECycleRate) && UseTexelAirFightProfile())
++	{
++		EmuConfig.Speedhacks.EECycleRate = -3;
++		EmuConfig.GameDBSetEECycleRate = true;
++	}
++#endif
++
+ 	// Re-remove upscaling fixes, make sure they don't apply at native res.
+ 	// We do this in LoadCoreSettings(), but game fixes get applied afterwards because of the unsafe warning.
+ 	EmuConfig.GS.MaskUpscalingHacks();

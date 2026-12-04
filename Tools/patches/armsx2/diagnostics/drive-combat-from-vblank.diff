@@ -1,0 +1,128 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index fd36301..ae84d89 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -2156,8 +2156,93 @@ RETRO_API bool retro_load_game_special(unsigned game_type, const struct retro_ga
+ 	return false;
+ }
+ 
++// Optional deterministic input for comparing extended runs from the owner's combat slot.
++// Both controller updates and the elapsed-field counter run on the EE thread.
++namespace TexelCombatInput
++{
++	static bool Enabled()
++	{
++		static const bool enabled = [] {
++			const char* value = std::getenv("TEXEL_COMBAT_INPUT");
++			return value && std::strcmp(value, "1") == 0;
++		}();
++		return enabled;
++	}
++	static std::atomic_bool active{false};
++	static u32 field = 0, previousButtons = ~0u;
++	static int previousDirection = 2;
++	using Clock = std::chrono::steady_clock;
++	static Clock::time_point start, lastWindow;
++
++	static void Start()
++	{
++		active.store(false, std::memory_order_release);
++		if (!Enabled() || VMManager::GetDiscSerial() != "SCUS-97399")
++			return;
++		field = 0;
++		previousButtons = ~0u;
++		previousDirection = 2;
++		if (PadBase* pad = Pad::GetPad(0))
++		{
++			using Btn = PadDualshock2::Inputs;
++			for (unsigned button = Btn::PAD_UP; button <= Btn::PAD_R3; ++button)
++				pad->Set(button, 0.0f);
++			for (unsigned axis = Btn::PAD_L_UP; axis <= Btn::PAD_R_LEFT; ++axis)
++				pad->Set(axis, 0.0f);
++		}
++		start = lastWindow = Clock::now();
++		active.store(true, std::memory_order_release);
++		log_cb(RETRO_LOG_INFO, "texel-combat-input started at restore\n");
++	}
++	static void Tick()
++	{
++		if (!active.load(std::memory_order_acquire))
++			return;
++		PadBase* pad = Pad::GetPad(0);
++		if (!pad)
++			return;
++		using Btn = PadDualshock2::Inputs;
++		const u32 phase = field % 360;
++		u32 buttons = phase < 150 ? 1 : 0;
++		if (phase >= 155 && phase < 301 && (phase - 155) % 34 < 10)
++		{
++			const u32 strike = (phase - 155) / 34;
++			buttons |= strike == 2 || strike == 4 ? 4 : 2;
++		}
++		if (buttons != previousButtons)
++		{
++			pad->Set(Btn::PAD_L1, (buttons & 1) ? 1.0f : 0.0f);
++			pad->Set(Btn::PAD_SQUARE, (buttons & 2) ? 1.0f : 0.0f);
++			pad->Set(Btn::PAD_TRIANGLE, (buttons & 4) ? 1.0f : 0.0f);
++			previousButtons = buttons;
++		}
++		const u32 walk = field % 1680;
++		const int direction = field < 4800 ? 0 : walk < 95 ? 1 : (walk >= 780 && walk < 875 ? -1 : 0);
++		if (direction != previousDirection)
++		{
++			pad->Set(Btn::PAD_L_RIGHT, direction > 0 ? 0.7f : 0.0f);
++			pad->Set(Btn::PAD_L_LEFT, direction < 0 ? 0.7f : 0.0f);
++			pad->Set(Btn::PAD_L_UP, direction > 0 ? 0.4f : 0.0f);
++			pad->Set(Btn::PAD_L_DOWN, direction < 0 ? 0.4f : 0.0f);
++			previousDirection = direction;
++		}
++		++field;
++		if (field % 300 == 0)
++		{
++			const auto now = Clock::now();
++			const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - lastWindow).count();
++			const auto total = std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count();
++			log_cb(RETRO_LOG_INFO, "texel-combat-input fields=%u window_ns=%lld total_ns=%lld\n", field,
++				static_cast<long long>(ns), static_cast<long long>(total));
++			lastWindow = now;
++		}
++	}
++}
++void TexelUpdateCombatInput() { TexelCombatInput::Tick(); }
++
+ RETRO_API void retro_unload_game(void)
+ {
++	TexelCombatInput::active.store(false, std::memory_order_release);
+ 	// The frontend replays the last set_image indefinitely (menu background,
+ 	// duped frames) — retract it and wait for the GPU before the VM teardown
+ 	// below destroys the textures it points at.
+@@ -2214,7 +2299,7 @@ RETRO_API void retro_run(void)
+ 
+ 	// M3 input: forward the libretro joypad straight into the DualShock2
+ 	// bind slots (bypasses InputManager entirely).
+-	if (VMManager::HasValidVM())
++	if (!TexelCombatInput::active.load(std::memory_order_acquire) && VMManager::HasValidVM())
+ 	{
+ 		if (PadBase* pad = Pad::GetPad(0))
+ 		{
+@@ -2516,6 +2601,7 @@ RETRO_API bool retro_unserialize(const void* data, size_t size)
+ 			return;
+ 		Error error;
+ 		ok = SaveState_UnzipFromBuffer(zip_data, static_cast<size_t>(zip_size), &error);
++		if (ok) TexelCombatInput::Start();
+ 		if (!ok)
+ 			Console.ErrorFmt("retro_unserialize failed: {}", error.GetDescription());
+ 	}, true);
+diff --git a/pcsx2/Counters.cpp b/pcsx2/Counters.cpp
+index bed05b6..8ad98b5 100644
+--- a/pcsx2/Counters.cpp
++++ b/pcsx2/Counters.cpp
+@@ -509,6 +509,8 @@ static __fi void VSyncStart(u64 sCycle)
+ 	// End-of-frame tasks.
+ 	DoFMVSwitch();
+ 	VMManager::Internal::VSyncOnCPUThread();
++	extern void TexelUpdateCombatInput();
++	TexelUpdateCombatInput();
+ 
+ 	// Don't bother throttling if we're going to pause.
+ 	if (!VMManager::Internal::IsExecutionInterrupted())

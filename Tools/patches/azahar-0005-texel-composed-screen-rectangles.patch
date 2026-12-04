@@ -1,0 +1,46 @@
+diff --git a/src/citra_libretro/citra_libretro.cpp b/src/citra_libretro/citra_libretro.cpp
+index 8c21997..b6b14ba 100644
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -88,6 +88,32 @@ static void detach_cheat(const std::shared_ptr<Cheats::GatewayCheat>& cheat) {
+         engine.RemoveCheat(static_cast<std::size_t>(it - active.begin()));
+ }
+ 
++// Query only between guest frames. Coordinates describe the two actual visible panels in
++// the composed picture, including the core's L3 screen swap, independent of output scaling.
++extern "C" RETRO_API unsigned retro_texel_get_3ds_screen_rects(float* output, unsigned capacity) {
++    if (!output || capacity < 8 || !emu_instance || !emu_instance->game_loaded || !emu_instance->emu_window)
++        return 0;
++    const auto& layout = emu_instance->emu_window->GetFramebufferLayout();
++    if (!layout.width || !layout.height)
++        return 0;
++    unsigned count = 0;
++    const auto append = [&](const Common::Rectangle<u32>& rect) {
++        if (rect.right <= rect.left || rect.bottom <= rect.top ||
++            rect.right > layout.width || rect.bottom > layout.height)
++            return;
++        float* r = output + 4 * count++;
++        r[0] = static_cast<float>(rect.left) / layout.width;
++        r[1] = static_cast<float>(rect.top) / layout.height;
++        r[2] = static_cast<float>(rect.right - rect.left) / layout.width;
++        r[3] = static_cast<float>(rect.bottom - rect.top) / layout.height;
++    };
++    if (layout.top_screen_enabled)
++        append(layout.top_screen);
++    if (layout.bottom_screen_enabled)
++        append(layout.bottom_screen);
++    return count;
++}
++
+ extern "C" RETRO_API uint64_t retro_texel_get_3ds_title_id() {
+     auto& system = Core::System::GetInstance();
+     u64 id{};
+diff --git a/src/citra_libretro/libretro.osx.def b/src/citra_libretro/libretro.osx.def
+index fd8db6c..73378eb 100644
+--- a/src/citra_libretro/libretro.osx.def
++++ b/src/citra_libretro/libretro.osx.def
+@@ -26,3 +26,4 @@ _retro_get_region
+ _retro_get_memory_data
+ _retro_get_memory_size
+ _retro_texel_get_3ds_title_id
++_retro_texel_get_3ds_screen_rects

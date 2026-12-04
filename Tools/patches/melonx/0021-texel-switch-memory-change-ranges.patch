@@ -1,0 +1,77 @@
+diff --git a/src/Ryujinx.Cpu/Interpreter/InterpreterExecutionContext.cs b/src/Ryujinx.Cpu/Interpreter/InterpreterExecutionContext.cs
+index 884dc10..8de100c 100644
+--- a/src/Ryujinx.Cpu/Interpreter/InterpreterExecutionContext.cs
++++ b/src/Ryujinx.Cpu/Interpreter/InterpreterExecutionContext.cs
+@@ -12,12 +12,18 @@ namespace Ryujinx.Cpu.Interpreter
+             nint table, int bits, int leafBits, int cacheMiB, nint owner, delegate* unmanaged<nint, ulong, int, byte> track,
+             delegate* unmanaged<nint, int, ulong> counter, uint windowShift, delegate* unmanaged<nint, nuint, ulong*, nuint*, byte> resolve);
+         [DllImport(Library)] private static extern void nx_cpu_destroy(nint cpu);
+-        [DllImport(Library)] private static extern void nx_cpu_memory_changed();
++        [DllImport(Library)] private static extern void nx_cpu_memory_changed_range(ulong va, ulong size);
++        [DllImport(Library)] private static extern int nx_cpu_tracking_changed(nint cpu);
+         [DllImport(Library)] private static extern void nx_cpu_request_interrupt(nint cpu);
+         private readonly object _cpuLock = new();
+ 
+-        /// <summary>Tells every running guest thread to drop its cached page translations at its next code block.</summary>
+-        internal static void SignalMemoryChanged() => nx_cpu_memory_changed();
++        /// <summary>
++        /// The pages of [va, va + size) were mapped, unmapped or retagged: every running guest thread drops its
++        /// cached translations of those pages at its next code block. Call it after writing the page table and
++        /// before advancing the generation that Execute compares, so a thread that sees the new generation also
++        /// sees this.
++        /// </summary>
++        internal static void SignalMemoryChanged(ulong va, ulong size) => nx_cpu_memory_changed_range(va, size);
+         [DllImport(Library)] private static extern int nx_cpu_run(nint cpu, ulong pc, uint limit, out uint trap, out ulong fault);
+         [DllImport(Library)] private static extern int nx_cpu_reg(nint cpu, int index, void* value, int write);
+         [DllImport(Library)] private static extern int nx_cpu_flush(nint cpu, int code);
+@@ -183,7 +189,7 @@ namespace Ryujinx.Cpu.Interpreter
+                     // process-wide block cache once per change, not once per guest thread (or per new thread).
+                     Check(mapping != nextMapping || code != nextCode
+                         ? nx_cpu_flush_generation(_cpu, nextMapping, nextCode)
+-                        : nx_cpu_flush(_cpu, 0));
++                        : nx_cpu_tracking_changed(_cpu));
+                     (mapping, tracking, code) = (nextMapping, nextTracking, nextCode);
+                 }
+                 bool step = Interlocked.Exchange(ref _step, 0) != 0;
+diff --git a/src/Ryujinx.Cpu/Jit/MemoryManager.cs b/src/Ryujinx.Cpu/Jit/MemoryManager.cs
+index 5f85f4e..c5c9b10 100644
+--- a/src/Ryujinx.Cpu/Jit/MemoryManager.cs
++++ b/src/Ryujinx.Cpu/Jit/MemoryManager.cs
+@@ -135,8 +135,8 @@ namespace Ryujinx.Cpu.Jit
+ 
+             _pages.AddMapping(oVa, size);
+             Tracking.Map(oVa, size);
++            Interpreter.InterpreterExecutionContext.SignalMemoryChanged(oVa, size);
+             Interlocked.Increment(ref _mappingGeneration);
+-            Interpreter.InterpreterExecutionContext.SignalMemoryChanged();
+         }
+ 
+         /// <inheritdoc/>
+@@ -155,6 +155,7 @@ namespace Ryujinx.Cpu.Jit
+             _pages.RemoveMapping(va, size);
+ 
+             ulong remainingSize = size;
++            ulong oVa = va;
+             while (remainingSize != 0)
+             {
+                 ref long entry = ref PageEntry(va / PageSize);
+@@ -163,8 +164,8 @@ namespace Ryujinx.Cpu.Jit
+                 va += PageSize;
+                 remainingSize -= PageSize;
+             }
++            Interpreter.InterpreterExecutionContext.SignalMemoryChanged(oVa, size);
+             Interlocked.Increment(ref _mappingGeneration);
+-            Interpreter.InterpreterExecutionContext.SignalMemoryChanged();
+         }
+ 
+         public override T ReadTracked<T>(ulong va)
+@@ -466,8 +467,8 @@ namespace Ryujinx.Cpu.Jit
+ 
+                     pageStart++;
+                 }
++                Interpreter.InterpreterExecutionContext.SignalMemoryChanged(va, (ulong)pages * PageSize);
+                 Interlocked.Increment(ref _trackingGeneration);
+-                Interpreter.InterpreterExecutionContext.SignalMemoryChanged();
+             }
+             else
+             {

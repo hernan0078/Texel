@@ -1,0 +1,7 @@
+// Public OAuth registrations for app.texel.emulator. Local overrides also apply to archives.
+TEXEL_GOOGLE_CLIENT_PREFIX = unconfigured
+TEXEL_DROPBOX_APP_KEY = unconfigured
+TEXEL_SPOTIFY_CLIENT_ID = unconfigured
+TEXEL_ARTWORK_CONFIG = $(SRCROOT)/Config/DefaultArtwork.plist
+#include? "../build/TexelArtwork.xcconfig"
+#include? "CloudSync.local.xcconfig"

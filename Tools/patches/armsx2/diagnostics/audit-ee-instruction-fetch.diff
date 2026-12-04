@@ -1,0 +1,76 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index fd36301..fb8ff0c 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -2516,6 +2516,9 @@ RETRO_API bool retro_unserialize(const void* data, size_t size)
+ 			return;
+ 		Error error;
+ 		ok = SaveState_UnzipFromBuffer(zip_data, static_cast<size_t>(zip_size), &error);
++		const char* audit = std::getenv("TEXEL_EE_WORD_AUDIT");
++		if (ok && audit && std::strcmp(audit, "1") == 0 && VMManager::GetDiscSerial() == "SCUS-97399")
++			NoJITImprovements::ArmWordFetchAudit();
+ 		if (!ok)
+ 			Console.ErrorFmt("retro_unserialize failed: {}", error.GetDescription());
+ 	}, true);
+diff --git a/pcsx2/EEWordFetch.inl b/pcsx2/EEWordFetch.inl
+index 89342d2..913090e 100644
+--- a/pcsx2/EEWordFetch.inl
++++ b/pcsx2/EEWordFetch.inl
+@@ -13,6 +13,32 @@ namespace NoJITImprovements
+ 		word_fetch_enabled.store(allowed && enabled, std::memory_order_relaxed);
+ 	}
+ 
++	// Device-only diagnostic. Sample committed decoded words against the ordinary
++	// EE RAM fetch and decoder. Re-read the delay slot before using its opcode.
++	static std::atomic_bool audit_armed{false};
++	void ArmWordFetchAudit()
++	{
++		audit_armed.store(true, std::memory_order_relaxed);
++	}
++	static void AuditWord(u32 at, u32 code, const R5900::OPCODE& opcode, bool delay)
++	{
++		static u32 calls = 0, checks = 0, delays = 0;
++		if (!audit_armed.load(std::memory_order_relaxed) || (++calls & 127))
++			return;
++		bool valid = false;
++		const u32 word = vtlb_ramRead<mem32_t>(at, &valid);
++		if (!valid || word != code || &R5900::GetInstruction(word) != &opcode)
++		{
++			std::fprintf(stderr, "texel-ee-fetch-audit mismatch at check %u delay=%d\n", checks, delay);
++			std::abort();
++		}
++		delays += delay;
++		if (++checks == 4096 || checks == 32768)
++			std::fprintf(stderr, "texel-ee-fetch-audit checks=%u delay_slots=%u mismatches=0\n", checks, delays);
++		if (checks == 32768)
++			audit_armed.store(false, std::memory_order_relaxed);
++	}
++
+ 	template <bool HasDelay>
+ 	static __fi bool RunFetchedWord(u32 blockPc, u32 address, const u32* expected,
+ 		const R5900::OPCODE* const* decoded, u32 cycleScale)
+@@ -40,10 +66,12 @@ namespace NoJITImprovements
+ 				s_cachedDelayPc = address + sizeof(u32);
+ 				s_cachedDelayCode = expected[1];
+ 				s_cachedDelayOpcode = decoded[1];
++				AuditWord(address + sizeof(u32), expected[1], *decoded[1], true);
+ 			}
+ 		}
+ 
+ 		const R5900::OPCODE& opcode = **decoded;
++		AuditWord(address, word, opcode, false);
+ 		cpuRegs.pc = address + sizeof(u32);
+ 		cpuRegs.code = word;
+ 		cpuBlockCycles += opcode.cycles * cycleScale;
+diff --git a/pcsx2/no-jit-improvements.h b/pcsx2/no-jit-improvements.h
+index f0484cd..4613cc0 100644
+--- a/pcsx2/no-jit-improvements.h
++++ b/pcsx2/no-jit-improvements.h
+@@ -25,6 +25,7 @@ namespace NoJITImprovements
+ 	// Select fetching each instruction from the active mapping for validated games.
+ 	void SetWordFetchGameEnabled(bool enabled);
+ 	void DiscardEEBlock(u32 pc);
++	void ArmWordFetchAudit();
+ 
+ 	// Drops all cached blocks without releasing the fixed cache allocation.
+ 	void ResetEEBlockCache();

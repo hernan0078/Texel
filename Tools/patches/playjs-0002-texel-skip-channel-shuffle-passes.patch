@@ -1,0 +1,60 @@
+diff --git a/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp b/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp
+index 7eb9460f..22b3cf13 100644
+--- a/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp
++++ b/Source/gs/GSH_OpenGL/GSH_OpenGL.cpp
+@@ -2057,7 +2057,42 @@ void CGSH_OpenGL::VertexKick(uint8 nRegister, uint64 nValue)
+ 					needCtx = false; // fully same state; skip call
+ 				}
+ 			}
+-			if(needCtx) SetRenderingContext(m_PrimitiveMode);
++			if(needCtx)
++			{
++				SetRenderingContext(m_PrimitiveMode);
++				// Texel: channel tricks this renderer cannot do yet. God of War stashes the picture's green
++				// channel by reading the 32-bit frame buffer as 16-bit pixels, paints fog depth into green,
++				// and restores it afterwards. Without the 16-bit view the stash and restore do nothing and
++				// the fog depth stays visible as a green haze. Leaving the whole sequence out keeps the
++				// picture right at the cost of that fog effect (PCSX2's hardware renderer did the same
++				// before it supported texture shuffling).
++				m_skipDraw = false;
++				auto primSkip = make_convertible<PRMODE>(static_cast<uint64>(m_PrimitiveMode));
++				auto frameSkip = make_convertible<FRAME>(m_nReg[GS_REG_FRAME_1 + primSkip.nContext]);
++				if(frameSkip.nMask == 0xFFFF00FF)
++				{
++					// Writes to the green channel only: the fog-depth pass and its clear.
++					m_skipDraw = true;
++				}
++				else if(primSkip.nTexture && frameSkip.nMask == 0x00003FFF)
++				{
++					auto tex0Skip = make_convertible<TEX0>(m_nReg[GS_REG_TEX0_1 + primSkip.nContext]);
++					if(tex0Skip.nPsm == PSMCT16 || tex0Skip.nPsm == PSMCT16S)
++					{
++						for(const auto& framebuffer : m_framebuffers)
++						{
++							// A 32-bit frame buffer read back as 16-bit pixels.
++							if(framebuffer->m_basePtr == tex0Skip.GetBufPtr() &&
++							   (framebuffer->m_psm == PSMCT32 || framebuffer->m_psm == PSMCT24))
++							{
++								m_skipDraw = true;
++								break;
++							}
++						}
++					}
++				}
++			}
++			if(m_skipDraw) nDrawingKick = false;
+ 		}
+ 
+ 		switch(m_primitiveType)
+diff --git a/Source/gs/GSH_OpenGL/GSH_OpenGL.h b/Source/gs/GSH_OpenGL/GSH_OpenGL.h
+index 290deb70..00eefa07 100644
+--- a/Source/gs/GSH_OpenGL/GSH_OpenGL.h
++++ b/Source/gs/GSH_OpenGL/GSH_OpenGL.h
+@@ -352,6 +352,7 @@ private:
+ 	void DrawToDepth(unsigned int, uint64);
+ 
+ 	void SetRenderingContext(uint64);
++	bool m_skipDraw = false;
+ 	void SetupTestFunctions(uint64);
+ 	void SetupDepthBuffer(uint64, uint64);
+ 	void SetupFramebuffer(uint64, uint64, uint64, uint64);

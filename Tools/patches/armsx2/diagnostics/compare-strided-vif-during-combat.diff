@@ -1,0 +1,237 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index bb24296..e18d8f6 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -91,6 +91,7 @@
+ #include "pcsx2/ImGui/ImGuiManager.h"
+ #include "pcsx2/Input/InputManager.h"
+ #include "pcsx2/MTGS.h"
++#include "pcsx2/MTVU.h"
+ #include "pcsx2/PerformanceMetrics.h"
+ #include "pcsx2/SaveState.h"
+ #include "pcsx2/Memory.h"
+@@ -119,6 +120,17 @@ static retro_input_state_t input_state_cb;
+ static retro_log_printf_t log_cb;
+ static retro_set_rumble_state_t rumble_cb;
+ 
++
++#if defined(__clang__)
++namespace VifStride { extern std::atomic_bool enabled; }
++#endif
++static void SelectVifStride(bool use)
++{
++#if defined(__clang__)
++	VifStride::enabled.store(use, std::memory_order_relaxed);
++#endif
++}
++
+ namespace LibretroCore
+ {
+ 	static bool InitializeConfig();
+@@ -504,6 +516,7 @@ void Host::OnVMStarted()
+ void Host::OnVMDestroyed()
+ {
+ 	NoJITImprovements::SetWordFetchGameEnabled(false);
++	SelectVifStride(false);
+ 	EECountedLoop::SetGameEnabled(false);
+ 	IopIdleLoop::SetGameEnabled(false);
+ #if defined(__aarch64__)
+@@ -524,6 +537,7 @@ void Host::OnGameChanged(const std::string& title, const std::string& elf_overri
+ {
+ 	const bool tested_disc = disc_serial == "SCUS-97399";
+ 	NoJITImprovements::SetWordFetchGameEnabled(tested_disc);
++	if (!tested_disc) SelectVifStride(false);
+ 	EECountedLoop::SetGameEnabled(tested_disc);
+ 	IopIdleLoop::SetGameEnabled(tested_disc);
+ #if defined(__aarch64__)
+@@ -2245,6 +2259,8 @@ RETRO_API bool retro_load_game_special(unsigned game_type, const struct retro_ga
+ 
+ // Optional deterministic input for comparing extended runs from the owner's combat slot.
+ // Both controller updates and the elapsed-field counter run on the EE thread.
++extern std::atomic<u64> texel_fight_writes, texel_fight_blits;
++static std::atomic<u64> texel_delivered_audio{0};
+ namespace TexelCombatInput
+ {
+ 	static bool Enabled()
+@@ -2260,6 +2276,30 @@ namespace TexelCombatInput
+ 	static int previousDirection = 2;
+ 	using Clock = std::chrono::steady_clock;
+ 	static Clock::time_point start, lastWindow;
++	// Each run drives the original pad script, without restoring between windows.
++	// A second run starts from the same slot and inverts every selection.
++	static bool candidate;
++	struct Sample { u64 writes, blits, audio, ee, vu, gs; };
++	static Sample previous{};
++	static Sample SampleWindow()
++	{
++		const auto& vu = vu1Thread.GetThreadHandle();
++		const auto& gs = MTGS::GetThreadHandle();
++		return {texel_fight_writes.load(std::memory_order_relaxed), texel_fight_blits.load(std::memory_order_relaxed),
++			texel_delivered_audio.load(std::memory_order_relaxed), Threading::GetThreadCpuTime(),
++			vu ? vu.GetCPUTime() : 0, gs ? gs.GetCPUTime() : 0};
++	}
++	static void SelectWindow(unsigned window)
++	{
++		constexpr bool order[8] = {false,true,true,false,true,false,false,true};
++		static const bool reverse = std::getenv("TEXEL_REVERSE_FIELD_ORDER") != nullptr;
++		candidate = order[window % 8] != reverse;
++		static const char* fixed = std::getenv("TEXEL_FIXED_VIF_STRIDE");
++		if (fixed)
++			candidate = std::strcmp(fixed, "strided") == 0;
++		SelectVifStride(candidate);
++	}
++
+ 
+ 	static void Start()
+ 	{
+@@ -2277,6 +2317,8 @@ namespace TexelCombatInput
+ 			for (unsigned axis = Btn::PAD_L_UP; axis <= Btn::PAD_R_LEFT; ++axis)
+ 				pad->Set(axis, 0.0f);
+ 		}
++		SelectWindow(0);
++		previous = {};
+ 		start = lastWindow = Clock::now();
+ 		active.store(true, std::memory_order_release);
+ 		log_cb(RETRO_LOG_INFO, "texel-combat-input started at restore\n");
+@@ -2321,6 +2363,14 @@ namespace TexelCombatInput
+ 			const auto total = std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count();
+ 			log_cb(RETRO_LOG_INFO, "texel-combat-input fields=%u window_ns=%lld total_ns=%lld\n", field,
+ 				static_cast<long long>(ns), static_cast<long long>(total));
++			const auto current = SampleWindow();
++			if (field > 300)
++				log_cb(RETRO_LOG_INFO, "texel-matched-field end=%u candidate=%u ns=%lld writes=%llu blits=%llu audio=%llu ee=%llu vu=%llu gs=%llu hz=%llu\n",
++					field, static_cast<unsigned>(candidate), static_cast<long long>(ns),
++					current.writes-previous.writes,current.blits-previous.blits,current.audio-previous.audio,
++					current.ee-previous.ee,current.vu-previous.vu,current.gs-previous.gs,Threading::GetThreadTicksPerSecond());
++			previous=current;
++			SelectWindow(field/300);
+ 			lastWindow = now;
+ 		}
+ 	}
+@@ -2591,6 +2641,7 @@ RETRO_API void retro_run(void)
+ 			while (frames > 0)
+ 			{
+ 				const size_t sent = audio_batch_cb(p, frames);
++				texel_delivered_audio.fetch_add(sent,std::memory_order_relaxed);
+ 				p += sent * 2;
+ 				frames -= static_cast<u32>(sent);
+ 				if (!sent)
+diff --git a/pcsx2/PerformanceMetrics.cpp b/pcsx2/PerformanceMetrics.cpp
+index 75f6f70..8f34bf4 100644
+--- a/pcsx2/PerformanceMetrics.cpp
++++ b/pcsx2/PerformanceMetrics.cpp
+@@ -336,6 +336,7 @@ void PerformanceMetrics::Reset()
+ 
+ // Use the same internal-frame indicators as the performance overlay. This test
+ // runs on the GS thread and never requests a readback from the renderer.
++std::atomic<u64> texel_fight_writes{0}, texel_fight_blits{0};
+ static void ReportFieldWindow(bool register_write, bool framebuffer_blit, bool skipped)
+ {
+ 	static const bool enabled = [] {
+@@ -348,6 +349,8 @@ static void ReportFieldWindow(bool register_write, bool framebuffer_blit, bool s
+ 	using Clock = std::chrono::steady_clock;
+ 	static auto start = Clock::now();
+ 	static unsigned fields = 0, writes = 0, blits = 0, presents = 0;
++	if (register_write) texel_fight_writes.fetch_add(1, std::memory_order_relaxed);
++	if (framebuffer_blit) texel_fight_blits.fetch_add(1, std::memory_order_relaxed);
+ 	++fields;
+ 	writes += register_write;
+ 	blits += framebuffer_blit;
+diff --git a/pcsx2/Vif_Unpack.cpp b/pcsx2/Vif_Unpack.cpp
+index 33a05e0..42c75a3 100644
+--- a/pcsx2/Vif_Unpack.cpp
++++ b/pcsx2/Vif_Unpack.cpp
+@@ -452,6 +452,78 @@ static void setMasks(const vifStruct& vif, const VIFregisters& v)
+ //
+ 
+ // size - size of the packet fragment incoming from DMAC.
++#if defined(__clang__)
++namespace VifStride
++{
++	std::atomic_bool enabled{false};
++
++	template <typename Element, unsigned Components, bool AddRow>
++	static void Unpack(vifStruct& vif, VIFregisters& regs, const u8* input)
++	{
++		using Packed = Element __attribute__((ext_vector_type(4)));
++		using Words = u32 __attribute__((ext_vector_type(4)));
++		Words row{};
++		if constexpr (AddRow)
++			std::memcpy(&row, vif.MaskRow._u32, sizeof(row));
++		u8* const memory = getVUptr(1, 0);
++		u32 address = vif.tag.addr;
++		const u32 stride = regs.cycle.cl * 16u;
++		for (unsigned i = 0; i < regs.num; ++i)
++		{
++			Packed packed;
++			if constexpr (Components == 2)
++			{
++				using Pair = Element __attribute__((ext_vector_type(2)));
++				Pair pair;
++				std::memcpy(&pair, input, sizeof(pair));
++				packed = __builtin_shufflevector(pair, pair, 0, 1, 0, 1);
++			}
++			else
++			{
++				// The existing V3 unpack writes the following source element to W.
++				std::memcpy(&packed, input, sizeof(packed));
++			}
++			Words result = __builtin_convertvector(packed, Words);
++			if constexpr (AddRow)
++				result += row;
++			std::memcpy(memory + (address & 0x3ff0), &result, sizeof(result));
++			input += Components * sizeof(Element);
++			address += stride;
++		}
++		vif.tag.addr = address;
++		regs.num = 0;
++	}
++
++	template <bool AddRow>
++	static bool Try(vifStruct& vif, VIFregisters& regs, const u8* input)
++	{
++		if (vif.cl || !regs.num || regs.cycle.wl != 1 || !regs.cycle.cl)
++			return false;
++		switch (vif.cmd & 31)
++		{
++			case 5:
++				if (vif.usn) return false;
++				Unpack<s16, 2, AddRow>(vif, regs, input);
++				return true;
++			case 10:
++				if (vif.usn) return false;
++				Unpack<s8, 3, AddRow>(vif, regs, input);
++				return true;
++			case 13:
++				if (vif.usn) return false;
++				Unpack<s16, 4, AddRow>(vif, regs, input);
++				return true;
++			case 14:
++				if (!vif.usn) return false;
++				Unpack<u8, 4, AddRow>(vif, regs, input);
++				return true;
++			default:
++				return false;
++		}
++	}
++}
++#endif
++
+ template <int idx, bool doMode, bool isFill>
+ __ri void _nVifUnpackLoop(const u8* data)
+ {
+@@ -460,6 +532,14 @@ __ri void _nVifUnpackLoop(const u8* data)
+ 	VIFregisters& vifRegs = MTVU_VifXRegs;
+ 
+ 	// skipSize used for skipping writes only
++#if defined(__clang__)
++	if constexpr (idx == 1 && !isFill)
++	{
++		if (THREAD_VU1 && VifStride::enabled.load(std::memory_order_relaxed) &&
++			(!doMode || vifRegs.mode == 1) && !CanUseVifDynarec() && VifStride::Try<doMode>(vif, vifRegs, data))
++			return;
++	}
++#endif
+ 	const int skipSize = (vifRegs.cycle.cl - vifRegs.cycle.wl) * 16;
+ 
+ 	//DevCon.WriteLn("[%d][%d][%d][num=%d][upk=%d][cl=%d][bl=%d][skip=%d]", isFill, doMask, doMode, vifRegs.num, upkNum, vif.cl, blockSize, skipSize);

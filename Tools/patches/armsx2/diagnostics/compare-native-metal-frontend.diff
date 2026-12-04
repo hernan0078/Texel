@@ -1,0 +1,80 @@
+diff --git a/Texel/Emulation/EmulatorSession.swift b/Texel/Emulation/EmulatorSession.swift
+index 0599c9f..aef3409 100644
+--- a/Texel/Emulation/EmulatorSession.swift
++++ b/Texel/Emulation/EmulatorSession.swift
+@@ -197,3 +197,15 @@ final class EmulatorSession {
+             reportedAspect = 0
+-            let layer = kind.usesHardwareRender ? LibretroHost.makeLayer() : nil
++            #if os(iOS) && !targetEnvironment(simulator)
++            let environment = ProcessInfo.processInfo.environment
++            let directMetal = kind == .armsx2 && core.setPS2MetalLayer != nil
++                && environment["TEXEL_DIRECT_METAL"] == "1"
++            let fixedPS2Output = directMetal || (kind == .armsx2 && environment["TEXEL_NATIVE_PRESENT_PROBE"] == "1")
++            #else
++            let directMetal = false
++            let fixedPS2Output = false
++            #endif
++            let layer = kind.usesHardwareRender ? LibretroHost.makeLayer(fixedPS2Output: fixedPS2Output) : nil
++            if directMetal, let layer {
++                core.setPS2MetalLayer?(Unmanaged.passUnretained(layer).toOpaque())
++            }
+ 
+@@ -215,2 +227,3 @@ final class EmulatorSession {
+                 core.deinitialize()
++                core.setPS2MetalLayer?(nil)
+                 activeSession = nil
+@@ -220,3 +233,8 @@ final class EmulatorSession {
+             if let device = kind.controllerDevice(for: game.system) { core.setControllerPortDevice?(0, device) }
+-            if texel_hw_requested() {
++            if directMetal, let layer {
++                hardwareLayer = layer
++                frameSize = layer.drawableSize
++                usesHardwareRender = true
++                NSLog("texel-native displaying direct Metal layer")
++            } else if texel_hw_requested() {
+                 // The core asked for a GPU context while loading. Build it now, on the layer the screen view will host.
+@@ -283,2 +301,3 @@ final class EmulatorSession {
+             core.unloadGame()
++            core.setPS2MetalLayer?(nil)
+             if usesHardwareRender {
+diff --git a/Texel/Emulation/LibretroCore.swift b/Texel/Emulation/LibretroCore.swift
+index 6d5f0b2..55d5ff6 100644
+--- a/Texel/Emulation/LibretroCore.swift
++++ b/Texel/Emulation/LibretroCore.swift
+@@ -132,2 +132,3 @@ final class LibretroCore {
+     let vblankCount: (@convention(c) () -> UInt32)?
++    let setPS2MetalLayer: (@convention(c) (UnsafeMutableRawPointer?) -> Void)?
+     /// Port, then a device id from the core's own list. Only some cores need it called.
+@@ -172,2 +173,3 @@ final class LibretroCore {
+         vblankCount = optional("texel_play_vblank_count")
++        setPS2MetalLayer = optional("texel_ps2_set_direct_layer")
+         setControllerPortDevice = dlsym(handle, "retro_set_controller_port_device").map {
+diff --git a/Texel/Emulation/LibretroHost.swift b/Texel/Emulation/LibretroHost.swift
+index 8c1a23c..bf83c95 100644
+--- a/Texel/Emulation/LibretroHost.swift
++++ b/Texel/Emulation/LibretroHost.swift
+@@ -5,2 +5,6 @@ import UIKit
+ 
++private final class PS2RendererComparisonLayer: CAMetalLayer {
++    static let output = CGSize(width: 640, height: 480)
++}
++
+ // The frontend services newer cores expect beyond pixels, sound and buttons: core options, a log,
+@@ -298,4 +302,4 @@ enum LibretroHost {
+     /// core needs a surface while it loads.
+-    static func makeLayer() -> CAMetalLayer {
+-        let layer = CAMetalLayer()
++    static func makeLayer(fixedPS2Output: Bool = false) -> CAMetalLayer {
++        let layer = fixedPS2Output ? PS2RendererComparisonLayer() : CAMetalLayer()
+         layer.isOpaque = true
+@@ -303,3 +307,3 @@ enum LibretroHost {
+         layer.pixelFormat = .bgra8Unorm
+-        layer.drawableSize = CGSize(width: 1280, height: 896)
++        layer.drawableSize = fixedPS2Output ? PS2RendererComparisonLayer.output : CGSize(width: 1280, height: 896)
+         return layer
+@@ -344,3 +348,4 @@ final class GameSurfaceView: UIView {
+         metal.contentsScale = scale
+-        metal.drawableSize = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
++        metal.drawableSize = metal is PS2RendererComparisonLayer ? PS2RendererComparisonLayer.output
++            : CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
+         CATransaction.commit()

@@ -1,0 +1,200 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 89d675a..fd36301 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -34,6 +34,7 @@
+ #include <thread>
+ #include <vector>
+ 
++#include "pcsx2/no-jit-improvements.h"
+ #include "pcsx2/Counters.h"
+ #include "libretro.h"
+ 
+@@ -430,6 +431,7 @@ void Host::OnVMStarted()
+ 
+ void Host::OnVMDestroyed()
+ {
++	NoJITImprovements::SetWordFetchGameEnabled(false);
+ 	EECountedLoop::SetGameEnabled(false);
+ 	IopIdleLoop::SetGameEnabled(false);
+ #if defined(__aarch64__)
+@@ -449,6 +451,7 @@ void Host::OnGameChanged(const std::string& title, const std::string& elf_overri
+ 	const std::string& disc_serial, u32 disc_crc, u32 current_crc)
+ {
+ 	const bool tested_disc = disc_serial == "SCUS-97399";
++	NoJITImprovements::SetWordFetchGameEnabled(tested_disc);
+ 	EECountedLoop::SetGameEnabled(tested_disc);
+ 	IopIdleLoop::SetGameEnabled(tested_disc);
+ #if defined(__aarch64__)
+diff --git a/pcsx2/EECountedLoop.inl b/pcsx2/EECountedLoop.inl
+index 4d70688..1492c39 100644
+--- a/pcsx2/EECountedLoop.inl
++++ b/pcsx2/EECountedLoop.inl
+@@ -24,7 +24,7 @@ namespace EECountedLoop
+ 	}
+ 	// Run complete taken iterations of a register-only counter loop. The last
+ 	// iteration and the next device event still go through the ordinary interpreter.
+-	static bool TryRun(u32 pc, u32 count, const u32* code, const R5900::OPCODE* const* opcodes)
++	static bool TryRun(u32 pc, u32 count, const u32* code, const R5900::OPCODE* const* opcodes, const u32* current_words = nullptr)
+ 	{
+ 		// A second consecutive branch to this address has the normal wait-loop
+ 		// timing adjustment. Only handle plain EE RAM and the default cycle rate.
+@@ -84,6 +84,9 @@ namespace EECountedLoop
+ 				break;
+ 			value = next;
+ 		}
++		// A batched loop bypasses individual fetches, including the branch delay slot.
++		if (current_words && completed && std::memcmp(current_words, code, (count + 1) * sizeof(u32)) != 0)
++			return false;
+ 		if (!completed)
+ 			return false;
+ 		cpuRegs.GPR.r[counter].UD[0] = value;
+diff --git a/pcsx2/EEWordFetch.inl b/pcsx2/EEWordFetch.inl
+new file mode 100644
+index 0000000..b4ffda5
+--- /dev/null
++++ b/pcsx2/EEWordFetch.inl
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: GPL-3.0+
++
++namespace NoJITImprovements
++{
++	static std::atomic_bool word_fetch_enabled{false};
++
++	void SetWordFetchGameEnabled(bool enabled)
++	{
++		static const bool allowed = [] {
++			const char* value = std::getenv("TEXEL_EE_WORD_FETCH");
++			return !value || std::strcmp(value, "off") != 0;
++		}();
++		word_fetch_enabled.store(allowed && enabled, std::memory_order_relaxed);
++	}
++
++	// Blocks end at the page boundary. Read the current mapping for each fetch so a
++	// guest store or a mapping change cannot expose a stale decoded instruction.
++	static __fi void RunWordCheckedBlock(u32 pc, u32 count, const u32* code,
++		const R5900::OPCODE* const* opcodes, bool has_delay_slot)
++	{
++		using namespace vtlb_private;
++		for (u32 i = 0; i < count; ++i)
++		{
++			const u32 at = pc + i * sizeof(u32);
++			const auto page = vtlbdata.vmap[at >> VTLB_PAGE_BITS];
++			if (page.isHandler(at))
++			{
++				DiscardEEBlock(pc);
++				return;
++			}
++			const u32* words = reinterpret_cast<const u32*>(page.assumePtr(at));
++			if (words[0] != code[i])
++			{
++				DiscardEEBlock(pc);
++				return;
++			}
++			// A mismatching slot is fetched by execI inside the branch handler.
++			if (has_delay_slot && i + 1 == count && words[1] == code[count])
++			{
++				s_cachedDelayPc = at + sizeof(u32);
++				s_cachedDelayCode = code[count];
++				s_cachedDelayOpcode = opcodes[count];
++			}
++			if (!execCachedI(at, code[i], *opcodes[i]))
++				return;
++		}
++	}
++}
+diff --git a/pcsx2/Interpreter.cpp b/pcsx2/Interpreter.cpp
+index d63894f..34200e3 100644
+--- a/pcsx2/Interpreter.cpp
++++ b/pcsx2/Interpreter.cpp
+@@ -9,6 +9,7 @@
+ #include "EECycleRate.h"
+ #include "ee_divtrace.h"
+ #include "no-jit-improvements.h"
++#include "vtlb.h"
+ #include "EECountedLoop.h"
+ #include <atomic>
+ #include <cstdlib>
+@@ -633,6 +634,8 @@ void JALR()
+ //  R5900cpu/intCpu interface (implementations)
+ // --------------------------------------------------------------------------------------
+ 
++#include "EEWordFetch.inl"
++
+ static void intReserve()
+ {
+ 	// fixme : detect cpu for use the optimize asm code
+@@ -762,13 +765,19 @@ static void intExecute()
+ 				bool has_delay_slot;
+ 				const u32 pc = cpuRegs.pc;
+ 				s_cachedDelayPc = 0xFFFFFFFFu;
+-				if (!NoJITImprovements::GetEEBlock(pc, count, code, opcodes, memory, has_delay_slot) || !memory)
++				const bool word_fetch = NoJITImprovements::word_fetch_enabled.load(std::memory_order_relaxed);
++				if (!NoJITImprovements::GetEEBlock(pc, count, code, opcodes, memory, has_delay_slot, word_fetch) || !memory)
+ 				{
+ 					execI();
+ 					continue;
+ 				}
+-				if (has_delay_slot && EECountedLoop::TryRun(pc, count, code, opcodes))
++				if (has_delay_slot && EECountedLoop::TryRun(pc, count, code, opcodes, word_fetch ? memory : nullptr))
++					continue;
++				if (word_fetch)
++				{
++					NoJITImprovements::RunWordCheckedBlock(pc, count, code, opcodes, has_delay_slot);
+ 					continue;
++				}
+ 				// Texel: the block runs here so execCachedI inlines (one indirect call per instruction
+ 				// instead of two).
+ 				if (has_delay_slot)
+diff --git a/pcsx2/no-jit-improvements.cpp b/pcsx2/no-jit-improvements.cpp
+index 9f943d8..791b0ff 100644
+--- a/pcsx2/no-jit-improvements.cpp
++++ b/pcsx2/no-jit-improvements.cpp
+@@ -153,13 +153,13 @@ namespace NoJITImprovements
+ 		return true;
+ 	}
+ 
+-	bool GetEEBlock(u32 pc, u32& count, const u32*& code, const R5900::OPCODE* const*& opcodes, const u32*& memory, bool& has_delay_slot)
++	bool GetEEBlock(u32 pc, u32& count, const u32*& code, const R5900::OPCODE* const*& opcodes, const u32*& memory, bool& has_delay_slot, bool check_at_fetch)
+ 	{
+-		if (!IsCacheEnabled())
++		if (!IsCacheEnabled() || (check_at_fetch && (pc & 3)))
+ 			return false;
+ 
+ 		EEBlock& block = s_ee_blocks[GetCacheIndex(pc)];
+-		if (block.start_pc != pc || !IsBlockCurrent(block))
++		if (block.start_pc != pc || (!check_at_fetch && !IsBlockCurrent(block)))
+ 		{
+ 			if (!BuildBlock(block, pc))
+ 				return false;
+@@ -176,6 +176,13 @@ namespace NoJITImprovements
+ 		return true;
+ 	}
+ 
++	void DiscardEEBlock(u32 pc)
++	{
++		EEBlock& block = s_ee_blocks[GetCacheIndex(pc)];
++		if (block.start_pc == pc)
++			block.start_pc = INVALID_PC;
++	}
++
+ 	void ResetEEBlockCache()
+ 	{
+ 		for (EEBlock& block : s_ee_blocks)
+diff --git a/pcsx2/no-jit-improvements.h b/pcsx2/no-jit-improvements.h
+index ca9b990..f0484cd 100644
+--- a/pcsx2/no-jit-improvements.h
++++ b/pcsx2/no-jit-improvements.h
+@@ -20,7 +20,11 @@ namespace NoJITImprovements
+ 
+ 	// Texel: the validated block for pc, or false when it cannot be cached. The caller runs the
+ 	// instructions itself, which lets the per-instruction step be inlined.
+-	bool GetEEBlock(u32 pc, u32& count, const u32*& code, const R5900::OPCODE* const*& opcodes, const u32*& memory, bool& has_delay_slot);
++	bool GetEEBlock(u32 pc, u32& count, const u32*& code, const R5900::OPCODE* const*& opcodes, const u32*& memory, bool& has_delay_slot, bool check_at_fetch = false);
++
++	// Select fetching each instruction from the active mapping for validated games.
++	void SetWordFetchGameEnabled(bool enabled);
++	void DiscardEEBlock(u32 pc);
+ 
+ 	// Drops all cached blocks without releasing the fixed cache allocation.
+ 	void ResetEEBlockCache();

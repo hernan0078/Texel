@@ -1,0 +1,98 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 307c9d8..89fac0d 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -100,6 +100,7 @@
+ #include "pcsx2/SPU2/spu2.h"
+ #include "pcsx2/Host/AudioStream.h"
+ #include "pcsx2/VMManager.h"
++#include "pcsx2/EECycleRate.h"
+ #include "pcsx2/VU1Pipeline.h"
+ #include "pcsx2/EECountedLoop.h"
+ #include "pcsx2/IopIdleLoop.h"
+@@ -1399,7 +1400,14 @@ static void ApplyCoreOptions(bool startup)
+ 			s_base_settings->SetBoolValue("EmuCore/GS", "fxaa", !std::strcmp(var.value, "enabled"));
+ 
+ 		var = {"armsx2_ee_cycle_rate", nullptr};
+-		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++		environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var);
++		if (const char* requested = std::getenv("TEXEL_TEST_EE_RATE"))
++		{
++			if (std::strcmp(requested, "100%") == 0 || std::strcmp(requested, "75%") == 0 ||
++				std::strcmp(requested, "60%") == 0 || std::strcmp(requested, "50%") == 0)
++				var.value = requested;
++		}
++		if (var.value)
+ 		{
+ 			static constexpr std::pair<const char*, int> kRates[] = {{"50%", -3}, {"60%", -2}, {"75%", -1},
+ 				{"100%", 0}, {"130%", 1}, {"180%", 2}, {"300%", 3}};
+@@ -2245,8 +2253,11 @@ RETRO_API bool retro_load_game_special(unsigned game_type, const struct retro_ga
+ 
+ // Optional deterministic input for comparing extended runs from the owner's combat slot.
+ // Both controller updates and the elapsed-field counter run on the EE thread.
++extern std::atomic<u64> texel_fight_writes, texel_fight_blits;
++static std::atomic<u64> texel_budget_audio{0};
+ namespace TexelCombatInput
+ {
++	static u64 priorWrites, priorBlits, priorAudio;
+ 	static bool Enabled()
+ 	{
+ 		static const bool enabled = [] {
+@@ -2283,6 +2294,11 @@ namespace TexelCombatInput
+ 	}
+ 	static void Tick()
+ 	{
++		static unsigned sample = 0;
++		if ((++sample % 300) == 0)
++			std::fprintf(stderr, "texel-ee-budget configured=%d effective=%d skip=%u\n",
++				EECycleRate::GetConfigured(), EECycleRate::GetEffective(),
++				static_cast<unsigned>(EmuConfig.Speedhacks.EECycleSkip));
+ 		if (!active.load(std::memory_order_acquire))
+ 			return;
+ 		PadBase* pad = Pad::GetPad(0);
+@@ -2321,6 +2337,16 @@ namespace TexelCombatInput
+ 			const auto total = std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count();
+ 			std::fprintf(stderr, "texel-combat-input fields=%u window_ns=%lld total_ns=%lld\n", field,
+ 				static_cast<long long>(ns), static_cast<long long>(total));
++			const u64 writes = texel_fight_writes.load(std::memory_order_relaxed);
++			const u64 blits = texel_fight_blits.load(std::memory_order_relaxed);
++			const u64 audio = texel_budget_audio.load(std::memory_order_relaxed);
++			if (field > 300)
++				std::fprintf(stderr, "texel-budget-window end=%u effective=%d skip=%u ns=%lld writes=%llu blits=%llu audio=%llu\n",
++					field, EECycleRate::GetEffective(), static_cast<unsigned>(EmuConfig.Speedhacks.EECycleSkip),
++					static_cast<long long>(ns), writes - priorWrites, blits - priorBlits, audio - priorAudio);
++			priorWrites = writes;
++			priorBlits = blits;
++			priorAudio = audio;
+ 			lastWindow = now;
+ 		}
+ 	}
+@@ -2591,6 +2617,7 @@ RETRO_API void retro_run(void)
+ 			while (frames > 0)
+ 			{
+ 				const size_t sent = audio_batch_cb(p, frames);
++				texel_budget_audio.fetch_add(sent, std::memory_order_relaxed);
+ 				p += sent * 2;
+ 				frames -= static_cast<u32>(sent);
+ 				if (!sent)
+diff --git a/pcsx2/PerformanceMetrics.cpp b/pcsx2/PerformanceMetrics.cpp
+index 75f6f70..8f34bf4 100644
+--- a/pcsx2/PerformanceMetrics.cpp
++++ b/pcsx2/PerformanceMetrics.cpp
+@@ -336,6 +336,7 @@ void PerformanceMetrics::Reset()
+ 
+ // Use the same internal-frame indicators as the performance overlay. This test
+ // runs on the GS thread and never requests a readback from the renderer.
++std::atomic<u64> texel_fight_writes{0}, texel_fight_blits{0};
+ static void ReportFieldWindow(bool register_write, bool framebuffer_blit, bool skipped)
+ {
+ 	static const bool enabled = [] {
+@@ -348,6 +349,8 @@ static void ReportFieldWindow(bool register_write, bool framebuffer_blit, bool s
+ 	using Clock = std::chrono::steady_clock;
+ 	static auto start = Clock::now();
+ 	static unsigned fields = 0, writes = 0, blits = 0, presents = 0;
++	if (register_write) texel_fight_writes.fetch_add(1, std::memory_order_relaxed);
++	if (framebuffer_blit) texel_fight_blits.fetch_add(1, std::memory_order_relaxed);
+ 	++fields;
+ 	writes += register_write;
+ 	blits += framebuffer_blit;

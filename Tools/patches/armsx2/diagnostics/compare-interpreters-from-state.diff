@@ -1,0 +1,185 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 89d675a..a7cd493 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -90,6 +90,7 @@
+ #include "pcsx2/ImGui/ImGuiManager.h"
+ #include "pcsx2/Input/InputManager.h"
+ #include "pcsx2/MTGS.h"
++#include "pcsx2/MTVU.h"
+ #include "pcsx2/PerformanceMetrics.h"
+ #include "pcsx2/SaveState.h"
+ #include "pcsx2/Memory.h"
+@@ -2202,7 +2203,126 @@ extern "C" RETRO_API unsigned texel_play_vblank_count(void)
+ }
+ 
++#ifdef __APPLE__
++#include <objc/message.h>
++#include <objc/runtime.h>
++#endif
++
++namespace InterpreterComparison
++{
++	using Clock = std::chrono::steady_clock;
++	// The first pass warms the restored machine and graphics pipelines.
++	constexpr bool order[] = {false, true, true, false, true, false, false, true};
++	static bool Candidate(size_t number)
++	{
++		return number && order[(number - 1) % std::size(order)];
++	}
++	static size_t TrialCount()
++	{
++		static const size_t rounds = [] {
++			const char* value = std::getenv("TEXEL_COMPARE_ENDURANCE");
++			return value && std::strcmp(value, "1") == 0 ? 6 : 1;
++		}();
++		return 1 + rounds * std::size(order);
++	}
++#ifdef __APPLE__
++	static long ThermalState()
++	{
++		const auto object = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend);
++		const auto number = reinterpret_cast<long (*)(id, SEL)>(objc_msgSend);
++		const auto info = object(reinterpret_cast<id>(objc_getClass("NSProcessInfo")), sel_registerName("processInfo"));
++		return number(info, sel_registerName("thermalState"));
++	}
++#endif
++	static std::vector<u8> checkpoint; // Frontend thread only.
++	static std::atomic<bool> replay{false};
++	static size_t trial = 0; // From here, only the emulation thread accesses the timing state.
++	static unsigned fields = 0;
++	static bool measuring = false;
++	static Clock::time_point start;
++	struct ThreadTimes
++	{
++		u64 ee, vu, gs;
++	};
++	static ThreadTimes ReadThreadTimes()
++	{
++		const auto& vu = vu1Thread.GetThreadHandle();
++		const auto& gs = MTGS::GetThreadHandle();
++		return {Threading::GetThreadCpuTime(), vu ? vu.GetCPUTime() : 0, gs ? gs.GetCPUTime() : 0};
++	}
++	static ThreadTimes initialTimes;
++
++	static bool CompareIOP()
++	{
++		static const bool enabled = [] {
++			const char* value = std::getenv("TEXEL_IOP_COMPARE");
++			return value && std::strcmp(value, "1") == 0;
++		}();
++		return enabled;
++	}
++	static bool CompareEE()
++	{
++		static const bool ee = [] {
++			const char* value = std::getenv("TEXEL_EE_COMPARE");
++			return value && std::strcmp(value, "1") == 0;
++		}();
++		return ee;
++	}
++	static void Select(bool candidate)
++	{
++		if (CompareIOP())
++			IopIdleLoop::SetGameEnabled(candidate);
++		else if (CompareEE())
++			EECountedLoop::SetGameEnabled(candidate);
++		else
++			VU1Pipeline::SetGameEnabled(candidate);
++	}
++	static bool Enabled()
++	{
++		static const bool enabled = [] {
++			const char* value = std::getenv("TEXEL_VU1_COMPARE");
++			return value && std::strcmp(value, "1") == 0;
++		}();
++		return enabled || CompareEE() || CompareIOP();
++	}
++}
++
++void TexelMeasureInterpreterField()
++{
++	using namespace InterpreterComparison;
++	if (!measuring)
++		return;
++	if (++fields == 12)
++	{
++		initialTimes = ReadThreadTimes();
++		start = Clock::now();
++	}
++	if (fields != 84)
++		return;
++	const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
++	log_cb(RETRO_LOG_INFO, "texel-dual trial=%zu mode=%s frames=72 ns=%lld\n",
++		trial, Candidate(trial) ? "candidate" : "reference", static_cast<long long>(ns));
++	const auto end = ReadThreadTimes();
++#ifdef __APPLE__
++	log_cb(RETRO_LOG_INFO, "texel-window-heat trial=%zu level=%ld\n", trial, ThermalState());
++#endif
++	log_cb(RETRO_LOG_INFO, "texel-dual-cpu trial=%zu ee=%llu vu=%llu gs=%llu hz=%llu\n", trial,
++		static_cast<unsigned long long>(end.ee - initialTimes.ee),
++		static_cast<unsigned long long>(end.vu - initialTimes.vu),
++		static_cast<unsigned long long>(end.gs - initialTimes.gs),
++		static_cast<unsigned long long>(Threading::GetThreadTicksPerSecond()));
++	measuring = false;
++	if (++trial < TrialCount())
++		replay.store(true, std::memory_order_release);
++	else
++		InterpreterComparison::Select(true);
++}
++
+ RETRO_API void retro_run(void)
+ {
++	if (InterpreterComparison::replay.exchange(false, std::memory_order_acquire) &&
++		!retro_unserialize(InterpreterComparison::checkpoint.data(), InterpreterComparison::checkpoint.size()))
++		log_cb(RETRO_LOG_ERROR, "texel-dual replay failed\n");
++
+ 	input_poll_cb();
+ 
+ 	bool options_updated = false;
+@@ -2506,6 +2626,11 @@ RETRO_API bool retro_unserialize(const void* data, size_t size)
+ 	GLLibretro::SetPacing(false);
+ #endif
+ 
++	if (InterpreterComparison::Enabled() && InterpreterComparison::checkpoint.empty())
++	{
++		const auto* source = static_cast<const u8*>(data);
++		InterpreterComparison::checkpoint.assign(source, source + sizeof(u64) + zip_size);
++	}
+ 	bool ok = false;
+ 	const u8* zip_data = static_cast<const u8*>(data) + sizeof(u64);
+ 	Host::RunOnCPUThread([zip_data, zip_size, &ok]() {
+@@ -2513,6 +2638,13 @@ RETRO_API bool retro_unserialize(const void* data, size_t size)
+ 			return;
+ 		Error error;
+ 		ok = SaveState_UnzipFromBuffer(zip_data, static_cast<size_t>(zip_size), &error);
++		if (ok && InterpreterComparison::Enabled() && VMManager::GetDiscSerial() == "SCUS-97399" &&
++			InterpreterComparison::trial < InterpreterComparison::TrialCount())
++		{
++			InterpreterComparison::Select(InterpreterComparison::Candidate(InterpreterComparison::trial));
++			InterpreterComparison::fields = 0;
++			InterpreterComparison::measuring = true;
++		}
+ 		if (!ok)
+ 			Console.ErrorFmt("retro_unserialize failed: {}", error.GetDescription());
+ 	}, true);
+diff --git a/pcsx2/Counters.cpp b/pcsx2/Counters.cpp
+index bed05b6..76653e9 100644
+--- a/pcsx2/Counters.cpp
++++ b/pcsx2/Counters.cpp
+@@ -27,6 +27,7 @@
+ 
+ static const uint EECNT_FUTURE_TARGET = 0x10000000;
+ 
++extern void TexelMeasureInterpreterField();
+ uint g_FrameCount = 0;
+ 
+ // Counter 4 takes care of scanlines - hSync/hBlanks
+@@ -615,6 +616,7 @@ static __fi void VSyncEnd(u64 sCycle)
+ 	}
+ 
+ 	g_FrameCount++;
++	TexelMeasureInterpreterField();
+ 	if (!GSSMODE1reg.SINT)
+ 	{
+ 		hwIntcIrq(INTC_VBLANK_E); // HW Irq

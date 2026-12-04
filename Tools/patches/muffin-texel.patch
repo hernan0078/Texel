@@ -1,0 +1,81 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 08ec259c..df8a3425 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -17,7 +17,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+ 	list(PREPEND VCPKG_OVERLAY_TRIPLETS "${CMAKE_CURRENT_LIST_DIR}/triplets")
+ 	list(REMOVE_DUPLICATES VCPKG_OVERLAY_TRIPLETS)
+ 	set(VCPKG_OVERLAY_TRIPLETS "${VCPKG_OVERLAY_TRIPLETS}" CACHE STRING "Project vcpkg overlay triplets" FORCE)
+-	set(VCPKG_TARGET_TRIPLET "arm64-ios" CACHE STRING "vcpkg target triplet" FORCE)
++	# Texel: the simulator slice needs its own triplet (arm64-ios-simulator).
++	if(NOT DEFINED TEXEL_VCPKG_TRIPLET)
++		set(TEXEL_VCPKG_TRIPLET "arm64-ios")
++	endif()
++	set(VCPKG_TARGET_TRIPLET "${TEXEL_VCPKG_TRIPLET}" CACHE STRING "vcpkg target triplet" FORCE)
+ endif()
+ 
+ execute_process(
+@@ -82,7 +86,8 @@ add_definitions(-DEMULATOR_VERSION_PATCH=${EMULATOR_VERSION_PATCH})
+ set_property(GLOBAL PROPERTY USE_FOLDERS ON)
+ 
+ # enable link time optimization for release builds
+-set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
++option(TEXEL_LTO "Texel: link-time optimisation for release builds" ON)
++set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ${TEXEL_LTO})
+ set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO ON)
+ 
+ if (MSVC)
+diff --git a/src/Cafe/HW/Latte/Renderer/Metal/MetalRenderer.cpp b/src/Cafe/HW/Latte/Renderer/Metal/MetalRenderer.cpp
+index 8fac72d5..dc86637f 100644
+--- a/src/Cafe/HW/Latte/Renderer/Metal/MetalRenderer.cpp
++++ b/src/Cafe/HW/Latte/Renderer/Metal/MetalRenderer.cpp
+@@ -1,3 +1,4 @@
++#include <TargetConditionals.h>
+ #include "Cafe/HW/Latte/Renderer/Metal/MetalRenderer.h"
+ #if BOOST_OS_IOS
+ #include <os/proc.h>
+@@ -488,6 +489,11 @@ MetalRenderer::MetalRenderer()
+     m_isAppleGPU = m_device->supportsFamily(MTL::GPUFamilyApple1);
+     m_supportsFramebufferFetch = GetConfig().framebuffer_fetch.GetValue() ? m_device->supportsFamily(MTL::GPUFamilyApple2) : false;
+     m_hasUnifiedMemory = m_device->hasUnifiedMemory();
++#if TARGET_OS_SIMULATOR
++    // Texel: the simulator's Metal device reports no unified memory, which sends buffers down the Mac-only
++    // "managed" storage path that iOS rejects ("Invalid storageMode 1"). Shared storage is what a device uses.
++    m_hasUnifiedMemory = true;
++#endif
+     m_supportsMetal3 = m_device->supportsFamily(MTL::GPUFamilyMetal3);
+     // Metal 3 also runs on A13 (Apple6), whose GPU has no mesh shader hardware: on Apple GPUs it takes Apple7 (A14, M1) or later.
+     m_supportsMeshShaders = (m_supportsMetal3 && (!m_isAppleGPU || m_device->supportsFamily(MTL::GPUFamilyApple7)) && (m_vendor != GfxVendor::Intel || GetConfig().force_mesh_shaders.GetValue())); // Intel GPUs have issues with mesh shaders
+diff --git a/src/Cafe/HW/Latte/Renderer/Metal/MetalVoidVertexPipeline.cpp b/src/Cafe/HW/Latte/Renderer/Metal/MetalVoidVertexPipeline.cpp
+index 7e810e67..fefc12bf 100644
+--- a/src/Cafe/HW/Latte/Renderer/Metal/MetalVoidVertexPipeline.cpp
++++ b/src/Cafe/HW/Latte/Renderer/Metal/MetalVoidVertexPipeline.cpp
+@@ -1,3 +1,4 @@
++#include <TargetConditionals.h>
+ #include "Cafe/HW/Latte/Renderer/Metal/MetalVoidVertexPipeline.h"
+ 
+ MetalVoidVertexPipeline::MetalVoidVertexPipeline(class MetalRenderer* mtlRenderer, MTL::Library* library, const std::string& vertexFunctionName)
+@@ -8,6 +9,11 @@ MetalVoidVertexPipeline::MetalVoidVertexPipeline(class MetalRenderer* mtlRendere
+     NS_STACK_SCOPED MTL::RenderPipelineDescriptor* renderPipelineDescriptor = MTL::RenderPipelineDescriptor::alloc()->init();
+     renderPipelineDescriptor->setVertexFunction(vertexFunction);
+     renderPipelineDescriptor->setRasterizationEnabled(false);
++#if TARGET_OS_SIMULATOR
++    // Texel: the simulator's Metal aborts on a pipeline with no attachment format at all ("No valid
++    // pixelFormats set"), even with rasterisation off. A device accepts it. Simulator builds only.
++    renderPipelineDescriptor->setDepthAttachmentPixelFormat(MTL::PixelFormatDepth32Float);
++#endif
+ 
+     NS::Error* error = nullptr;
+     m_renderPipelineState = mtlRenderer->GetDevice()->newRenderPipelineState(renderPipelineDescriptor, &error);
+diff --git a/triplets/arm64-ios-simulator.cmake b/triplets/arm64-ios-simulator.cmake
+new file mode 100644
+index 00000000..0bf94c30
+--- /dev/null
++++ b/triplets/arm64-ios-simulator.cmake
+@@ -0,0 +1,6 @@
++set(VCPKG_TARGET_ARCHITECTURE arm64)
++set(VCPKG_CRT_LINKAGE dynamic)
++set(VCPKG_LIBRARY_LINKAGE static)
++set(VCPKG_CMAKE_SYSTEM_NAME iOS)
++set(VCPKG_OSX_SYSROOT iphonesimulator)
++set(VCPKG_OSX_DEPLOYMENT_TARGET "15.0")

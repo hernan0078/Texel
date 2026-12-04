@@ -1,0 +1,43 @@
+Texel: reject texture descriptors whose address is outside the GPU address space before sizing and logging them.
+
+Ported from RewindBox (github.com/TarbleFR/RewindBox, GPL-3.0), build-utils/melonx/adapt_texture_pool.py. Rewritten
+here as a plain edit.
+
+A texture pool entry the game never filled (RewindBox saw 0x5A5A5A5A in Hogwarts Legacy) has a GPU address
+MemoryManager rejects outright, so FindOrCreateTexture always returns null, but GetInfo first logged "Invalid texture
+format" for it, on the GPU thread, after every pool write (thousands of lines a second). The address is now checked
+first with the same outcome: the ID is marked invalid until the pool changes. Mapped or merely unmapped addresses keep
+the upstream path.
+
+diff --git a/src/Ryujinx.Graphics.Gpu/Image/TexturePool.cs b/src/Ryujinx.Graphics.Gpu/Image/TexturePool.cs
+index bda0de8..1fc9a34 100644
+--- a/src/Ryujinx.Graphics.Gpu/Image/TexturePool.cs
++++ b/src/Ryujinx.Graphics.Gpu/Image/TexturePool.cs
+@@ -200,6 +200,14 @@ namespace Ryujinx.Graphics.Gpu.Image
+                         return ref descriptor;
+                     }
+ 
++                    // An address outside the GPU address space (a pool entry the game never filled, such as 0x5A5A...)
++                    // always makes FindOrCreateTexture return null. Reject it before GetInfo sizes and logs it.
++                    if (!MemoryManager.ValidateAddress(descriptor.UnpackAddress()))
++                    {
++                        _invalidMap.Set(id);
++                        return ref descriptor;
++                    }
++
+                     TextureInfo info = GetInfo(descriptor, out int layerSize);
+                     texture = PhysicalMemory.TextureCache.FindOrCreateTexture(_channel.MemoryManager, TextureSearchFlags.ForSampler, info, layerSize);
+ 
+diff --git a/src/Ryujinx.Graphics.Gpu/Memory/MemoryManager.cs b/src/Ryujinx.Graphics.Gpu/Memory/MemoryManager.cs
+index 62bb87b..2192a48 100644
+--- a/src/Ryujinx.Graphics.Gpu/Memory/MemoryManager.cs
++++ b/src/Ryujinx.Graphics.Gpu/Memory/MemoryManager.cs
+@@ -745,7 +745,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
+         /// </summary>
+         /// <param name="va">Address to validate</param>
+         /// <returns>True if the address is valid, false otherwise</returns>
+-        private static bool ValidateAddress(ulong va)
++        internal static bool ValidateAddress(ulong va)
+         {
+             return va < (1UL << AddressSpaceBits);
+         }

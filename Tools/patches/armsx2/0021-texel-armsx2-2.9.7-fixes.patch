@@ -1,0 +1,163 @@
+diff --git a/bin/resources/GameIndex.yaml b/bin/resources/GameIndex.yaml
+index 7f98ac9..6d710d2 100644
+--- a/bin/resources/GameIndex.yaml
++++ b/bin/resources/GameIndex.yaml
+@@ -2470,6 +2470,7 @@ SCAJ-20182:
+   region: "NTSC-Unk"
+   clampModes:
+     eeClampMode: 3 # Hangs otherwise: it needs the EE multiplier's one-ULP deficit, which the single-precision tier does not model.
++    vu1ClampMode: 2 # The sky's fog factor multiplies 0xFFFFFFFF, an ordinary number on the VU and a NaN to the host: without the clamp the fog goes full and the sky and Draconis turn grey.
+ SCAJ-20183:
+   name: "ワイルドアームズ ザ フィフスヴァンガード"
+   name-sort: "わいるどあーむず ざ ふぃふすゔぁんがーど"
+@@ -2519,6 +2520,7 @@ SCAJ-20193:
+   region: "NTSC-C-J"
+   clampModes:
+     eeClampMode: 3 # Hangs otherwise: it needs the EE multiplier's one-ULP deficit, which the single-precision tier does not model.
++    vu1ClampMode: 2 # The sky's fog factor multiplies 0xFFFFFFFF, an ordinary number on the VU and a NaN to the host: without the clamp the fog goes full and the sky and Draconis turn grey.
+ SCAJ-20194:
+   name: "Minna no Golf 4 [PlayStation2 the Best]"
+   region: "NTSC-Unk"
+@@ -8010,6 +8012,7 @@ SCKA-20100:
+   region: "NTSC-K"
+   clampModes:
+     eeClampMode: 3 # Hangs otherwise: it needs the EE multiplier's one-ULP deficit, which the single-precision tier does not model.
++    vu1ClampMode: 2 # The sky's fog factor multiplies 0xFFFFFFFF, an ordinary number on the VU and a NaN to the host: without the clamp the fog goes full and the sky and Draconis turn grey.
+ SCKA-20101:
+   name: "성검전설 4"
+   name-en: "Seiken Densetsu 4"
+@@ -8112,6 +8115,7 @@ SCKA-20119:
+   region: "NTSC-K"
+   clampModes:
+     eeClampMode: 3 # Hangs otherwise: it needs the EE multiplier's one-ULP deficit, which the single-precision tier does not model.
++    vu1ClampMode: 2 # The sky's fog factor multiplies 0xFFFFFFFF, an ordinary number on the VU and a NaN to the host: without the clamp the fog goes full and the sky and Draconis turn grey.
+ SCKA-20120:
+   name: "라쳇 & 클랭크 - 공구들고 바캉스" # Undumped on ReDump as of 2025-08-28
+   name-en: "Ratchet & Clank - Vacation with Tools" # Ratchet & Clank - Size Matters
+@@ -61899,6 +61903,7 @@ SLPS-25715:
+   region: "NTSC-J"
+   clampModes:
+     eeClampMode: 3 # Hangs otherwise: it needs the EE multiplier's one-ULP deficit, which the single-precision tier does not model.
++    vu1ClampMode: 2 # The sky's fog factor multiplies 0xFFFFFFFF, an ordinary number on the VU and a NaN to the host: without the clamp the fog goes full and the sky and Draconis turn grey.
+ SLPS-25716:
+   name: "デジモンセイバーズ アナザーミッション"
+   name-sort: "でじもんせいばーず あなざーみっしょん"
+@@ -62685,6 +62690,7 @@ SLPS-25841:
+   region: "NTSC-J"
+   clampModes:
+     eeClampMode: 3 # Hangs otherwise: it needs the EE multiplier's one-ULP deficit, which the single-precision tier does not model.
++    vu1ClampMode: 2 # The sky's fog factor multiplies 0xFFFFFFFF, an ordinary number on the VU and a NaN to the host: without the clamp the fog goes full and the sky and Draconis turn grey.
+   memcardFilters: # Allows import of non-DC Tales of Destiny data.
+     - "SLPS-25841"
+     - "SLPS-25842"
+@@ -62696,6 +62702,7 @@ SLPS-25842:
+   region: "NTSC-J"
+   clampModes:
+     eeClampMode: 3 # Hangs otherwise: it needs the EE multiplier's one-ULP deficit, which the single-precision tier does not model.
++    vu1ClampMode: 2 # The sky's fog factor multiplies 0xFFFFFFFF, an ordinary number on the VU and a NaN to the host: without the clamp the fog goes full and the sky and Draconis turn grey.
+   compat: 5
+   memcardFilters:
+     - "SLPS-25841"
+diff --git a/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm b/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm
+index 9d7e0f3..324f8ce 100644
+--- a/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm
++++ b/pcsx2/GS/Renderers/Metal/GSDeviceMTL.mm
+@@ -2792,8 +2792,14 @@ static bool usesStencil(GSHWDrawConfig::DestinationAlphaMode dstalpha)
+ 	if (config.tex && (config.ds == config.tex || config.rt == config.tex))
+ 		EndRenderPass(); // Barrier
+ 
+-	if (m_dev.features.broken_shader_depth && (config.depth.ztst >= ZTST_GEQUAL || config.depth.zwe))
+-		config.ps.zfloor = true; // Depth must always go through shader (see tfx vs for comment with details)
++	if (m_dev.features.broken_shader_depth)
++	{
++		// Depth must always go through shader (see tfx vs for comment with details)
++		if (config.depth.ztst >= ZTST_GEQUAL || config.depth.zwe)
++			config.ps.zfloor = true;
++		if (config.alpha_second_pass.depth.ztst >= ZTST_GEQUAL || config.alpha_second_pass.depth.zwe)
++			config.alpha_second_pass.ps.zfloor = true;
++	}
+ 
+ 	size_t vertsize = config.nverts * sizeof(*config.verts);
+ 	size_t idxsize = config.vs.UseFixedExpandIndexBuffer() ? 0 : (config.nindices * sizeof(*config.indices));
+@@ -2910,6 +2916,7 @@ static bool usesStencil(GSHWDrawConfig::DestinationAlphaMode dstalpha)
+ 			MREInitHWDraw(config, allocation);
+ 			SendHWDraw(config, m_current_render.encoder, index_buffer, index_buffer_offset, false, false);
+ 			config.ps.date = 3;
++			config.alpha_second_pass.ps.date = 3;
+ 			break;
+ 		}
+ 		case GSHWDrawConfig::DestinationAlphaMode::StencilOne:
+diff --git a/pcsx2/GS/Renderers/Metal/tfx.metal b/pcsx2/GS/Renderers/Metal/tfx.metal
+index 24f4f63..8e04903 100644
+--- a/pcsx2/GS/Renderers/Metal/tfx.metal
++++ b/pcsx2/GS/Renderers/Metal/tfx.metal
+@@ -144,7 +144,7 @@ constant bool PS_INTERIOR = PS_AA1 == AA1::TRIANGLE_SW_Z;
+ struct MainVSIn
+ {
+ 	float2 st [[attribute(GSMTLAttributeIndexST)]];
+-	float4 c  [[attribute(GSMTLAttributeIndexC)]];
++	uint4  c  [[attribute(GSMTLAttributeIndexC)]];
+ 	float  q  [[attribute(GSMTLAttributeIndexQ)]];
+ 	uint2  p  [[attribute(GSMTLAttributeIndexXY)]];
+ 	uint   z  [[attribute(GSMTLAttributeIndexZ)]];
+@@ -244,9 +244,9 @@ static MainVSOut vs_main_run(thread const MainVSIn& v, constant GSMTLMainVSUnifo
+ 	texture_coord(v, out, cb);
+ 
+ 	if (IIP)
+-		out.c = v.c;
++		out.c = float4(v.c);
+ 	else
+-		out.fc = v.c;
++		out.fc = float4(v.c);
+ 
+ 	out.t.z = v.f.x; // pack fog with texture
+ 
+@@ -273,7 +273,7 @@ static MainVSIn load_vertex(GSMTLMainVertex base)
+ {
+ 	MainVSIn out;
+ 	out.st = base.st;
+-	out.c = float4(base.rgba);
++	out.c = uint4(base.rgba);
+ 	out.q = base.q;
+ 	out.p = uint2(base.xy);
+ 	out.z = base.z;
+diff --git a/pcsx2/VU1microInterp.cpp b/pcsx2/VU1microInterp.cpp
+index 2b23240..ef83819 100644
+--- a/pcsx2/VU1microInterp.cpp
++++ b/pcsx2/VU1microInterp.cpp
+@@ -1592,7 +1592,8 @@ void InterpVU1::Execute(u32 cycles)
+ 		if (!threaded || !VU1Pipeline::Enabled() || !VU1Pipeline::Execute(cycles))
+ #endif
+ 			VU1Fast::Execute(cycles, startcycles, threaded);
+-		VU1.VI[REG_TPC].UL >>= 3;
++		// Texel 0021: wrap TPC as upstream 2.9.7 does for the classic loop (a stop after the last pair leaves pair 0).
++		VU1.VI[REG_TPC].UL = (VU1.VI[REG_TPC].UL & VU1_PROGMASK) >> 3;
+ 		VU1.nextBlockCycles = (VU1.cycle - cpuRegs.cycle) + 1;
+ #ifdef PCSX2_RECOMPILER_TESTS
+ 		vu1_trace::finish(trace);
+@@ -1641,7 +1642,8 @@ void InterpVU1::Execute(u32 cycles)
+ 		}
+ #endif
+ 	}
+-	VU1.VI[REG_TPC].UL >>= 3;
++	// TPC wraps: a stop after the last pair leaves pair 0, not 0x800.
++	VU1.VI[REG_TPC].UL = (VU1.VI[REG_TPC].UL & VU1_PROGMASK) >> 3;
+ 	VU1.nextBlockCycles = (VU1.cycle - cpuRegs.cycle) + 1;
+ 
+ #ifdef PCSX2_RECOMPILER_TESTS
+diff --git a/pcsx2/Vif_Codes.cpp b/pcsx2/Vif_Codes.cpp
+index 6f71cb3..1fca094 100644
+--- a/pcsx2/Vif_Codes.cpp
++++ b/pcsx2/Vif_Codes.cpp
+@@ -346,6 +346,11 @@ static __fi void _vifCode_MPG(int idx, u32 addr, const u32* data, int size)
+ 		memcpy(VUx.Micro + addr, data, vuMemSize - addr);
+ 		size -= (vuMemSize - addr) / 4;
+ 		data += (vuMemSize - addr) / 4;
++		// The rest wraps to address 0 and replaces code there too.
++		if (!idx)
++			CpuVU0->Clear(0, size * 4);
++		else
++			CpuVU1->Clear(0, size * 4);
+ 		memcpy(VUx.Micro, data, size * 4);
+ 
+ 		vifX.tag.addr = size * 4;

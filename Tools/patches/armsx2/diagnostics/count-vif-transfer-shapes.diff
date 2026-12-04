@@ -1,0 +1,66 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index b40664b..3376981 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -2606,6 +2606,7 @@ RETRO_API bool retro_unserialize(const void* data, size_t size)
+ 			return;
+ 		Error error;
+ 		ok = SaveState_UnzipFromBuffer(zip_data, static_cast<size_t>(zip_size), &error);
++		if (ok) { extern void TexelStartVifCensus(); TexelStartVifCensus(); }
+ 		if (!ok)
+ 			Console.ErrorFmt("retro_unserialize failed: {}", error.GetDescription());
+ 	}, true);
+diff --git a/pcsx2/Vif_Unpack.cpp b/pcsx2/Vif_Unpack.cpp
+index 33a05e0..02d3261 100644
+--- a/pcsx2/Vif_Unpack.cpp
++++ b/pcsx2/Vif_Unpack.cpp
+@@ -452,6 +452,40 @@ static void setMasks(const vifStruct& vif, const VIFregisters& v)
+ //
+ 
+ // size - size of the packet fragment incoming from DMAC.
++
++#include <map>
++#include <array>
++#include <vector>
++#include <atomic>
++static std::atomic_bool s_start_vif_census{false};
++void TexelStartVifCensus() { s_start_vif_census.store(true, std::memory_order_release); }
++static void RecordVifTransfer(const vifStruct& vif, const VIFregisters& regs, bool fill)
++{
++	using Key = std::array<u32,7>;
++	using Count = std::pair<u32,u32>;
++	static std::map<Key,Count> totals;
++	static u32 samples=0;
++	static bool active=false;
++	if (!active) {
++		if (!s_start_vif_census.exchange(false, std::memory_order_acquire)) return;
++		totals.clear(); samples=0; active=true;
++	}
++	const Key key{{vif.cmd&31u, static_cast<u32>(vif.usn), regs.mode, fill,
++		regs.cycle.wl, regs.cycle.cl, (vif.cmd&16) ? regs.mask : 0u}};
++	auto& seen=totals[key];
++	++seen.first;seen.second+=regs.num;
++	if (++samples!=16384) return;
++	std::vector<std::pair<Key,Count>> groups(totals.begin(),totals.end());
++	std::sort(groups.begin(),groups.end(),[](const auto& a,const auto& b){return a.second.second>b.second.second;});
++	u32 words=0;
++	for(const auto& group : groups)words+=group.second.second;
++	std::fprintf(stderr,"texel-vif-census transfers=%u vectors=%u distinct=%zu\n",samples,words,groups.size());
++	for(size_t i=0;i<std::min<size_t>(12,groups.size());++i){
++		const auto& [k,c]=groups[i];
++		std::fprintf(stderr,"texel-vif-shape format=%u usn=%u mode=%u fill=%u wl=%u cl=%u mask=%08x calls=%u vectors=%u\n",k[0],k[1],k[2],k[3],k[4],k[5],k[6],c.first,c.second);
++	}
++	active=false;
++}
+ template <int idx, bool doMode, bool isFill>
+ __ri void _nVifUnpackLoop(const u8* data)
+ {
+@@ -460,6 +494,8 @@ __ri void _nVifUnpackLoop(const u8* data)
+ 	VIFregisters& vifRegs = MTVU_VifXRegs;
+ 
+ 	// skipSize used for skipping writes only
++	if constexpr (idx == 1)
++		if (THREAD_VU1) RecordVifTransfer(vif, vifRegs, isFill);
+ 	const int skipSize = (vifRegs.cycle.cl - vifRegs.cycle.wl) * 16;
+ 
+ 	//DevCon.WriteLn("[%d][%d][%d][num=%d][upk=%d][cl=%d][bl=%d][skip=%d]", isFill, doMask, doMode, vifRegs.num, upkNum, vif.cl, blockSize, skipSize);

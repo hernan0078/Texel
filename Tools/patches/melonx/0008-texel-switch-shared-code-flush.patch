@@ -1,0 +1,25 @@
+diff --git a/src/Ryujinx.Cpu/Interpreter/InterpreterExecutionContext.cs b/src/Ryujinx.Cpu/Interpreter/InterpreterExecutionContext.cs
+index 30be710..5d209b9 100644
+--- a/src/Ryujinx.Cpu/Interpreter/InterpreterExecutionContext.cs
++++ b/src/Ryujinx.Cpu/Interpreter/InterpreterExecutionContext.cs
+@@ -15,6 +15,7 @@ namespace Ryujinx.Cpu.Interpreter
+         [DllImport(Library)] private static extern int nx_cpu_run(nint cpu, ulong pc, uint limit, out uint trap, out ulong fault);
+         [DllImport(Library)] private static extern int nx_cpu_reg(nint cpu, int index, void* value, int write);
+         [DllImport(Library)] private static extern int nx_cpu_flush(nint cpu, int code);
++        [DllImport(Library)] private static extern int nx_cpu_flush_generation(nint cpu, long mapping, long code);
+ 
+         private const int PcReg = 32, StateReg = 33, ControlReg = 34, StatusReg = 35,
+             TlsReg = 36, ReadOnlyTlsReg = 37, VectorReg = 64;
+@@ -156,7 +157,11 @@ namespace Ryujinx.Cpu.Interpreter
+                     nextCode = _process.CodeGeneration;
+                 if (mapping != nextMapping || tracking != nextTracking || code != nextCode)
+                 {
+-                    Check(nx_cpu_flush(_cpu, mapping != nextMapping || code != nextCode ? 1 : 0));
++                    // Code or mapping changes go through the generation call: the direct AArch64 engine resets its
++                    // process-wide block cache once per change, not once per guest thread (or per new thread).
++                    Check(mapping != nextMapping || code != nextCode
++                        ? nx_cpu_flush_generation(_cpu, nextMapping, nextCode)
++                        : nx_cpu_flush(_cpu, 0));
+                     (mapping, tracking, code) = (nextMapping, nextTracking, nextCode);
+                 }
+                 bool step = Interlocked.Exchange(ref _step, 0) != 0;

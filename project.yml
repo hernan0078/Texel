@@ -1,0 +1,287 @@
+name: Texel
+options:
+  bundleIdPrefix: app.texel
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+  preGenCommand: |
+    mkdir -p build
+    if test -f Texel/Resources/Secrets.plist; then
+      echo 'TEXEL_ARTWORK_CONFIG = $(SRCROOT)/Texel/Resources/Secrets.plist' > build/TexelArtwork.xcconfig
+    else
+      : > build/TexelArtwork.xcconfig
+    fi
+settings:
+  base:
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+fileGroups:
+  - Config
+packages:
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation
+    from: 0.9.19
+  SWCompression:
+    url: https://github.com/tsolomko/SWCompression
+    from: 4.8.6
+targets:
+  Texel:
+    type: application
+    platform: iOS
+    configFiles:
+      Debug: Config/CloudSync.xcconfig
+      Release: Config/CloudSync.xcconfig
+    sources:
+      - path: Texel
+        excludes: [Resources/Secrets.plist]
+      # On-phone Vita game decryption with the player's own keys (VitaDecryption.swift).
+      - path: Tools/vita-crypto
+        excludes: [test_vita_crypto.c, "*.md"]
+      # On-phone 3DS game decryption with the player's own aes_keys.txt (N3DSDecryption.swift).
+      - path: Tools/n3ds-crypto
+        excludes: [test_n3ds_crypto.c, "n3ds_fixture.*", "*.md"]
+      # .nsz/.xcz Switch games turned back into .nsp/.xci at import (SwitchCompressed.swift), with zstd's
+      # single-file decoder (Tools/nsz/fetch_zstd_decoder.sh).
+      - path: Tools/nsz
+        excludes: ["*.md", "*.sh", zstd/LICENSE]
+      - path: Cores/TexelArchive.xcframework/Licenses
+        type: folder
+        buildPhase: resources
+      - path: Cores/playjs
+        type: folder
+        buildPhase: resources
+    postBuildScripts:
+      # Core support files ship compressed and are unpacked on first use (BundledArchive.swift): PPSSPP's and
+      # Dolphin's data folders, and the Wii U shared fonts. The Wii U game profiles stay as plain files.
+      # Release builds also leave out Play! and its web build, which only run for PS2 games without a BIOS,
+      # a case Release turns into a "Add your PS2 BIOS" message (GameDetailView, LibretroCore.missingCore).
+      # Together this keeps the App Store download under 200 MB (Config/AppSize.md).
+      - name: Pack core data
+        basedOnDependencyAnalysis: false
+        inputFiles:
+          - $(SRCROOT)/Cores/ppsspp_assets
+          - $(SRCROOT)/Cores/dolphin_assets
+          - $(SRCROOT)/Cores/CemuData
+          - $(SRCROOT)/Cores/armsx2_data/patches.zip
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/ppsspp_assets.aar
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/dolphin_assets.aar
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/CemuFonts.aar
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/CemuData
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/armsx2_patches.zip
+        script: |
+          set -e
+          R="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+          C="$SRCROOT/Cores"
+          pack() {
+            out="$R/$1.aar"
+            if [ ! -f "$out" ] || [ -n "$(find "$2" -newer "$out" -print -quit)" ]; then
+              rm -f "$out" "$out.tmp"
+              /usr/bin/aa archive -d "$2" -o "$out.tmp" -a lzfse -exclude-name .DS_Store
+              mv "$out.tmp" "$out"
+            fi
+          }
+          pack ppsspp_assets "$C/ppsspp_assets"
+          pack dolphin_assets "$C/dolphin_assets"
+          pack CemuFonts "$C/CemuData/resources/sharedFonts"
+          # PCSX2's game patches for the PS2 core's widescreen and no-interlacing options (already compressed).
+          cp "$C/armsx2_data/patches.zip" "$R/armsx2_patches.zip"
+          rm -rf "$R/CemuData"
+          mkdir -p "$R/CemuData"
+          cp -R "$C/CemuData/gameProfiles" "$R/CemuData/gameProfiles"
+          if [ "$CONFIGURATION" = "Release" ]; then
+            rm -rf "$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH/play_libretro.framework" "$R/playjs"
+          fi
+      - name: Prepare optional artwork configuration
+        inputFiles: ["$(TEXEL_ARTWORK_CONFIG)"]
+        outputFiles: ["$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/Secrets.plist"]
+        script: |
+          /usr/bin/python3 - "$SCRIPT_INPUT_FILE_0" "$SCRIPT_OUTPUT_FILE_0" <<'PY'
+          import plistlib
+          import sys
+          from pathlib import Path
+
+          source, output = map(Path, sys.argv[1:])
+          artwork = {}
+          if source.is_file():
+              with source.open("rb") as config:
+                  key = plistlib.load(config).get("SteamGridDBKey")
+              if isinstance(key, str) and key:
+                  artwork["SteamGridDBKey"] = key
+          output.write_bytes(plistlib.dumps(artwork))
+          PY
+    dependencies:
+      - framework: Cores/TexelArchive.xcframework
+        embed: false
+      - package: ZIPFoundation
+      - package: SWCompression
+      - framework: Cores/mesen_libretro.xcframework
+        embed: true
+        link: false
+      - framework: Cores/mesens_libretro.xcframework
+        embed: true
+        link: false
+      - framework: Cores/clownmdemu_libretro.xcframework
+        embed: true
+        link: false
+      - framework: Cores/pcsx_rearmed_libretro.xcframework
+        embed: true
+        link: false
+      - framework: Cores/melonds_libretro.xcframework
+        embed: true
+        link: false
+      - framework: Cores/mupen64plus_next_libretro.xcframework
+        embed: true
+        link: false
+      # Dreamcast (Flycast, GPL-2.0-only) is held for version 1.1: the core stays in Cores/ but is not shipped in 1.0.
+      - framework: Cores/mgba_libretro.xcframework
+        embed: true
+        link: false
+      - framework: Cores/texel_vita_libretro.xcframework
+        embed: true
+        link: false
+      - framework: Cores/armsx2_libretro.xcframework
+        embed: true
+        link: false
+      - framework: Cores/MoltenVK.xcframework
+        embed: true
+        link: false
+      - framework: Cores/ppsspp_libretro.xcframework
+        embed: true
+        link: false
+      - framework: Cores/dolphin_libretro.xcframework
+        embed: true
+        link: false
+      - framework: Cores/play_libretro.xcframework
+        embed: true
+        link: false
+      - framework: Cores/azahar_libretro.xcframework
+        embed: true
+        link: false
+      - framework: Cores/TexelSwitch.xcframework
+        embed: true
+        link: false
+      # FFmpeg for Switch game videos, loaded by TexelSwitch at run time (Tools/switch-core/export-ffmpeg.sh).
+      - framework: Cores/libavutil.xcframework
+        embed: true
+        link: false
+      - framework: Cores/libavcodec.xcframework
+        embed: true
+        link: false
+      - framework: Cores/libswresample.xcframework
+        embed: true
+        link: false
+      - framework: Cores/Cemu.xcframework
+        embed: true
+        link: false
+    info:
+      path: Texel/Resources/Info.plist
+      properties:
+        CFBundleDisplayName: Texel
+        CFBundleShortVersionString: "1.0.4"
+        CFBundleVersion: "17"
+        UIAppFonts:
+          - Oxanium-Bold.ttf
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleExternalDisplayNonInteractive:
+              - UISceneConfigurationName: Game Display
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).ExternalGameSceneDelegate
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIUserInterfaceStyle: Dark
+        GCSupportsControllerUserInteraction: true
+        LSSupportsGameMode: true
+        GCSupportedGameControllers:
+          - ProfileName: ExtendedGamepad
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        TexelPrivacyPolicyURL: $(TEXEL_PRIVACY_POLICY_URL)
+        ITSAppUsesNonExemptEncryption: false
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSAppleMusicUsageDescription: Show the current song and artist, and control Apple Music playback while you play.
+        NSPhotoLibraryAddUsageDescription: Texel saves game screenshots to Photos when you choose Save Screenshot.
+        NSMotionUsageDescription: Wii and Vita games can use your iPhone’s tilt and rotation as controls.
+        # The Wii U and PS2 cores link SDL, which can use a microphone, camera and Bluetooth; App Store processing requires
+        # these strings even though iOS only asks when a game uses one of them.
+        NSMicrophoneUsageDescription: Some games use a console microphone. Texel only listens while you play a game that asks for it.
+        NSCameraUsageDescription: Some games use a console camera. Texel only uses it while you play a game that asks for it.
+        NSBluetoothAlwaysUsageDescription: Texel uses Bluetooth to connect game controllers.
+        LSApplicationQueriesSchemes: [spotify]
+        TexelSpotifyClientID: $(TEXEL_SPOTIFY_CLIENT_ID)
+        CFBundleURLTypes:
+          - CFBundleURLName: app.texel.emulator
+            CFBundleURLSchemes:
+              - texel
+          - CFBundleURLName: Texel Google Drive
+            CFBundleURLSchemes:
+              - com.googleusercontent.apps.$(TEXEL_GOOGLE_CLIENT_PREFIX)
+          - CFBundleURLName: Texel Dropbox
+            CFBundleURLSchemes:
+              - db-$(TEXEL_DROPBOX_APP_KEY)
+          - CFBundleURLName: Texel Spotify
+            CFBundleURLSchemes:
+              - app-texel-spotify-login
+        TexelGoogleClientPrefix: $(TEXEL_GOOGLE_CLIENT_PREFIX)
+        TexelDropboxAppKey: $(TEXEL_DROPBOX_APP_KEY)
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Delta Controller Skin
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - com.rileytestut.delta.skin
+          - CFBundleTypeName: Game or archive
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.data
+              - public.archive
+              - public.zip-archive
+              - org.7-zip.7-zip-archive
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: com.rileytestut.delta.skin
+            UTTypeDescription: Delta Controller Skin
+            UTTypeConformsTo: [public.data, public.content]
+            UTTypeTagSpecification:
+              public.filename-extension: [deltaskin]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.texel.emulator
+        DEVELOPMENT_TEAM: LSE6GR5F2W
+        # Increased Memory Limit and Extended Virtual Addressing (Switch engine heap and guest RAM, large games).
+        # The App ID has both since 1 Dec 2026. This Mac has no Apple account in Xcode, so the app is signed with
+        # explicit profiles made through the App Store Connect API: "Texel Development (memory)" (18 Pro, Duo, Air)
+        # here, and "Texel App Store (memory)" at export (build/appstore/ExportOptions*.plist).
+        CODE_SIGN_ENTITLEMENTS: Texel/Texel.entitlements
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: Apple Development
+        PROVISIONING_PROFILE_SPECIFIER: Texel Development (memory)
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: Texel
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        # Off for the app target: "Pack core data" reads whole core folders, which the script sandbox only allows
+        # one declared file at a time.
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        SWIFT_OBJC_BRIDGING_HEADER: Texel/Emulation/HardwareRender/Texel-Bridging-Header.h
+        HEADER_SEARCH_PATHS: [$(SRCROOT)/Cores/include, $(SRCROOT)/Tools/vita-crypto, $(SRCROOT)/Tools/n3ds-crypto, $(SRCROOT)/Tools/nsz]
+        # MetalFX spatial upscaling of hardware-rendered frames (TexelMetalFX.m). The Simulator SDK has no MetalFX.
+        "OTHER_LDFLAGS[sdk=iphoneos*]": $(inherited) -framework MetalFX -framework Metal
+        # Public policy page, deployed from website/ (see website/wrangler.jsonc). Shown next to the paywall's buttons.
+        TEXEL_PRIVACY_POLICY_URL: https://intrapixel.com/texel/privacy
+schemes:
+  Texel:
+    build:
+      targets:
+        Texel: all
+    run:
+      config: Debug
+      storeKitConfiguration: Config/Texel.storekit

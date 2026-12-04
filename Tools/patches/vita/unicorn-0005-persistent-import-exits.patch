@@ -1,0 +1,62 @@
+diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+index b4ffc6b..f2ffc8c 100644
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -662,6 +662,11 @@ See sample_ctl.c for a detailed example.
+     uc_ctl(uc, UC_CTL_READ(UC_CTL_UC_TIMEOUT, 1), (ptr))
+ #define uc_ctl_exits_enable(uc)                                                \
+     uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UC_USE_EXITS, 1), 1)
++// Keep translated stop boundaries across runs. Setting a new list or leaving
++// this mode flushes the cached translations, including blocks spanning a stop.
++#define UC_EXITS_PERSISTENT 2
++#define uc_ctl_exits_enable_persistent(uc)                                     \
++    uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UC_USE_EXITS, 1), UC_EXITS_PERSISTENT)
+ #define uc_ctl_exits_disable(uc)                                               \
+     uc_ctl(uc, UC_CTL_WRITE(UC_CTL_UC_USE_EXITS, 1), 0)
+ #define uc_ctl_get_exits_cnt(uc, ptr)                                          \
+diff --git a/qemu/softmmu/cpus.c b/qemu/softmmu/cpus.c
+index afb8bbe..be1fc36 100644
+--- a/qemu/softmmu/cpus.c
++++ b/qemu/softmmu/cpus.c
+@@ -221,10 +221,11 @@ void resume_all_vcpus(struct uc_struct* uc)
+     // clear the cache of the exits address, since the generated code
+     // at that address is to exit emulation, but not for the instruction there.
+     // if we dont do this, next time we cannot emulate at that address
+-    if (uc->use_exits) {
+-        g_tree_foreach(uc->ctl_exits, uc_exit_invalidate_iter, (void*)uc);
+-    } else {
++    // Persistent stops remain part of the translation until the list changes.
++    if (!uc->use_exits) {
+         uc_exit_invalidate_iter((gpointer)&uc->exits[uc->nested_level - 1], NULL, (gpointer)uc);
++    } else if (uc->use_exits != UC_EXITS_PERSISTENT) {
++        g_tree_foreach(uc->ctl_exits, uc_exit_invalidate_iter, (void*)uc);
+     }
+ 
+     cpu->created = false;
+diff --git a/uc.c b/uc.c
+index 8778953..8d0470e 100644
+--- a/uc.c
++++ b/uc.c
+@@ -2834,6 +2834,12 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+     case UC_CTL_UC_USE_EXITS: {
+         if (rw == UC_CTL_IO_WRITE) {
+             int use_exits = va_arg(args, int);
++            if (uc->init_done && use_exits != uc->use_exits &&
++                (use_exits == UC_EXITS_PERSISTENT || uc->use_exits == UC_EXITS_PERSISTENT)) {
++                UC_INIT(uc);
++                uc->tb_flush(uc);
++                restore_jit_state(uc);
++            }
+             uc->use_exits = use_exits;
+         } else {
+             err = UC_ERR_ARG;
+@@ -2885,6 +2891,9 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+             for (size_t i = 0; i < cnt; i++) {
+                 uc_add_exit(uc, exits[i]);
+             }
++            if (uc->use_exits == UC_EXITS_PERSISTENT) {
++                uc->tb_flush(uc);
++            }
+         } else {
+             err = UC_ERR_ARG;
+         }

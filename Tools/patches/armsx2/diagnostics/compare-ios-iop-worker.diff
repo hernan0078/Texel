@@ -1,0 +1,108 @@
+diff --git a/pcsx2/IopThread/IopThread.cpp b/pcsx2/IopThread/IopThread.cpp
+index 6d3460d..3f5bfcf 100644
+--- a/pcsx2/IopThread/IopThread.cpp
++++ b/pcsx2/IopThread/IopThread.cpp
+@@ -4,6 +4,11 @@
+ // The IOP thread object. The states, the sleep handshake and the deadlock argument are in IopThread.h.
+ 
+ #include "IopThread/IopThread.h"
++#if defined(__APPLE__)
++#include <pthread/qos.h>
++#include <cstdlib>
++#include <cstdio>
++#endif
+ 
+ #include "PerformanceMetrics.h"
+ #include "common/Assertions.h"
+@@ -227,6 +232,14 @@ namespace IopThread
+ 	{
+ 		// Per-thread setup, as in MTVU.cpp and MTGS.cpp.
+ 		Threading::SetNameOfCurrentThread(m_params.name);
++#if defined(__APPLE__)
++		if (std::getenv("TEXEL_IOP_WORKER"))
++		{
++			const int status = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
++			std::fprintf(stderr, "texel-iop-worker qos_result=%d utility=%d\n", status,
++				qos_class_self() == QOS_CLASS_UTILITY ? 1 : 0);
++		}
++#endif
+ 		PerformanceMetrics::AdpfRegisterCallingThread();
+ 		PageFaultHandler::InstallSecondaryThread();
+ 		FPControlRegister::SetCurrent(m_params.fpcr);
+diff --git a/pcsx2/IopThread/IopThreadVm.cpp b/pcsx2/IopThread/IopThreadVm.cpp
+index c039ed1..d056028 100644
+--- a/pcsx2/IopThread/IopThreadVm.cpp
++++ b/pcsx2/IopThread/IopThreadVm.cpp
+@@ -10,6 +10,11 @@
+ #include "DebugTools/Breakpoints.h"
+ #include "GSDumpReplayer.h"
+ #include "Host.h"
++#if defined(__APPLE__)
++#include <sys/sysctl.h>
++#include <cstdlib>
++#include <cstring>
++#endif
+ #include "Hw.h"
+ #include "IopCounters.h"
+ #include "IopDma.h"
+@@ -309,7 +314,26 @@ namespace IopThread
+ #else
+ 		constexpr bool is_arm64 = false;
+ #endif
+-		return MakeHostInfo(is_arm64, std::thread::hardware_concurrency(), VMManager::Internal::GetPerformanceCoreMask());
++		auto host = MakeHostInfo(is_arm64, std::thread::hardware_concurrency(), VMManager::Internal::GetPerformanceCoreMask());
++#if defined(__APPLE__)
++		if (!host.performance_cores && std::getenv("TEXEL_IOP_WORKER"))
++		{
++			int fast = 0;
++			size_t length = sizeof(fast);
++			if (sysctlbyname("hw.perflevel0.logicalcpu", &fast, &length, nullptr, 0) == 0 &&
++				length == sizeof(fast) && fast > 0 && static_cast<u32>(fast) <= host.total_cores)
++				host.performance_cores = static_cast<u32>(fast);
++			else
++			{
++				char device[64]{};
++				length = sizeof(device);
++				if (sysctlbyname("hw.machine", device, &length, nullptr, 0) == 0 &&
++					std::strcmp(device, "iPhone18,4") == 0 && host.total_cores == 6)
++					host.performance_cores = 2;
++			}
++		}
++#endif
++		return host;
+ 	}
+ 
+ 	VmConditions CurrentVmConditions()
+@@ -334,6 +358,13 @@ namespace IopThread
+ 	void ChooseModeFor(const HostCpuInfo& host, const VmConditions& vm)
+ 	{
+ 		SetMode(ResolveMode(EmuConfig, host, vm));
++#if defined(__APPLE__)
++		if (std::getenv("TEXEL_IOP_WORKER"))
++			std::fprintf(stderr, "texel-iop-mode chosen=%u enabled=%u mtvu=%u fast=%u total=%u lag=%d\n",
++				static_cast<unsigned>(s_mode), static_cast<unsigned>(EmuConfig.Speedhacks.iopThread),
++				static_cast<unsigned>(EmuConfig.Speedhacks.vuThread), host.performance_cores, host.total_cores,
++				EmuConfig.Speedhacks.iopThreadLag);
++#endif
+ 	}
+ 
+ 	void ChooseModeForReset()
+diff --git a/pcsx2/VMManager.cpp b/pcsx2/VMManager.cpp
+index de6a07b..ba3f0b4 100644
+--- a/pcsx2/VMManager.cpp
++++ b/pcsx2/VMManager.cpp
+@@ -909,6 +909,14 @@ void VMManager::LoadCoreSettings(SettingsInterface& si)
+ 	EmuConfig.GS.MaskUpscalingHacks();
+ 
+ 	// Force MTVU off when playing back GS dumps, it doesn't get used.
++#if defined(__APPLE__)
++	if (const char* mode = std::getenv("TEXEL_IOP_WORKER"))
++	{
++		EmuConfig.Speedhacks.iopThread = std::strcmp(mode, "off") != 0;
++		if (std::strcmp(mode, "tight") == 0)
++			EmuConfig.Speedhacks.iopThreadLag = IopThread::kDefaultLag;
++	}
++#endif
+ 	if (GSDumpReplayer::IsReplayingDump())
+ 		EmuConfig.Speedhacks.vuThread = false;
+ 

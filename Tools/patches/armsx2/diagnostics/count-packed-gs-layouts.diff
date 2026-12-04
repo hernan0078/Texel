@@ -1,0 +1,78 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index b40664b..3755371 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -2606,6 +2606,7 @@ RETRO_API bool retro_unserialize(const void* data, size_t size)
+ 			return;
+ 		Error error;
+ 		ok = SaveState_UnzipFromBuffer(zip_data, static_cast<size_t>(zip_size), &error);
++		if (ok) { extern void TexelMeasurePackedLayouts(); TexelMeasurePackedLayouts(); }
+ 		if (!ok)
+ 			Console.ErrorFmt("retro_unserialize failed: {}", error.GetDescription());
+ 	}, true);
+diff --git a/pcsx2/GS/GSState.cpp b/pcsx2/GS/GSState.cpp
+index f9bdabe..661068a 100644
+--- a/pcsx2/GS/GSState.cpp
++++ b/pcsx2/GS/GSState.cpp
+@@ -5230,6 +5230,53 @@ template void GSState::Transfer<1>(const u8* mem, u32 size);
+ template void GSState::Transfer<2>(const u8* mem, u32 size);
+ template void GSState::Transfer<3>(const u8* mem, u32 size);
+ 
++
++#include <atomic>
++#include <map>
++#include <tuple>
++namespace
++{
++	std::atomic_bool sample_packed_layouts{false};
++	using PackedLayout = std::tuple<u64, u32, u32, u32, u32>;
++	void CountPackedLayout(const GIFPath& path, u32 available, u32 prim)
++	{
++		if (!sample_packed_layouts.load(std::memory_order_relaxed))
++			return;
++		static std::map<PackedLayout, std::pair<u32, u32>> layouts;
++		static u32 sampled = 0;
++		const u32 remaining = path.nloop * path.nreg - path.reg;
++		const u32 count = std::min(available, remaining);
++		if (!count) return;
++		u64 regs = 0;
++		for (u32 i = 0; i < path.nreg; ++i)
++			regs |= static_cast<u64>(path.GetReg(i)) << (4 * i);
++		const u32 fragmented = path.reg != 0 || available < remaining;
++		const PackedLayout key{regs, path.nreg, path.type, prim, fragmented};
++		auto& [calls, qwords] = layouts[key];
++		++calls;
++		qwords += count;
++		sampled += count;
++		if (sampled < 1048576) return;
++		std::vector<std::pair<PackedLayout, std::pair<u32, u32>>> sorted(layouts.begin(), layouts.end());
++		std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b){ return a.second.second > b.second.second; });
++		std::fprintf(stderr, "texel-gs-layouts qwords=%u shapes=%zu\n", sampled, sorted.size());
++		for (size_t i=0; i < std::min<size_t>(12, sorted.size()); ++i)
++		{
++			const auto& [layout, hits] = sorted[i];
++			const auto [packed, nreg, type, prim_type, part] = layout;
++			std::fprintf(stderr, "texel-gs-layout regs=%llx nreg=%u type=%u prim=%u part=%u calls=%u qwords=%u\n",
++				static_cast<unsigned long long>(packed), nreg, type, prim_type, part, hits.first, hits.second);
++		}
++		sample_packed_layouts.store(false, std::memory_order_relaxed);
++		layouts.clear();
++		sampled=0;
++	}
++}
++void TexelMeasurePackedLayouts()
++{
++	sample_packed_layouts.store(true, std::memory_order_relaxed);
++}
++
+ template <int index>
+ void GSState::Transfer(const u8* mem, u32 size)
+ {
+@@ -5265,6 +5312,7 @@ void GSState::Transfer(const u8* mem, u32 size)
+ 			switch (path.tag.FLG)
+ 			{
+ 				case GIF_FLG_PACKED:
++					CountPackedLayout(path, size, m_env.PRIM.PRIM);
+ 					// get to the start of the loop
+ 					if (path.reg != 0)
+ 					{

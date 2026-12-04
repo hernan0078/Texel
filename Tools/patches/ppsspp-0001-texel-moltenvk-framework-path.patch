@@ -1,0 +1,13 @@
+diff --git a/Common/GPU/Vulkan/VulkanLoader.cpp b/Common/GPU/Vulkan/VulkanLoader.cpp
+index 3d89a3c..0c251c3 100644
+--- a/Common/GPU/Vulkan/VulkanLoader.cpp
++++ b/Common/GPU/Vulkan/VulkanLoader.cpp
+@@ -353,6 +353,8 @@ static constexpr DriverBlackListEntry g_gpuNameBlacklist[] = {
+ static const char * const so_names[] = {
+ #if PPSSPP_PLATFORM(IOS)
+ 	// Only reached by the libretro core. The app has no MoltenVK.
++	// Texel embeds MoltenVK as a framework next to the core.
++	"@executable_path/Frameworks/MoltenVK.framework/MoltenVK",
+ 	"@executable_path/Frameworks/libMoltenVK.dylib",
+ 	"MoltenVK",
+ #elif PPSSPP_PLATFORM(MAC)

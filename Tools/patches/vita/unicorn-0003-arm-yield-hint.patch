@@ -1,0 +1,27 @@
+diff --git a/qemu/target/arm/translate.c b/qemu/target/arm/translate.c
+index c049e19..0cf6220 100644
+--- a/qemu/target/arm/translate.c
++++ b/qemu/target/arm/translate.c
+@@ -8517,6 +8517,14 @@ DO_SMLAWX(SMLAWT, 1, 1)
+ 
+ static bool trans_YIELD(DisasContext *s, arg_YIELD *a)
+ {
++#ifdef CONFIG_TCG_INTERPRETER
++    /*
++     * A Unicorn engine executes one guest CPU. ARM allows this scheduling
++     * hint to act as a NOP. The QEMU round-robin exit below would reach
++     * Unicorn's invalid instruction handler for a valid ARM or Thumb YIELD.
++     */
++    return true;
++#else
+     /*
+      * When running single-threaded TCG code, use the helper to ensure that
+      * the next round-robin scheduled vCPU gets a crack.  When running in
+@@ -8528,6 +8536,7 @@ static bool trans_YIELD(DisasContext *s, arg_YIELD *a)
+         s->base.is_jmp = DISAS_YIELD;
+     }
+     return true;
++#endif
+ }
+ 
+ static bool trans_WFE(DisasContext *s, arg_WFE *a)

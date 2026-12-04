@@ -1,0 +1,93 @@
+diff --git a/src/Ryujinx.Cpu/Interpreter/InterpreterEngine.cs b/src/Ryujinx.Cpu/Interpreter/InterpreterEngine.cs
+index 3571649..ee8cad5 100644
+--- a/src/Ryujinx.Cpu/Interpreter/InterpreterEngine.cs
++++ b/src/Ryujinx.Cpu/Interpreter/InterpreterEngine.cs
+@@ -6,15 +6,27 @@ using System.Threading;
+ 
+ namespace Ryujinx.Cpu.Interpreter
+ {
+-    public sealed class InterpreterEngine(ITickSource ticks, int cacheMiB = 4) : ICpuEngine
++    public sealed class InterpreterEngine(ITickSource ticks, int cacheMiB = 4, bool limitLargeCaches = false) : ICpuEngine
+     {
+         public ICpuContext CreateCpuContext(IMemoryManager memoryManager, bool for64Bit)
+-            => new InterpreterCpuContext((MemoryManager)memoryManager, ticks, for64Bit, cacheMiB);
++            => new InterpreterCpuContext((MemoryManager)memoryManager, ticks, for64Bit, cacheMiB, limitLargeCaches);
+     }
+ 
+-    internal sealed class InterpreterCpuContext(MemoryManager memory, ITickSource ticks, bool a64, int cacheMiB) : ICpuContext
++    internal sealed class InterpreterCpuContext(MemoryManager memory, ITickSource ticks, bool a64, int cacheMiB, bool limitLargeCaches) : ICpuContext
+     {
+-        internal int CacheMiB => cacheMiB;
++        private int _allocatedCaches;
++
++        internal int AllocateThreadCacheMiB()
++        {
++            if (!limitLargeCaches) return cacheMiB;
++            return Interlocked.Increment(ref _allocatedCaches) switch
++            {
++                1 => 32,
++                2 or 3 => 12,
++                _ => 4
++            };
++        }
++
+         private long _codeGeneration;
+         internal long CodeGeneration => Volatile.Read(ref _codeGeneration);
+         internal MemoryManager Memory => memory;
+diff --git a/src/Ryujinx.Cpu/Interpreter/InterpreterExecutionContext.cs b/src/Ryujinx.Cpu/Interpreter/InterpreterExecutionContext.cs
+index 20c0c1f..30be710 100644
+--- a/src/Ryujinx.Cpu/Interpreter/InterpreterExecutionContext.cs
++++ b/src/Ryujinx.Cpu/Interpreter/InterpreterExecutionContext.cs
+@@ -40,7 +40,7 @@ namespace Ryujinx.Cpu.Interpreter
+                 var ram = memory.InterpreterRam;
+                 uint shift = (uint)ram.GuestWindowShift;
+                 Check(nx_cpu_create_with_windows(out _cpu, a64 ? 1 : 0, shift == 0 ? ram.Pointer : 0, ram.Size,
+-                    memory.InterpreterTablePointer, memory.AddressSpaceBits, memory.SparsePageTable ? Jit.MemoryManager.InterpreterLeafBits : 0, process.CacheMiB, GCHandle.ToIntPtr(_owner), &Track, &Counter, shift, shift == 0 ? null : &ResolveWindow));
++                    memory.InterpreterTablePointer, memory.AddressSpaceBits, memory.SparsePageTable ? Jit.MemoryManager.InterpreterLeafBits : 0, process.AllocateThreadCacheMiB(), GCHandle.ToIntPtr(_owner), &Track, &Counter, shift, shift == 0 ? null : &ResolveWindow));
+                 Pstate = a64 ? 0u : 0x10u;
+             }
+             catch
+diff --git a/src/Ryujinx.HLE/HOS/ArmProcessContextFactory.cs b/src/Ryujinx.HLE/HOS/ArmProcessContextFactory.cs
+index 96179ad..64c463a 100644
+--- a/src/Ryujinx.HLE/HOS/ArmProcessContextFactory.cs
++++ b/src/Ryujinx.HLE/HOS/ArmProcessContextFactory.cs
+@@ -58,7 +58,8 @@ namespace Ryujinx.HLE.HOS
+             int cacheMiB = IsShovelKnightV300 ? 32 : 4;
+             if (IsShovelKnightV300)
+                 Logger.Info?.Print(LogClass.Cpu, $"Shovel Knight v3.00 interpreter cache: {cacheMiB} MiB per guest thread");
+-            var engine = new InterpreterEngine(_tickSource, cacheMiB);
++            bool limitLargeCaches = _titleIdText == "0100633007d48000" && _displayVersion == "1.5.12620";
++            var engine = new InterpreterEngine(_tickSource, cacheMiB, limitLargeCaches);
+             IArmProcessContext processContext = new ArmProcessContext<MemoryManager>(pid, engine, _gpu, memory, addressSpaceSize, for64Bit);
+ 
+             DiskCacheLoadState = processContext.Initialize(_titleIdText, _displayVersion, _diskCacheEnabled, _codeAddress, _codeSize, _diskCacheSelector ?? "default");
+diff --git a/src/Ryujinx.Memory/DarwinGuestMemory.cs b/src/Ryujinx.Memory/DarwinGuestMemory.cs
+index 7451dc8..0c995b1 100644
+--- a/src/Ryujinx.Memory/DarwinGuestMemory.cs
++++ b/src/Ryujinx.Memory/DarwinGuestMemory.cs
+@@ -10,7 +10,7 @@ namespace Ryujinx.Memory
+     // even when an API needs a single host span across two of the ordinary windows.
+     internal sealed partial class DarwinGuestMemory : IDisposable
+     {
+-        internal const int WindowShift = 25;
++        internal const int WindowShift = 22;
+         private const ulong WindowSize = 1UL << WindowShift;
+         private const int ReadWrite = 3;
+         private const int NamedCreate = 0x020000;
+diff --git a/src/Texel.Switch/Texel.Switch.csproj b/src/Texel.Switch/Texel.Switch.csproj
+index 347179f..6432727 100644
+--- a/src/Texel.Switch/Texel.Switch.csproj
++++ b/src/Texel.Switch/Texel.Switch.csproj
+@@ -13,9 +13,9 @@
+     <ProjectReference Include="../Ryujinx.Audio.Backends.Apple/Ryujinx.Audio.Backends.Apple.csproj" />
+     <ProjectReference Include="../Ryujinx.Graphics.Vulkan/Ryujinx.Graphics.Vulkan.csproj" />
+     <ProjectReference Include="../Ryujinx.HLE/Ryujinx.HLE.csproj" />
+-    <!-- Leave room in the iOS address space for the separate 4 GiB guest RAM mapping. -->
+-    <RuntimeHostConfigurationOption Include="System.GC.HeapHardLimit" Value="268435456" />
+-    <RuntimeHostConfigurationOption Include="System.GC.RegionRange" Value="268435456" />
++    <!-- Bound the managed runtime while leaving address space for guest RAM windows. -->
++    <RuntimeHostConfigurationOption Include="System.GC.HeapHardLimit" Value="536870912" />
++    <RuntimeHostConfigurationOption Include="System.GC.RegionRange" Value="536870912" />
+     <DirectPInvoke Include="texel_switch_cpu" />
+     <NativeLibrary Include="$(TexelInterpreterArchive)" Condition="'$(TexelInterpreterArchive)' != ''" />
+   </ItemGroup>

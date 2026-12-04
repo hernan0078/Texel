@@ -1,0 +1,1927 @@
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -3,9 +3,18 @@
+ 
+ #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
+ 
++#include <algorithm>
++#include <bit>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <random>
+ #include <span>
+ #include <sstream>
++#include <type_traits>
+ #include <utility>
++#include <vector>
+ 
+ #include <fmt/ostream.h>
+ 
+@@ -19,8 +28,11 @@
+ #include "Core/HW/CPU.h"
+ #include "Core/Host.h"
+ #include "Core/PowerPC/Gekko.h"
++#include "Core/PowerPC/Interpreter/ExceptionUtils.h"
+ #include "Core/PowerPC/Interpreter/Interpreter.h"
++#include "Core/PowerPC/Interpreter/Interpreter_FPUtils.h"
+ #include "Core/PowerPC/Jit64Common/Jit64Constants.h"
++#include "Core/PowerPC/MMU.h"
+ #include "Core/PowerPC/PPCAnalyst.h"
+ #include "Core/PowerPC/PowerPC.h"
+ #include "Core/System.h"
+@@ -38,7 +50,8 @@
+   AllocCodeSpace(CODE_SIZE);
+   ResetFreeMemoryRanges();
+ 
+-  jo.enableBlocklink = false;
++  m_threaded = ThreadedModeWanted();
++  jo.enableBlocklink = m_threaded;
+ 
+   m_block_cache.Init();
+ 
+@@ -57,11 +70,29 @@
+   const u8* normal_entry = m_block_cache.Dispatch();
+   if (!normal_entry)
+   {
++    s_pending_indirect_slot = nullptr;
+     Jit(m_ppc_state.pc);
+     return;
+   }
++  if (s_pending_indirect_slot != nullptr)
++  {
++    // The previous block ended at an indirect exit that went here: remember it.
++    if (s_pending_indirect_address == m_ppc_state.pc &&
++        s_pending_indirect_generation == s_block_generation)
++    {
++      *s_pending_indirect_slot = {m_ppc_state.pc, s_block_generation, normal_entry};
++    }
++    s_pending_indirect_slot = nullptr;
++  }
+ 
+   auto& ppc_state = m_ppc_state;
++  if (m_threaded)
++  {
++    // The callbacks chain into each other (and into linked blocks) until one returns 0.
++    const auto callback = *reinterpret_cast<const AnyCallback*>(normal_entry);
++    callback(ppc_state, normal_entry + sizeof(callback));
++    return;
++  }
+   while (true)
+   {
+     const auto callback = *reinterpret_cast<const AnyCallback*>(normal_entry);
+@@ -232,13 +263,24 @@
+   if (!result)
+     return false;
+ 
+-  Write(HLEFunction, {m_system, address, result.hook_index});
++  if (m_threaded)
++  {
++    WriteAny(ThreadedWrap<CallbackCast(HLEFunction), HLEFunctionOperands>,
++             HLEFunctionOperands{m_system, address, result.hook_index});
++  }
++  else
++  {
++    Write(HLEFunction, {m_system, address, result.hook_index});
++  }
+ 
+   if (result.type != HLE::HookType::Replace)
+     return false;
+ 
+   js.downcountAmount += js.st.numCycles;
+-  WriteEndBlock();
++  if (m_threaded)
++    WriteThreadedEndBlock(1, 1);  // The replaced function decides where to go.
++  else
++    WriteEndBlock();
+   return true;
+ }
+ 
+@@ -379,6 +421,12 @@
+ 
+     if (!op.skip)
+     {
++      if (m_threaded)
++      {
++        DoJitThreadedOp(op, interpreter, power_pc);
++        continue;
++      }
++
+       if (IsDebuggingEnabled() && !cpu.IsStepping() &&
+           breakpoints.IsAddressBreakPoint(js.compilerPC))
+       {
+@@ -418,8 +466,17 @@
+   }
+   if (code_block.m_broken)
+   {
+-    Write(WriteBrokenBlockNPC, {nextPC});
+-    WriteEndBlock();
++    if (m_threaded)
++    {
++      WriteAny(ThreadedWrap<CallbackCast(WriteBrokenBlockNPC), WriteBrokenBlockNPCOperands>,
++               WriteBrokenBlockNPCOperands{nextPC});
++      WriteThreadedEndBlock(nextPC, 1);
++    }
++    else
++    {
++      Write(WriteBrokenBlockNPC, {nextPC});
++      WriteEndBlock();
++    }
+   }
+ 
+   if (HasWriteFailed())
+@@ -460,6 +517,9 @@
+   ClearCodeSpace();
+   ResetFreeMemoryRanges();
+   RefreshConfig();
++  // Every block is gone, so the mode can change here (e.g. when debugging gets turned on).
++  m_threaded = ThreadedModeWanted();
++  jo.enableBlocklink = m_threaded;
+   Host_JitCacheInvalidation();
+ }
+ 
+@@ -480,4 +540,1252 @@
+ 
+   // TODO C++20: std::ostringstream::view()
+   DEBUG_LOG_FMT(DYNA_REC, "{}", std::move(stream).str());
++}
++
++// ---------------------------------------------------------------------------------------------
++// Texel: threaded mode (see CachedInterpreter.h).
++
++#if defined(__clang__) && defined(__has_cpp_attribute)
++#if __has_cpp_attribute(clang::musttail)
++#define TEXEL_CI_THREADED 1
++#endif
++#endif
++
++#ifdef TEXEL_CI_THREADED
++// Jumps to the callback stored at `next` (a const u8*). The tail call keeps the stack flat.
++#define TEXEL_CI_JUMP(next)                                                                        \
++  [[clang::musttail]] return (*reinterpret_cast<const AnyCallback*>(next))(                        \
++      ppc_state, (next) + sizeof(AnyCallback))
++#else
++#define TEXEL_CI_JUMP(next)                                                                        \
++  return (*reinterpret_cast<const AnyCallback*>(next))(ppc_state, (next) + sizeof(AnyCallback))
++#endif
++
++bool CachedInterpreter::ThreadedModeWanted() const
++{
++#ifdef TEXEL_CI_THREADED
++  // Debugging features (breakpoints, profiling, the block viewer) keep the classic layout.
++  return !PowerPC::TexelClassicInterpreter() && !IsDebuggingEnabled();
++#else
++  return false;
++#endif
++}
++
++void CachedInterpreter::WriteThreadedLink(u8* slot, const u8* entry)
++{
++  reinterpret_cast<ThreadedLinkSlot*>(slot)->entry = entry;
++}
++
++template <bool write_pc>
++s32 CachedInterpreter::ThreadedInterpret(PowerPC::PowerPCState& ppc_state, const void* operands)
++{
++  const auto& op = *static_cast<const InterpretOperands*>(operands);
++  if constexpr (write_pc)
++  {
++    ppc_state.pc = op.current_pc;
++    ppc_state.npc = op.current_pc + 4;
++  }
++  op.func(op.interpreter, op.inst);
++  const u8* const next = static_cast<const u8*>(operands) + sizeof(InterpretOperands);
++  TEXEL_CI_JUMP(next);
++}
++
++template <auto callback, class Operands>
++s32 CachedInterpreter::ThreadedWrap(PowerPC::PowerPCState& ppc_state, const void* operands)
++{
++  const s32 distance = callback(ppc_state, *static_cast<const Operands*>(operands));
++  if (distance == 0)
++    return 0;
++  const u8* const next = static_cast<const u8*>(operands) - sizeof(AnyCallback) + distance;
++  TEXEL_CI_JUMP(next);
++}
++
++template <void (*func)(Interpreter&, UGeckoInstruction)>
++s32 CachedInterpreter::ThreadedDirect(PowerPC::PowerPCState& ppc_state, const void* operands)
++{
++  const auto& op = *static_cast<const ThreadedDirectOperands*>(operands);
++  func(op.interpreter, op.inst);
++  const u8* const next = static_cast<const u8*>(operands) + sizeof(ThreadedDirectOperands);
++  TEXEL_CI_JUMP(next);
++}
++
++// The work of EndBlock<false>, then the entry of the next block if the classic Run loop would
++// dispatch to it right away: time left in the slice, CPU still running, same MSR feature flags,
++// and the new PC is one of the exits this block was linked to.
++// Callers check MMCR0/MMCR1 first and go to ThreadedEndBlockPerfMon when either is set, so that
++// the common path makes no calls (and needs no stack frame).
++template <bool perfmon>
++const u8* CachedInterpreter::ThreadedEndBlockNext(PowerPC::PowerPCState& ppc_state,
++                                                  const ThreadedEndBlockOperands& operands)
++{
++  ppc_state.pc = ppc_state.npc;
++  ppc_state.downcount -= operands.downcount;
++  if constexpr (perfmon)
++  {
++    PowerPC::UpdatePerformanceMonitor(operands.downcount, operands.num_load_stores,
++                                      operands.num_fp_inst, ppc_state);
++  }
++  if (ppc_state.downcount <= 0 || *operands.cpu_state != CPU::State::Running ||
++      ppc_state.feature_flags != operands.feature_flags)
++  {
++    return nullptr;
++  }
++  const u32 pc = ppc_state.pc;
++  if (pc == operands.links[0].address)
++    return operands.links[0].entry;
++  if (pc == operands.links[1].address)
++    return operands.links[1].entry;
++  if (pc == operands.indirect.address && operands.indirect.generation == s_block_generation)
++    return operands.indirect.entry;
++  // The callbacks live in writable memory that belongs to this interpreter.
++  s_pending_indirect_slot = const_cast<ThreadedIndirectSlot*>(&operands.indirect);
++  s_pending_indirect_address = pc;
++  s_pending_indirect_generation = s_block_generation;
++  return nullptr;
++}
++
++// The end of a block: `end` is a ThreadedEndBlockOperands. Returns from the callback or jumps on.
++#define TEXEL_CI_END_BLOCK(end)                                                                    \
++  do                                                                                               \
++  {                                                                                                \
++    if ((ppc_state.spr[SPR_MMCR0] | ppc_state.spr[SPR_MMCR1]) != 0) [[unlikely]]                   \
++    {                                                                                              \
++      [[clang::musttail]] return ThreadedEndBlockPerfMon(ppc_state, &(end));                       \
++    }                                                                                              \
++    const u8* const next_block = ThreadedEndBlockNext<false>(ppc_state, (end));                    \
++    if (next_block == nullptr)                                                                     \
++      return 0;                                                                                    \
++    TEXEL_CI_JUMP(next_block);                                                                     \
++  } while (false)
++
++s32 CachedInterpreter::ThreadedEndBlockPerfMon(PowerPC::PowerPCState& ppc_state,
++                                               const void* operands)
++{
++  const u8* const next =
++      ThreadedEndBlockNext<true>(ppc_state, *static_cast<const ThreadedEndBlockOperands*>(operands));
++  if (next == nullptr)
++    return 0;
++  TEXEL_CI_JUMP(next);
++}
++
++s32 CachedInterpreter::ThreadedEndBlock(PowerPC::PowerPCState& ppc_state, const void* operands)
++{
++  TEXEL_CI_END_BLOCK(*static_cast<const ThreadedEndBlockOperands*>(operands));
++}
++
++// bx, bclrx and bcctrx followed by the end of the block, in one callback (bcx: ThreadedBC). Same
++// results as Interpret<true> + Interpreter::b* + EndBlock (branch watch is off, which the JIT cache
++// is cleared for whenever it changes).
++template <CachedInterpreter::ThreadedBranch kind>
++s32 CachedInterpreter::ThreadedBranchAndEnd(PowerPC::PowerPCState& ppc_state,
++                                            const void* operands)
++{
++  const auto& op = *static_cast<const ThreadedBranchOperands*>(operands);
++  const UGeckoInstruction inst = op.inst;
++  const u32 pc = op.current_pc;
++  u32 npc = pc + 4;
++  if constexpr (kind == ThreadedBranch::B)
++  {
++    if (inst.LK)
++      LR(ppc_state) = pc + 4;
++    npc = op.target;
++  }
++  else if constexpr (kind == ThreadedBranch::BCLR)
++  {
++    if ((inst.BO_2 & BO_DONT_DECREMENT_FLAG) == 0)
++      CTR(ppc_state)--;
++
++    const u32 counter = ((inst.BO_2 >> 2) | ((CTR(ppc_state) != 0) ^ (inst.BO_2 >> 1))) & 1;
++    const u32 condition =
++        ((inst.BO_2 >> 4) | (ppc_state.cr.GetBit(inst.BI_2) == ((inst.BO_2 >> 3) & 1))) & 1;
++
++    if ((counter & condition) != 0)
++    {
++      npc = LR(ppc_state) & (~3);
++      if (inst.LK_3)
++        LR(ppc_state) = pc + 4;
++    }
++  }
++  else  // BCCTR
++  {
++    const u32 condition =
++        ((inst.BO_2 >> 4) | (ppc_state.cr.GetBit(inst.BI_2) == ((inst.BO_2 >> 3) & 1))) & 1;
++
++    if (condition != 0)
++    {
++      npc = CTR(ppc_state) & (~3);
++      if (inst.LK_3)
++        LR(ppc_state) = pc + 4;
++    }
++  }
++  ppc_state.npc = npc;
++  TEXEL_CI_END_BLOCK(op.end);
++}
++
++CachedInterpreter::ThreadedEndBlockOperands
++CachedInterpreter::MakeThreadedEndBlockOperands(u32 exit0, u32 exit1) const
++{
++  // An address that is never a PC (it is not 4-byte aligned) marks an unused link slot.
++  ThreadedEndBlockOperands operands{};
++  operands.downcount = js.downcountAmount;
++  operands.num_load_stores = js.numLoadStoreInst;
++  operands.num_fp_inst = js.numFloatingPointInst;
++  operands.feature_flags = js.curBlock->feature_flags;
++  operands.cpu_state = m_system.GetCPU().GetStatePtr();
++  operands.links[0] = {exit0, nullptr};
++  operands.links[1] = {exit1, nullptr};
++  operands.indirect = {1, 0, nullptr};
++  return operands;
++}
++
++// `operands_begin` is where the operands of the callback just written start; the link slots are
++// at `links_offset` inside them.
++void CachedInterpreter::RegisterThreadedLinks(u8* operands_begin, std::size_t links_offset)
++{
++  if (HasWriteFailed())
++    return;
++  auto* const links = reinterpret_cast<ThreadedLinkSlot*>(operands_begin + links_offset);
++  for (int i = 0; i < 2; ++i)
++  {
++    if ((links[i].address & 3) != 0)
++      continue;
++    JitBlock::LinkData link_data{};
++    link_data.exitPtrs = reinterpret_cast<u8*>(&links[i]);
++    link_data.exitAddress = links[i].address;
++    link_data.linkStatus = false;
++    link_data.call = false;
++    js.curBlock->linkData.push_back(link_data);
++  }
++}
++
++void CachedInterpreter::WriteThreadedEndBlock(u32 exit0, u32 exit1)
++{
++  u8* const operands_begin = GetWritableCodePtr() + sizeof(AnyCallback);
++  WriteAny(ThreadedEndBlock, MakeThreadedEndBlockOperands(exit0, exit1));
++  RegisterThreadedLinks(operands_begin, offsetof(ThreadedEndBlockOperands, links));
++}
++
++bool CachedInterpreter::WriteThreadedBranch(const PPCAnalyst::CodeOp& op)
++{
++  const UGeckoInstruction inst = op.inst;
++  const u32 pc = op.address;
++  const auto func = Interpreter::GetInterpreterOp(inst);
++  AnyCallback callback;
++  u32 target = 0;
++  u32 exit0 = pc + 4, exit1 = 1;
++  if (func == &Interpreter::bx)
++  {
++    callback = ThreadedBranchAndEnd<ThreadedBranch::B>;
++    target = u32(SignExt26(inst.LI << 2));
++    if (!inst.AA)
++      target += pc;
++    exit0 = target;
++  }
++  else if (func == &Interpreter::bcx)
++  {
++    callback = GetThreadedBCCallback(inst);
++    target = u32(SignExt16(s16(inst.BD << 2)));
++    if (!inst.AA)
++      target += pc;
++    exit0 = target;
++    exit1 = pc + 4;
++  }
++  else if (func == &Interpreter::bclrx)
++  {
++    callback = ThreadedBranchAndEnd<ThreadedBranch::BCLR>;
++  }
++  else if (func == &Interpreter::bcctrx)
++  {
++    callback = ThreadedBranchAndEnd<ThreadedBranch::BCCTR>;
++  }
++  else
++  {
++    return false;
++  }
++
++  ThreadedBranchOperands operands{};
++  operands.end = MakeThreadedEndBlockOperands(exit0, exit1);
++  operands.current_pc = pc;
++  operands.inst = inst;
++  operands.target = target;
++  u8* const operands_begin = GetWritableCodePtr() + sizeof(AnyCallback);
++  WriteAny(callback, operands);
++  RegisterThreadedLinks(operands_begin, offsetof(ThreadedBranchOperands, end) +
++                                            offsetof(ThreadedEndBlockOperands, links));
++  return true;
++}
++
++void CachedInterpreter::DoJitThreadedOp(const PPCAnalyst::CodeOp& op, Interpreter& interpreter,
++                                        PowerPC::PowerPCManager& power_pc)
++{
++  // Same sequence as the classic DoJit loop (breakpoints never apply: no debugging here).
++  if (!js.firstFPInstructionFound && (op.opinfo->flags & FL_USE_FPU) != 0)
++  {
++    WriteAny(ThreadedCheckFPU, CheckHaltOperands{power_pc, js.compilerPC, js.downcountAmount});
++    js.firstFPInstructionFound = true;
++  }
++
++  const auto func = Interpreter::GetInterpreterOp(op.inst);
++  if ((jo.memcheck && (op.opinfo->flags & FL_LOADSTORE) != 0) ||
++      (!op.canEndBlock && ShouldHandleFPExceptionForInstruction(&op)))
++  {
++    const InterpretAndCheckExceptionsOperands operands = {
++        {interpreter, func, js.compilerPC, op.inst}, power_pc, js.downcountAmount};
++    if (op.canEndBlock)
++    {
++      WriteAny(ThreadedWrap<CallbackCast(InterpretAndCheckExceptions<true>),
++                            InterpretAndCheckExceptionsOperands>,
++               operands);
++    }
++    else
++    {
++      WriteAny(ThreadedWrap<CallbackCast(InterpretAndCheckExceptions<false>),
++                            InterpretAndCheckExceptionsOperands>,
++               operands);
++    }
++  }
++  else if (op.canEndBlock)
++  {
++    if (!op.branchIsIdleLoop && !IsBranchWatchEnabled() && WriteThreadedBranch(op))
++      return;
++    WriteAny(ThreadedInterpret<true>, InterpretOperands{interpreter, func, js.compilerPC, op.inst});
++  }
++  else if (const AnyCallback alu = GetThreadedAluCallback(op.inst))
++  {
++    const UGeckoInstruction inst = op.inst;
++    ThreadedAluOperands operands{};
++    operands.d = static_cast<u8>(inst.RD);  // also RS
++    operands.a = static_cast<u8>(inst.RA);
++    operands.b = static_cast<u8>(inst.RB);
++    operands.sh = static_cast<u8>(inst.SH);
++    switch (inst.OPCD)
++    {
++    case 14:  // addi
++    case 15:  // addis
++    case 11:  // cmpi
++      operands.imm = u32(s32{inst.SIMM_16});
++      break;
++    case 20:  // rlwimix
++    case 21:  // rlwinmx
++      operands.imm = MakeRotationMask(inst.MB, inst.ME);
++      break;
++    default:
++      operands.imm = inst.UIMM;
++      break;
++    }
++    operands.inst = inst;
++    WriteAny(alu, operands);
++  }
++  else if (const AnyCallback mem = GetThreadedMemCallback(op.inst))
++  {
++    const UGeckoInstruction inst = op.inst;
++    WriteAny(mem, MakeThreadedMemOperands(m_mmu, inst));
++  }
++  else if (const AnyCallback direct = GetThreadedDirectCallback(op.inst))
++  {
++    WriteAny(direct, ThreadedDirectOperands{interpreter, op.inst});
++  }
++  else
++  {
++    WriteAny(ThreadedInterpret<false>, InterpretOperands{interpreter, func, js.compilerPC, op.inst});
++  }
++
++  if (op.branchIsIdleLoop)
++  {
++    WriteAny(ThreadedWrap<CallbackCast(CheckIdle), CheckIdleOperands>,
++             CheckIdleOperands{m_system.GetCoreTiming(), js.blockStart});
++  }
++  if (op.canEndBlock)
++  {
++    u32 exit0 = op.address + 4, exit1 = 1;
++    if (op.inst.OPCD == 18 || op.inst.OPCD == 16)
++    {
++      exit1 = exit0;
++      exit0 = op.branchTo;
++    }
++    WriteThreadedEndBlock(exit0, exit1);
++  }
++}
++
++// Instructions that get a callback calling their Interpreter function directly (which the
++// compiler can inline) instead of through a function pointer. Anything else works the same
++// through ThreadedInterpret<false>.
++#define TEXEL_CI_DIRECT_OPS(X)                                                                     \
++  X(addi) X(addic) X(addic_rc) X(addis) X(andi_rc) X(andis_rc) X(cmpi) X(cmpli) X(mulli) X(ori)    \
++  X(oris) X(subfic) X(xori) X(xoris) X(rlwimix) X(rlwinmx) X(rlwnmx) X(andx) X(andcx) X(cmp)      \
++  X(cmpl) X(cntlzwx) X(eqvx) X(extsbx) X(extshx) X(nandx) X(norx) X(orx) X(orcx) X(slwx)         \
++  X(srawx) X(srawix) X(srwx) X(xorx) X(addx) X(addcx) X(addex) X(addmex) X(addzex) X(divwx)       \
++  X(divwux) X(mulhwx) X(mulhwux) X(mullwx) X(negx) X(subfx) X(subfcx) X(subfex) X(subfmex)        \
++  X(subfzex) X(lbz) X(lbzu) X(lfd) X(lfdu) X(lfs) X(lfsu) X(lha) X(lhau) X(lhz) X(lhzu) X(lwz)   \
++  X(lwzu) X(stb) X(stbu) X(stfd) X(stfdu) X(stfs) X(stfsu) X(sth) X(sthu) X(stw) X(stwu)          \
++  X(lbzux) X(lbzx) X(lfdux) X(lfdx) X(lfsux) X(lfsx) X(lhaux) X(lhax) X(lhbrx) X(lhzux) X(lhzx)  \
++  X(lwbrx) X(lwzux) X(lwzx) X(stbux) X(stbx) X(stfdux) X(stfdx) X(stfiwx) X(stfsux) X(stfsx)      \
++  X(sthbrx) X(sthux) X(sthx) X(stwbrx) X(stwux) X(stwx) X(lmw) X(stmw) X(dcbt) X(dcbtst)          \
++  X(psq_l) X(psq_lu) X(psq_st) X(psq_stu) X(psq_lx) X(psq_stx) X(psq_lux) X(psq_stux) X(ps_div)   \
++  X(ps_sub) X(ps_add) X(ps_sel) X(ps_res) X(ps_mul) X(ps_rsqrte) X(ps_msub) X(ps_madd)            \
++  X(ps_nmsub) X(ps_nmadd) X(ps_neg) X(ps_mr) X(ps_nabs) X(ps_abs) X(ps_sum0) X(ps_sum1)           \
++  X(ps_muls0) X(ps_muls1) X(ps_madds0) X(ps_madds1) X(ps_cmpu0) X(ps_cmpo0) X(ps_cmpu1)           \
++  X(ps_cmpo1) X(ps_merge00) X(ps_merge01) X(ps_merge10) X(ps_merge11) X(faddsx) X(fdivsx)         \
++  X(fmaddsx) X(fmsubsx) X(fmulsx) X(fnmaddsx) X(fnmsubsx) X(fresx) X(fsubsx) X(fabsx) X(fcmpo)    \
++  X(fcmpu) X(fctiwx) X(fctiwzx) X(fmrx) X(fnabsx) X(fnegx) X(frspx) X(faddx) X(fdivx) X(fmaddx)  \
++  X(fmsubx) X(fmulx) X(fnmaddx) X(fnmsubx) X(frsqrtex) X(fselx) X(fsubx) X(mfcr) X(mtcrf)         \
++  X(mfspr) X(mtspr) X(mftb) X(mfmsr) X(crand) X(crandc) X(creqv) X(crnand) X(crnor) X(cror)       \
++  X(crorc) X(crxor) X(mcrf) X(mcrxr) X(mffsx) X(mtfsfx) X(mtfsfix) X(mtfsb0x) X(mtfsb1x)          \
++  X(mcrfs) X(sync) X(eieio) X(dcbf) X(dcbst) X(dcbi) X(dcbz) X(dcbz_l) X(icbi) X(lwarx)           \
++  X(stwcxd) X(isync)
++
++CachedInterpreter::AnyCallback
++CachedInterpreter::GetThreadedDirectCallback(UGeckoInstruction inst)
++{
++  using Func = Interpreter::Instruction;
++  using KV = std::pair<Func, AnyCallback>;
++#define TEXEL_CI_DIRECT_KV(name) KV{&Interpreter::name, ThreadedDirect<&Interpreter::name>},
++  static const std::vector<KV> table = [] {
++    std::vector<KV> t{TEXEL_CI_DIRECT_OPS(TEXEL_CI_DIRECT_KV)};
++    std::ranges::sort(t, {}, [](const KV& kv) { return reinterpret_cast<std::uintptr_t>(kv.first); });
++    return t;
++  }();
++#undef TEXEL_CI_DIRECT_KV
++  const Func func = Interpreter::GetInterpreterOp(inst);
++  const auto it = std::ranges::lower_bound(
++      table, reinterpret_cast<std::uintptr_t>(func), {},
++      [](const KV& kv) { return reinterpret_cast<std::uintptr_t>(kv.first); });
++  if (it != table.end() && it->first == func)
++    return it->second;
++  return nullptr;
++}
++
++s32 CachedInterpreter::ThreadedCheckFPUSlow(PowerPC::PowerPCState& ppc_state,
++                                            const void* operands)
++{
++  return CheckFPU(ppc_state, *static_cast<const CheckHaltOperands*>(operands));
++}
++
++s32 CachedInterpreter::ThreadedCheckFPU(PowerPC::PowerPCState& ppc_state, const void* operands)
++{
++  if (!ppc_state.msr.FP) [[unlikely]]
++  {
++    [[clang::musttail]] return ThreadedCheckFPUSlow(ppc_state, operands);
++  }
++  const u8* const next = static_cast<const u8*>(operands) + sizeof(CheckHaltOperands);
++  TEXEL_CI_JUMP(next);
++}
++
++// D-form loads and stores with their fields decoded at compile time. Same steps as the
++// Interpreter functions they replace (Interpreter_LoadStore.cpp): effective address, alignment
++// check for floating point, MMU access (direct for plain RAM, MMU::*Slow otherwise), and register
++// writes skipped when the access raised a DSI.
++template <CachedInterpreter::ThreadedMemOp kind, bool update>
++s32 CachedInterpreter::ThreadedMemSlow(PowerPC::PowerPCState& ppc_state, const void* operands)
++{
++  using Op = ThreadedMemOp;
++  const auto& op = *static_cast<const ThreadedMemOperands*>(operands);
++  const u8* const next = static_cast<const u8*>(operands) + sizeof(ThreadedMemOperands);
++  PowerPC::MMU& mmu = op.mmu;
++
++  const u32 base = (update || op.ra_nonzero) ? ppc_state.gpr[op.ra] : 0;
++  const u32 address = base + u32(op.simm);
++
++  constexpr bool is_fp = kind == Op::LFS || kind == Op::LFD || kind == Op::STFS || kind == Op::STFD;
++  if constexpr (is_fp)
++  {
++    if ((address & 0b11) != 0)
++    {
++      GenerateAlignmentException(ppc_state, address);
++      TEXEL_CI_JUMP(next);
++    }
++  }
++
++  constexpr bool is_store =
++      kind == Op::STW || kind == Op::STB || kind == Op::STH || kind == Op::STFS || kind == Op::STFD;
++  using T = std::conditional_t<
++      kind == Op::LBZ || kind == Op::STB, u8,
++      std::conditional_t<kind == Op::LHZ || kind == Op::LHA || kind == Op::STH, u16,
++                         std::conditional_t<kind == Op::LFD || kind == Op::STFD, u64, u32>>>;
++
++  if constexpr (is_store)
++  {
++    Common::MakeAtLeastU32<T> value;
++    if constexpr (kind == Op::STFS)
++      value = ConvertToSingle(ppc_state.ps[op.rt].PS0AsU64());
++    else if constexpr (kind == Op::STFD)
++      value = ppc_state.ps[op.rt].PS0AsU64();
++    else
++      value = ppc_state.gpr[op.rt];
++
++    if (u8* const host = mmu.GetFastDataPointer(address, sizeof(T), ppc_state.msr.Hex)) [[likely]]
++    {
++      T swapped;
++      if constexpr (sizeof(T) == 1)
++        swapped = static_cast<T>(value);
++      else if constexpr (sizeof(T) == 2)
++        swapped = Common::swap16(static_cast<u16>(value));
++      else if constexpr (sizeof(T) == 4)
++        swapped = Common::swap32(static_cast<u32>(value));
++      else
++        swapped = Common::swap64(value);
++      std::memcpy(host, &swapped, sizeof(T));
++    }
++    else
++    {
++      mmu.WriteSlow<T>(value, address);
++    }
++    if constexpr (update)
++    {
++      if (!(ppc_state.Exceptions & EXCEPTION_DSI))
++        ppc_state.gpr[op.ra] = address;
++    }
++  }
++  else
++  {
++    T value;
++    if (u8* const host = mmu.GetFastDataPointer(address, sizeof(T), ppc_state.msr.Hex)) [[likely]]
++    {
++      std::memcpy(&value, host, sizeof(T));
++      if constexpr (sizeof(T) == 2)
++        value = Common::swap16(value);
++      else if constexpr (sizeof(T) == 4)
++        value = Common::swap32(value);
++      else if constexpr (sizeof(T) == 8)
++        value = Common::swap64(value);
++    }
++    else
++    {
++      value = mmu.ReadSlow<T>(address);
++    }
++    if (!(ppc_state.Exceptions & EXCEPTION_DSI))
++    {
++      if constexpr (kind == Op::LFS)
++        ppc_state.ps[op.rt].Fill(ConvertToDouble(value));
++      else if constexpr (kind == Op::LFD)
++        ppc_state.ps[op.rt].SetPS0(value);
++      else if constexpr (kind == Op::LHA)
++        ppc_state.gpr[op.rt] = u32(s32(s16(value)));
++      else
++        ppc_state.gpr[op.rt] = value;
++      if constexpr (update)
++        ppc_state.gpr[op.ra] = address;
++    }
++  }
++  TEXEL_CI_JUMP(next);
++}
++
++// The common case of ThreadedMemSlow: an aligned-enough access to plain RAM. Anything else goes
++// to ThreadedMemSlow, which redoes the access from the start.
++template <CachedInterpreter::ThreadedMemOp kind, bool update>
++s32 CachedInterpreter::ThreadedMem(PowerPC::PowerPCState& ppc_state, const void* operands)
++{
++  using Op = ThreadedMemOp;
++  const auto& op = *static_cast<const ThreadedMemOperands*>(operands);
++  const u8* const next = static_cast<const u8*>(operands) + sizeof(ThreadedMemOperands);
++
++  const u32 base = ppc_state.gpr[op.ra] & op.ra_mask;
++  const u32 address = base + u32(op.simm);
++
++  constexpr bool is_fp = kind == Op::LFS || kind == Op::LFD || kind == Op::STFS || kind == Op::STFD;
++  constexpr bool is_store =
++      kind == Op::STW || kind == Op::STB || kind == Op::STH || kind == Op::STFS || kind == Op::STFD;
++  using T = std::conditional_t<
++      kind == Op::LBZ || kind == Op::STB, u8,
++      std::conditional_t<kind == Op::LHZ || kind == Op::LHA || kind == Op::STH, u16,
++                         std::conditional_t<kind == Op::LFD || kind == Op::STFD, u64, u32>>>;
++
++  u8* const host = op.mmu.GetFastDataPointer(address, sizeof(T), ppc_state.msr.Hex);
++  if (host == nullptr || (is_fp && (address & 0b11) != 0)) [[unlikely]]
++  {
++    [[clang::musttail]] return ThreadedMemSlow<kind, update>(ppc_state, operands);
++  }
++
++  if constexpr (is_store)
++  {
++    T swapped;
++    if constexpr (kind == Op::STFS)
++      swapped = Common::swap32(ConvertToSingle(ppc_state.ps[op.rt].PS0AsU64()));
++    else if constexpr (kind == Op::STFD)
++      swapped = Common::swap64(ppc_state.ps[op.rt].PS0AsU64());
++    else if constexpr (sizeof(T) == 1)
++      swapped = static_cast<T>(ppc_state.gpr[op.rt]);
++    else if constexpr (sizeof(T) == 2)
++      swapped = Common::swap16(static_cast<u16>(ppc_state.gpr[op.rt]));
++    else
++      swapped = Common::swap32(ppc_state.gpr[op.rt]);
++    std::memcpy(host, &swapped, sizeof(T));
++    if constexpr (update)
++    {
++      if (!(ppc_state.Exceptions & EXCEPTION_DSI))
++        ppc_state.gpr[op.ra] = address;
++    }
++  }
++  else
++  {
++    T value;
++    std::memcpy(&value, host, sizeof(T));
++    if constexpr (sizeof(T) == 2)
++      value = Common::swap16(value);
++    else if constexpr (sizeof(T) == 4)
++      value = Common::swap32(value);
++    else if constexpr (sizeof(T) == 8)
++      value = Common::swap64(value);
++    if (!(ppc_state.Exceptions & EXCEPTION_DSI))
++    {
++      if constexpr (kind == Op::LFS)
++        ppc_state.ps[op.rt].Fill(ConvertToDouble(value));
++      else if constexpr (kind == Op::LFD)
++        ppc_state.ps[op.rt].SetPS0(value);
++      else if constexpr (kind == Op::LHA)
++        ppc_state.gpr[op.rt] = u32(s32(s16(value)));
++      else
++        ppc_state.gpr[op.rt] = value;
++      if constexpr (update)
++        ppc_state.gpr[op.ra] = address;
++    }
++  }
++  TEXEL_CI_JUMP(next);
++}
++
++CachedInterpreter::ThreadedMemOperands
++CachedInterpreter::MakeThreadedMemOperands(PowerPC::MMU& mmu, UGeckoInstruction inst)
++{
++  // Update forms always use rA (as Helper_Get_EA_U does); the others treat r0 as zero.
++  const bool update = (inst.OPCD & 1) != 0;
++  const bool use_ra = update || inst.RA != 0;
++  return ThreadedMemOperands{mmu,
++                             static_cast<u8>(inst.RD),
++                             static_cast<u8>(inst.RA),
++                             use_ra,
++                             s32{inst.SIMM_16},
++                             use_ra ? 0xFFFFFFFFu : 0u};
++}
++
++CachedInterpreter::AnyCallback CachedInterpreter::GetThreadedMemCallback(UGeckoInstruction inst)
++{
++  using Op = ThreadedMemOp;
++  const auto func = Interpreter::GetInterpreterOp(inst);
++#define TEXEL_CI_MEM(name, kind, update)                                                           \
++  if (func == &Interpreter::name)                                                                  \
++    return ThreadedMem<kind, update>;
++  TEXEL_CI_MEM(lwz, Op::LWZ, false)
++  TEXEL_CI_MEM(lwzu, Op::LWZ, true)
++  TEXEL_CI_MEM(lbz, Op::LBZ, false)
++  TEXEL_CI_MEM(lbzu, Op::LBZ, true)
++  TEXEL_CI_MEM(lhz, Op::LHZ, false)
++  TEXEL_CI_MEM(lhzu, Op::LHZ, true)
++  TEXEL_CI_MEM(lha, Op::LHA, false)
++  TEXEL_CI_MEM(lhau, Op::LHA, true)
++  TEXEL_CI_MEM(stw, Op::STW, false)
++  TEXEL_CI_MEM(stwu, Op::STW, true)
++  TEXEL_CI_MEM(stb, Op::STB, false)
++  TEXEL_CI_MEM(stbu, Op::STB, true)
++  TEXEL_CI_MEM(sth, Op::STH, false)
++  TEXEL_CI_MEM(sthu, Op::STH, true)
++  TEXEL_CI_MEM(lfs, Op::LFS, false)
++  TEXEL_CI_MEM(lfsu, Op::LFS, true)
++  TEXEL_CI_MEM(lfd, Op::LFD, false)
++  TEXEL_CI_MEM(lfdu, Op::LFD, true)
++  TEXEL_CI_MEM(stfs, Op::STFS, false)
++  TEXEL_CI_MEM(stfsu, Op::STFS, true)
++  TEXEL_CI_MEM(stfd, Op::STFD, false)
++  TEXEL_CI_MEM(stfdu, Op::STFD, true)
++#undef TEXEL_CI_MEM
++  return nullptr;
++}
++
++// bcx + end of block with the decrement/condition choice of BO made at compile time. The same
++// equations as Interpreter::bcx.
++CachedInterpreter::AnyCallback CachedInterpreter::GetThreadedBCCallback(UGeckoInstruction inst)
++{
++  const bool dec_ctr = (inst.BO & BO_DONT_DECREMENT_FLAG) == 0;
++  const bool check_cond = (inst.BO & BO_DONT_CHECK_CONDITION) == 0;
++  if (!check_cond)
++    return dec_ctr ? ThreadedBC<true, false, 0> : ThreadedBC<false, false, 0>;
++  switch (inst.BI & 3)
++  {
++  case 0:
++    return dec_ctr ? ThreadedBC<true, true, 0> : ThreadedBC<false, true, 0>;
++  case 1:
++    return dec_ctr ? ThreadedBC<true, true, 1> : ThreadedBC<false, true, 1>;
++  case 2:
++    return dec_ctr ? ThreadedBC<true, true, 2> : ThreadedBC<false, true, 2>;
++  default:
++    return dec_ctr ? ThreadedBC<true, true, 3> : ThreadedBC<false, true, 3>;
++  }
++}
++
++// One bit of a CR field, as ConditionRegister::GetBit computes it: 0 = LT, 1 = GT, 2 = EQ, 3 = SO.
++template <int bit>
++static inline u32 ThreadedCRBit(u64 cr_val)
++{
++  if constexpr (bit == 0)
++    return (cr_val >> PowerPC::CR_EMU_LT_BIT) & 1;
++  else if constexpr (bit == 1)
++    return static_cast<s64>(cr_val) > 0;
++  else if constexpr (bit == 2)
++    return (cr_val & 0xFFFFFFFF) == 0;
++  else
++    return (cr_val >> PowerPC::CR_EMU_SO_BIT) & 1;
++}
++
++template <bool dec_ctr, bool check_cond, int cr_bit>
++s32 CachedInterpreter::ThreadedBC(PowerPC::PowerPCState& ppc_state, const void* operands)
++{
++  const auto& op = *static_cast<const ThreadedBranchOperands*>(operands);
++  const UGeckoInstruction inst = op.inst;
++  const u32 pc = op.current_pc;
++
++  bool counter = true;
++  if constexpr (dec_ctr)
++  {
++    CTR(ppc_state)--;
++    counter = (((CTR(ppc_state) != 0) ^ (inst.BO >> 1)) & 1) != 0;
++  }
++  bool condition = true;
++  if constexpr (check_cond)
++  {
++    const bool true_false = ((inst.BO >> 3) & 1) != 0;
++    condition = ThreadedCRBit<cr_bit>(ppc_state.cr.fields[inst.BI >> 2]) == u32(true_false);
++  }
++
++  u32 npc = pc + 4;
++  if (counter && condition)
++  {
++    if (inst.LK)
++      LR(ppc_state) = pc + 4;
++    npc = op.target;
++  }
++  ppc_state.npc = npc;
++  TEXEL_CI_END_BLOCK(op.end);
++}
++
++// Copies of Interpreter::Helper_UpdateCR0 and Interpreter::Helper_IntCompare (private there).
++static inline void ThreadedUpdateCR0(PowerPC::PowerPCState& ppc_state, u32 value)
++{
++  const s64 sign_extended = s64{s32(value)};
++  u64 cr_val = u64(sign_extended);
++
++  if (value == 0)
++  {
++    // GT is considered unset if cr_val is zero or if bit 63 of cr_val is set.
++    // If we're about to turn cr_val from zero to non-zero by setting the SO bit,
++    // we need to set bit 63 so we don't accidentally change GT.
++    cr_val |= 1ULL << 63;
++  }
++
++  cr_val = (cr_val & ~(1ULL << PowerPC::CR_EMU_SO_BIT)) |
++           (u64{ppc_state.GetXER_SO()} << PowerPC::CR_EMU_SO_BIT);
++
++  ppc_state.cr.fields[0] = cr_val;
++}
++
++template <typename T>
++static inline void ThreadedIntCompare(PowerPC::PowerPCState& ppc_state, UGeckoInstruction inst,
++                                      T a, T b)
++{
++  u32 cr_field;
++
++  if (a < b)
++    cr_field = PowerPC::CR_LT;
++  else if (a > b)
++    cr_field = PowerPC::CR_GT;
++  else
++    cr_field = PowerPC::CR_EQ;
++
++  if (ppc_state.GetXER_SO())
++    cr_field |= PowerPC::CR_SO;
++
++  ppc_state.cr.SetField(inst.CRFD, cr_field);
++}
++
++// Integer instructions with their fields decoded at compile time. Each case is the body of the
++// Interpreter function named in the comment (Interpreter_Integer.cpp), with OE=0.
++template <CachedInterpreter::ThreadedAluOp kind, bool rc>
++s32 CachedInterpreter::ThreadedAlu(PowerPC::PowerPCState& ppc_state, const void* operands)
++{
++  using Op = ThreadedAluOp;
++  const auto& op = *static_cast<const ThreadedAluOperands*>(operands);
++  auto& gpr = ppc_state.gpr;
++  u32 result = 0;
++  u32 dest = op.a;  // RA for logical/rotate ops, RD for arithmetic ones
++  if constexpr (kind == Op::ADDI)  // addi
++  {
++    result = (op.a ? gpr[op.a] : 0) + op.imm;
++    dest = op.d;
++  }
++  else if constexpr (kind == Op::ADDIS)  // addis
++  {
++    result = (op.a ? gpr[op.a] : 0) + (op.imm << 16);
++    dest = op.d;
++  }
++  else if constexpr (kind == Op::ORI)  // ori
++  {
++    result = gpr[op.d] | op.imm;
++  }
++  else if constexpr (kind == Op::ORIS)  // oris
++  {
++    result = gpr[op.d] | (op.imm << 16);
++  }
++  else if constexpr (kind == Op::XORI)  // xori
++  {
++    result = gpr[op.d] ^ op.imm;
++  }
++  else if constexpr (kind == Op::ANDI_RC)  // andi_rc
++  {
++    result = gpr[op.d] & op.imm;
++  }
++  else if constexpr (kind == Op::OR)  // orx
++  {
++    result = gpr[op.d] | gpr[op.b];
++  }
++  else if constexpr (kind == Op::AND)  // andx
++  {
++    result = gpr[op.d] & gpr[op.b];
++  }
++  else if constexpr (kind == Op::XOR)  // xorx
++  {
++    result = gpr[op.d] ^ gpr[op.b];
++  }
++  else if constexpr (kind == Op::ADD)  // addx
++  {
++    result = gpr[op.a] + gpr[op.b];
++    dest = op.d;
++  }
++  else if constexpr (kind == Op::SUBF)  // subfx
++  {
++    result = ~gpr[op.a] + gpr[op.b] + 1;
++    dest = op.d;
++  }
++  else if constexpr (kind == Op::NEG)  // negx
++  {
++    result = (~gpr[op.a]) + 1;
++    dest = op.d;
++  }
++  else if constexpr (kind == Op::MULLW)  // mullwx
++  {
++    const s64 a = static_cast<s32>(gpr[op.a]);
++    const s64 b = static_cast<s32>(gpr[op.b]);
++    result = static_cast<u32>(a * b);
++    dest = op.d;
++  }
++  else if constexpr (kind == Op::EXTSH)  // extshx
++  {
++    result = u32(s32(s16(gpr[op.d])));
++  }
++  else if constexpr (kind == Op::EXTSB)  // extsbx
++  {
++    result = u32(s32(s8(gpr[op.d])));
++  }
++  else if constexpr (kind == Op::SLW)  // slwx
++  {
++    const u32 amount = gpr[op.b];
++    result = (amount & 0x20) != 0 ? 0 : gpr[op.d] << (amount & 0x1f);
++  }
++  else if constexpr (kind == Op::SRW)  // srwx
++  {
++    const u32 amount = gpr[op.b];
++    result = (amount & 0x20) != 0 ? 0 : (gpr[op.d] >> (amount & 0x1f));
++  }
++  else if constexpr (kind == Op::SRAWI)  // srawix
++  {
++    const u32 amount = op.sh;
++    const s32 rrs = s32(gpr[op.d]);
++    result = u32(rrs >> amount);
++    ppc_state.SetCarry(rrs < 0 && amount > 0 && (u32(rrs) << (32 - amount)) != 0);
++  }
++  else if constexpr (kind == Op::RLWINM)  // rlwinmx
++  {
++    result = std::rotl(gpr[op.d], op.sh) & op.imm;
++  }
++  else if constexpr (kind == Op::RLWIMI)  // rlwimix
++  {
++    result = (gpr[op.a] & ~op.imm) | (std::rotl(gpr[op.d], op.sh) & op.imm);
++  }
++  else if constexpr (kind == Op::CMPI)  // cmpi
++  {
++    ThreadedIntCompare(ppc_state, op.inst, static_cast<s32>(gpr[op.a]),
++                                   static_cast<s32>(op.imm));
++  }
++  else if constexpr (kind == Op::CMPLI)  // cmpli
++  {
++    ThreadedIntCompare(ppc_state, op.inst, gpr[op.a], op.imm);
++  }
++  else if constexpr (kind == Op::CMP)  // cmp
++  {
++    ThreadedIntCompare(ppc_state, op.inst, static_cast<s32>(gpr[op.a]),
++                                   static_cast<s32>(gpr[op.b]));
++  }
++  else if constexpr (kind == Op::CMPL)  // cmpl
++  {
++    ThreadedIntCompare(ppc_state, op.inst, gpr[op.a], gpr[op.b]);
++  }
++
++  constexpr bool is_compare =
++      kind == Op::CMPI || kind == Op::CMPLI || kind == Op::CMP || kind == Op::CMPL;
++  if constexpr (!is_compare)
++  {
++    gpr[dest] = result;
++    if constexpr (rc || kind == Op::ANDI_RC)
++      ThreadedUpdateCR0(ppc_state, result);
++  }
++  const u8* const next = static_cast<const u8*>(operands) + sizeof(ThreadedAluOperands);
++  TEXEL_CI_JUMP(next);
++}
++
++CachedInterpreter::AnyCallback CachedInterpreter::GetThreadedAluCallback(UGeckoInstruction inst)
++{
++  using Op = ThreadedAluOp;
++  const auto func = Interpreter::GetInterpreterOp(inst);
++  const bool rc = inst.Rc;
++#define TEXEL_CI_ALU_RC(name, kind)                                                                \
++  if (func == &Interpreter::name)                                                                  \
++    return rc ? ThreadedAlu<kind, true> : ThreadedAlu<kind, false>;
++#define TEXEL_CI_ALU_RC_NO_OE(name, kind)                                                          \
++  if (func == &Interpreter::name)                                                                  \
++  {                                                                                                \
++    if (inst.OE)                                                                                   \
++      return nullptr;                                                                              \
++    return rc ? ThreadedAlu<kind, true> : ThreadedAlu<kind, false>;                                \
++  }
++#define TEXEL_CI_ALU(name, kind)                                                                   \
++  if (func == &Interpreter::name)                                                                  \
++    return ThreadedAlu<kind, false>;
++  TEXEL_CI_ALU(addi, Op::ADDI)
++  TEXEL_CI_ALU(addis, Op::ADDIS)
++  TEXEL_CI_ALU(ori, Op::ORI)
++  TEXEL_CI_ALU(oris, Op::ORIS)
++  TEXEL_CI_ALU(xori, Op::XORI)
++  TEXEL_CI_ALU(andi_rc, Op::ANDI_RC)
++  TEXEL_CI_ALU(cmpi, Op::CMPI)
++  TEXEL_CI_ALU(cmpli, Op::CMPLI)
++  TEXEL_CI_ALU(cmp, Op::CMP)
++  TEXEL_CI_ALU(cmpl, Op::CMPL)
++  TEXEL_CI_ALU_RC(orx, Op::OR)
++  TEXEL_CI_ALU_RC(andx, Op::AND)
++  TEXEL_CI_ALU_RC(xorx, Op::XOR)
++  TEXEL_CI_ALU_RC(extshx, Op::EXTSH)
++  TEXEL_CI_ALU_RC(extsbx, Op::EXTSB)
++  TEXEL_CI_ALU_RC(slwx, Op::SLW)
++  TEXEL_CI_ALU_RC(srwx, Op::SRW)
++  TEXEL_CI_ALU_RC(srawix, Op::SRAWI)
++  TEXEL_CI_ALU_RC(rlwinmx, Op::RLWINM)
++  TEXEL_CI_ALU_RC(rlwimix, Op::RLWIMI)
++  TEXEL_CI_ALU_RC_NO_OE(addx, Op::ADD)
++  TEXEL_CI_ALU_RC_NO_OE(subfx, Op::SUBF)
++  TEXEL_CI_ALU_RC_NO_OE(negx, Op::NEG)
++  TEXEL_CI_ALU_RC_NO_OE(mullwx, Op::MULLW)
++#undef TEXEL_CI_ALU_RC
++#undef TEXEL_CI_ALU_RC_NO_OE
++#undef TEXEL_CI_ALU
++  return nullptr;
+ }
++
++#ifdef TEXEL_HOST_HARNESS
++// ---------------------------------------------------------------------------------------------
++// Host test builds only: compares the specialised threaded callbacks with the Interpreter
++// functions they stand for, on random instructions, registers and RAM addresses.
++
++namespace
++{
++struct TexelCpuSnapshot
++{
++  u32 pc, npc;
++  u32 gpr[32];
++  u64 ps[32][2];
++  u64 cr[8];
++  u32 msr, fpscr, feature_flags, exceptions;
++  int downcount;
++  u8 xer_ca, xer_so_ov;
++  u16 xer_stringctrl;
++  u32 spr[1024];
++
++  void Take(const PowerPC::PowerPCState& s)
++  {
++    std::memset(this, 0, sizeof(*this));
++    pc = s.pc;
++    npc = s.npc;
++    std::memcpy(gpr, s.gpr, sizeof(gpr));
++    for (int i = 0; i < 32; ++i)
++    {
++      ps[i][0] = s.ps[i].PS0AsU64();
++      ps[i][1] = s.ps[i].PS1AsU64();
++    }
++    std::memcpy(cr, s.cr.fields, sizeof(cr));
++    msr = s.msr.Hex;
++    fpscr = s.fpscr.Hex;
++    feature_flags = s.feature_flags;
++    exceptions = s.Exceptions;
++    downcount = s.downcount;
++    xer_ca = s.xer_ca;
++    xer_so_ov = s.xer_so_ov;
++    xer_stringctrl = s.xer_stringctrl;
++    std::memcpy(spr, s.spr, sizeof(spr));
++  }
++  void Put(PowerPC::PowerPCState& s) const
++  {
++    s.pc = pc;
++    s.npc = npc;
++    std::memcpy(s.gpr, gpr, sizeof(gpr));
++    for (int i = 0; i < 32; ++i)
++      s.ps[i].SetBoth(ps[i][0], ps[i][1]);
++    std::memcpy(s.cr.fields, cr, sizeof(cr));
++    s.msr.Hex = msr;
++    s.fpscr.Hex = fpscr;
++    s.feature_flags = static_cast<CPUEmuFeatureFlags>(feature_flags);
++    s.Exceptions = exceptions;
++    s.downcount = downcount;
++    s.xer_ca = xer_ca;
++    s.xer_so_ov = xer_so_ov;
++    s.xer_stringctrl = xer_stringctrl;
++    std::memcpy(s.spr, spr, sizeof(spr));
++  }
++};
++
++s32 TexelSelfTestStop(PowerPC::PowerPCState&, const void*)
++{
++  return 0;
++}
++}  // namespace
++
++int CachedInterpreter::TexelSelfTest(Core::System& system, u32 iterations, u32 seed)
++{
++  auto& ppc = system.GetPPCState();
++  auto& interpreter = system.GetInterpreter();
++  auto& mmu = system.GetMMU();
++  auto& memory = system.GetMemory();
++  std::mt19937 rng(seed);
++  auto rnd = [&] { return static_cast<u32>(rng()); };
++
++  TexelCpuSnapshot saved;
++  saved.Take(ppc);
++  const std::vector<u8> saved_ram(memory.GetRAM(), memory.GetRAM() + memory.GetRamSizeReal());
++  std::vector<u8> saved_exram;
++  if (memory.GetEXRAM())
++    saved_exram.assign(memory.GetEXRAM(), memory.GetEXRAM() + memory.GetExRamSizeReal());
++
++  static const u32 alu_ops[][2] = {
++      {14, 0},   {15, 0},   {24, 0},   {25, 0},   {26, 0},   {28, 0},   {11, 0},   {10, 0},
++      {20, 0},   {21, 0},   {31, 444}, {31, 28},  {31, 316}, {31, 922}, {31, 954}, {31, 24},
++      {31, 536}, {31, 824}, {31, 0},   {31, 32},  {31, 266}, {31, 40},  {31, 104}, {31, 235},
++  };
++  static const u32 mem_ops[] = {32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42,
++                                43, 44, 45, 48, 49, 50, 51, 52, 53, 54, 55};
++  const CPU::State not_running = CPU::State::Stepping;
++
++  int failures = 0;
++  u32 tested_alu = 0, tested_mem = 0, tested_branch = 0;
++  for (u32 it = 0; it < iterations; ++it)
++  {
++    // Random registers, flags and state.
++    TexelCpuSnapshot start;
++    start.Take(ppc);
++    for (u32& r : start.gpr)
++    {
++      const u32 k = rnd() % 8;
++      r = k == 0 ? 0 : k == 1 ? 0x80000000 : k == 2 ? 0xFFFFFFFF : k == 3 ? (rnd() & 0x1F) : rnd();
++    }
++    for (auto& p : start.ps)
++    {
++      p[0] = (u64{rnd()} << 32) | rnd();
++      p[1] = (u64{rnd()} << 32) | rnd();
++      if (rnd() % 4 == 0)
++        p[0] = std::bit_cast<u64>(double(s32(rnd())) / 7.0);
++    }
++    for (u64& c : start.cr)
++      c = (u64{rnd()} << 32) | rnd();
++    start.xer_ca = rnd() & 1;
++    start.xer_so_ov = rnd() & 3;
++    start.exceptions = (rnd() % 8 == 0) ? EXCEPTION_DSI : 0;
++    start.downcount = int(rnd() % 1000) - 100;
++    start.spr[SPR_LR] = rnd();
++    start.spr[SPR_CTR] = rnd() % 3 == 0 ? rnd() % 3 : rnd();
++
++    const u32 family = rnd() % 3;
++    UGeckoInstruction inst{rnd()};
++    std::vector<u8> buffer(256);
++    std::size_t operands_size = 0;
++    AnyCallback callback = nullptr;
++    u32 ea = 0;
++    bool is_branch = false;
++    u32 branch_downcount = rnd() % 50;
++
++    if (family == 0)
++    {
++      const auto& op = alu_ops[rnd() % std::size(alu_ops)];
++      inst.OPCD = op[0];
++      if (op[0] == 31)
++        inst.SUBOP10 = op[1];
++      callback = GetThreadedAluCallback(inst);
++      if (!callback)
++        continue;
++      ThreadedAluOperands o{};
++      o.d = static_cast<u8>(inst.RD);
++      o.a = static_cast<u8>(inst.RA);
++      o.b = static_cast<u8>(inst.RB);
++      o.sh = static_cast<u8>(inst.SH);
++      o.imm = (inst.OPCD == 14 || inst.OPCD == 15 || inst.OPCD == 11) ?
++                  u32(s32{inst.SIMM_16}) :
++              (inst.OPCD == 20 || inst.OPCD == 21) ? MakeRotationMask(inst.MB, inst.ME) :
++                                                     u32{inst.UIMM};
++      o.inst = inst;
++      std::memcpy(buffer.data() + sizeof(AnyCallback), &o, sizeof(o));
++      operands_size = sizeof(o);
++      ++tested_alu;
++    }
++    else if (family == 1)
++    {
++      inst.OPCD = mem_ops[rnd() % std::size(mem_ops)];
++      if (inst.RA == 0)
++        inst.RA = 1 + rnd() % 31;
++      callback = GetThreadedMemCallback(inst);
++      if (!callback)
++        continue;
++      // Pick an effective address: cached MEM1/MEM2, the uncached mirror (full path), with
++      // random alignment, often next to a 4 KiB or 128 KiB page boundary.
++      const u32 region = rnd() % 4;
++      const u32 size = memory.GetEXRAM() && region == 1 ? memory.GetExRamSizeReal() :
++                                                          memory.GetRamSizeReal();
++      u32 offset = 8 + rnd() % (size - 32);
++      if (rnd() % 3 == 0)
++        offset = (offset & ~0x1FFFFu) + 0x20000 - 1 - rnd() % 8;
++      else if (rnd() % 3 == 0)
++        offset = (offset & ~0xFFFu) + 0x1000 - 1 - rnd() % 8;
++      offset = std::clamp(offset, 8u, size - 24);
++      ea = (region == 1 && memory.GetEXRAM()) ? 0x90000000 + offset :
++           region == 2                        ? 0xC0000000 + offset :
++                                                0x80000000 + offset;
++      start.gpr[inst.RA] = ea - u32(s32{inst.SIMM_16});
++      const ThreadedMemOperands o = MakeThreadedMemOperands(mmu, inst);
++      std::memcpy(buffer.data() + sizeof(AnyCallback), &o, sizeof(o));
++      operands_size = sizeof(o);
++      ++tested_mem;
++    }
++    else
++    {
++      const u32 k = rnd() % 4;
++      inst.OPCD = k == 0 ? 18 : k == 1 ? 16 : 19;
++      if (k == 2)
++        inst.SUBOP10 = 16;
++      else if (k == 3)
++        inst.SUBOP10 = 528;
++      if (k == 3)
++        inst.BO_2 = inst.BO_2 | BO_DONT_DECREMENT_FLAG;  // bcctr must not decrement CTR
++      if (rnd() % 2)
++        inst.BO = (rnd() % 2 ? 12 : 4) | (rnd() % 2 ? 16 : 0);
++      is_branch = true;
++      const u32 pc = 0x80000000 + (rnd() % memory.GetRamSizeReal() & ~3u);
++      start.pc = pc;
++      start.npc = pc + 4;
++      // Branch callbacks are written by WriteThreadedBranch's logic: rebuild the operands here.
++      ThreadedBranchOperands o{};
++      o.end.downcount = branch_downcount;
++      o.end.feature_flags = start.feature_flags;
++      o.end.cpu_state = &not_running;
++      o.end.links[0] = {1, nullptr};
++      o.end.links[1] = {1, nullptr};
++      o.end.indirect = {1, 0, nullptr};
++      o.current_pc = pc;
++      o.inst = inst;
++      const auto func = Interpreter::GetInterpreterOp(inst);
++      if (func == &Interpreter::bx)
++      {
++        callback = ThreadedBranchAndEnd<ThreadedBranch::B>;
++        o.target = u32(SignExt26(inst.LI << 2)) + (inst.AA ? 0 : pc);
++      }
++      else if (func == &Interpreter::bcx)
++      {
++        callback = GetThreadedBCCallback(inst);
++        o.target = u32(SignExt16(s16(inst.BD << 2))) + (inst.AA ? 0 : pc);
++      }
++      else if (func == &Interpreter::bclrx)
++      {
++        callback = ThreadedBranchAndEnd<ThreadedBranch::BCLR>;
++      }
++      else if (func == &Interpreter::bcctrx)
++      {
++        callback = ThreadedBranchAndEnd<ThreadedBranch::BCCTR>;
++      }
++      else
++      {
++        continue;
++      }
++      std::memcpy(buffer.data() + sizeof(AnyCallback), &o, sizeof(o));
++      operands_size = sizeof(o);
++      ++tested_branch;
++    }
++    std::memcpy(buffer.data(), &callback, sizeof(callback));
++    const AnyCallback stop = TexelSelfTestStop;
++    std::memcpy(buffer.data() + sizeof(AnyCallback) + operands_size, &stop, sizeof(stop));
++
++    // Host bytes around the access, for comparing stores.
++    u8* window = nullptr;
++    if (ea != 0)
++    {
++      window = (ea >> 28) == 0x9 ? memory.GetEXRAM() + (ea & 0x0FFFFFFF) - 8 :
++                                   memory.GetRAM() + (ea & 0x0FFFFFFF) - 8;
++    }
++    u8 window_before[32] = {}, window_ref[32] = {};
++    if (window)
++      std::memcpy(window_before, window, 32);
++
++    // Reference: the Interpreter function, as Interpret<write_pc> + EndBlock would run it.
++    start.Put(ppc);
++    if (is_branch)
++    {
++      ppc.pc = start.pc;
++      ppc.npc = start.pc + 4;
++    }
++    Interpreter::GetInterpreterOp(inst)(interpreter, inst);
++    if (is_branch)
++    {
++      ppc.pc = ppc.npc;
++      ppc.downcount -= branch_downcount;
++    }
++    TexelCpuSnapshot expected;
++    expected.Take(ppc);
++    if (window)
++    {
++      std::memcpy(window_ref, window, 32);
++      std::memcpy(window, window_before, 32);
++    }
++
++    // The threaded callback.
++    start.Put(ppc);
++    callback(ppc, buffer.data() + sizeof(AnyCallback));
++    TexelCpuSnapshot actual;
++    actual.Take(ppc);
++    const bool state_ok = std::memcmp(&expected, &actual, sizeof(expected)) == 0;
++    const bool memory_ok = !window || std::memcmp(window_ref, window, 32) == 0;
++    if (window)
++      std::memcpy(window, window_before, 32);
++    if (!state_ok || !memory_ok)
++    {
++      if (failures < 20)
++      {
++        std::fprintf(stderr, "SELFTEST MISMATCH inst %08x ea %08x state %d memory %d\n",
++                     inst.hex, ea, state_ok, memory_ok);
++        for (int i = 0; i < 32; ++i)
++        {
++          if (expected.gpr[i] != actual.gpr[i])
++            std::fprintf(stderr, "  r%d %08x vs %08x\n", i, expected.gpr[i], actual.gpr[i]);
++        }
++        if (expected.pc != actual.pc || expected.npc != actual.npc)
++          std::fprintf(stderr, "  pc %08x/%08x vs %08x/%08x\n", expected.pc, expected.npc,
++                       actual.pc, actual.npc);
++      }
++      ++failures;
++    }
++  }
++
++  saved.Put(ppc);
++  std::memcpy(memory.GetRAM(), saved_ram.data(), saved_ram.size());
++  if (!saved_exram.empty())
++    std::memcpy(memory.GetEXRAM(), saved_exram.data(), saved_exram.size());
++  std::fprintf(stderr, "SELFTEST done: %u alu, %u mem, %u branch cases, %d mismatches\n",
++               tested_alu, tested_mem, tested_branch, failures);
++  return failures;
++}
++
++extern "C" __attribute__((visibility("default"))) int texel_ci_selftest(unsigned iterations,
++                                                                         unsigned seed)
++{
++  return CachedInterpreter::TexelSelfTest(Core::System::GetInstance(), iterations, seed);
++}
++#endif
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.h
+@@ -9,6 +9,7 @@
+ #include "Common/RangeSizeSet.h"
+ #include "Core/PowerPC/CachedInterpreter/CachedInterpreterBlockCache.h"
+ #include "Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h"
++#include "Core/PowerPC/Gekko.h"
+ #include "Core/PowerPC/JitCommon/JitBase.h"
+ #include "Core/PowerPC/PPCAnalyst.h"
+ 
+@@ -21,6 +22,10 @@
+ enum class State;
+ }
+ class Interpreter;
++namespace PowerPC
++{
++class MMU;
++}
+ 
+ class CachedInterpreter : public JitBase, public CachedInterpreterCodeBlock
+ {
+@@ -111,10 +116,190 @@
+   static s32 CheckIdle(PowerPC::PowerPCState& ppc_state, const CheckIdleOperands& operands);
+   static s32 CheckIdle(std::ostream& stream, const CheckIdleOperands& operands);
+ 
++  // ---- Texel: threaded mode ----
++  // Every callback in a threaded block ends by tail-calling the next one, so a block (and, through
++  // block links, a chain of blocks) runs as one sequence of indirect jumps instead of returning to
++  // ExecuteOneBlock after every instruction. Hot instructions get callbacks that call their
++  // Interpreter function directly; block exits know their likely successors. Guest behaviour is
++  // the same as in the classic mode, which TEXEL_DOLPHIN_INTERP=classic restores.
++public:
++  struct ThreadedLinkSlot
++  {
++    u32 address;
++    u32 : 32;
++    const u8* entry;
++  };
++  // Called by the block cache to point a link slot at a block (or at nothing).
++  static void WriteThreadedLink(u8* slot, const u8* entry);
++#ifdef TEXEL_HOST_HARNESS
++  // Host test builds: threaded callbacks against Interpreter functions on random inputs.
++  static int TexelSelfTest(Core::System& system, u32 iterations, u32 seed);
++#endif
++  // Called by the block cache whenever a block goes away: forgets every remembered indirect exit.
++  static void ForgetThreadedIndirectExits() { ++s_block_generation; }
++
++  // The successor an indirect exit (blr, bctr, ...) went to last time, valid while
++  // s_block_generation is unchanged.
++  struct ThreadedIndirectSlot
++  {
++    u32 address;
++    u32 generation;
++    const u8* entry;
++  };
++
++private:
++  enum class ThreadedBranch
++  {
++    B,
++    BCLR,
++    BCCTR,
++  };
++  enum class ThreadedMemOp
++  {
++    LWZ,
++    LBZ,
++    LHZ,
++    LHA,
++    STW,
++    STB,
++    STH,
++    LFS,
++    LFD,
++    STFS,
++    STFD,
++  };
++  enum class ThreadedAluOp
++  {
++    ADDI,
++    ADDIS,
++    ORI,
++    ORIS,
++    XORI,
++    ANDI_RC,
++    OR,
++    AND,
++    XOR,
++    ADD,
++    SUBF,
++    NEG,
++    MULLW,
++    EXTSH,
++    EXTSB,
++    SLW,
++    SRW,
++    SRAWI,
++    RLWINM,
++    RLWIMI,
++    CMPI,
++    CMPLI,
++    CMP,
++    CMPL,
++  };
++  struct ThreadedAluOperands;
++  static AnyCallback GetThreadedAluCallback(UGeckoInstruction inst);
++  template <ThreadedAluOp kind, bool rc>
++  static s32 ThreadedAlu(PowerPC::PowerPCState& ppc_state, const void* operands);
++  template <bool dec_ctr, bool check_cond, int cr_bit>
++  static s32 ThreadedBC(PowerPC::PowerPCState& ppc_state, const void* operands);
++  static AnyCallback GetThreadedBCCallback(UGeckoInstruction inst);
++  struct ThreadedMemOperands;
++  static AnyCallback GetThreadedMemCallback(UGeckoInstruction inst);
++  template <ThreadedMemOp kind, bool update>
++  static s32 ThreadedMem(PowerPC::PowerPCState& ppc_state, const void* operands);
++  template <ThreadedMemOp kind, bool update>
++  static s32 ThreadedMemSlow(PowerPC::PowerPCState& ppc_state, const void* operands);
++  static ThreadedMemOperands MakeThreadedMemOperands(PowerPC::MMU& mmu, UGeckoInstruction inst);
++  static s32 ThreadedCheckFPU(PowerPC::PowerPCState& ppc_state, const void* operands);
++  static s32 ThreadedCheckFPUSlow(PowerPC::PowerPCState& ppc_state, const void* operands);
++  static s32 ThreadedEndBlockPerfMon(PowerPC::PowerPCState& ppc_state, const void* operands);
++
++  static inline u32 s_block_generation = 0;
++  // Set when a block ended at an indirect exit that missed its slot; ExecuteOneBlock fills it.
++  static inline ThreadedIndirectSlot* s_pending_indirect_slot = nullptr;
++  static inline u32 s_pending_indirect_address = 0;
++  static inline u32 s_pending_indirect_generation = 0;
++  struct ThreadedEndBlockOperands;
++  struct ThreadedDirectOperands;
++  struct ThreadedBranchOperands;
++
++  bool ThreadedModeWanted() const;
++  void DoJitThreadedOp(const PPCAnalyst::CodeOp& op, Interpreter& interpreter,
++                       PowerPC::PowerPCManager& power_pc);
++  bool WriteThreadedBranch(const PPCAnalyst::CodeOp& op);
++  ThreadedEndBlockOperands MakeThreadedEndBlockOperands(u32 exit0, u32 exit1) const;
++  void WriteThreadedEndBlock(u32 exit0, u32 exit1);
++  void RegisterThreadedLinks(u8* operands_begin, std::size_t links_offset);
++  static AnyCallback GetThreadedDirectCallback(UGeckoInstruction inst);
++
++  template <bool write_pc>
++  static s32 ThreadedInterpret(PowerPC::PowerPCState& ppc_state, const void* operands);
++  template <auto callback, class Operands>
++  static s32 ThreadedWrap(PowerPC::PowerPCState& ppc_state, const void* operands);
++  static s32 ThreadedEndBlock(PowerPC::PowerPCState& ppc_state, const void* operands);
++  template <void (*func)(Interpreter&, UGeckoInstruction)>
++  static s32 ThreadedDirect(PowerPC::PowerPCState& ppc_state, const void* operands);
++  template <ThreadedBranch kind>
++  static s32 ThreadedBranchAndEnd(PowerPC::PowerPCState& ppc_state, const void* operands);
++  template <bool perfmon>
++  static const u8* ThreadedEndBlockNext(PowerPC::PowerPCState& ppc_state,
++                                        const ThreadedEndBlockOperands& operands);
++
++  bool m_threaded = false;
++
+   Common::RangeSizeSet<u8*> m_free_ranges;
+   CachedInterpreterBlockCache m_block_cache;
+ };
+ 
++struct CachedInterpreter::ThreadedEndBlockOperands
++{
++  u32 downcount;
++  u32 num_load_stores;
++  u32 num_fp_inst;
++  u32 feature_flags;
++  const CPU::State* cpu_state;
++  ThreadedLinkSlot links[2];
++  ThreadedIndirectSlot indirect;
++};
++
++struct CachedInterpreter::ThreadedAluOperands
++{
++  u8 d;
++  u8 a;
++  u8 b;
++  u8 sh;
++  u32 imm;  // sign-extended SIMM, UIMM, or the rotation mask
++  UGeckoInstruction inst;
++  u32 : 32;
++};
++
++struct CachedInterpreter::ThreadedMemOperands
++{
++  PowerPC::MMU& mmu;
++  u8 rt;  // RD, RS, FD or FS
++  u8 ra;
++  bool ra_nonzero;
++  u8 : 8;
++  s32 simm;
++  u32 ra_mask;  // all ones when rA is used, zero for rA = 0 in the non-update forms
++  u32 : 32;
++};
++
++struct CachedInterpreter::ThreadedDirectOperands
++{
++  Interpreter& interpreter;
++  UGeckoInstruction inst;
++  u32 : 32;
++};
++
++struct CachedInterpreter::ThreadedBranchOperands
++{
++  ThreadedEndBlockOperands end;
++  u32 current_pc;
++  UGeckoInstruction inst;
++  u32 target;
++  u32 : 32;
++};
++
+ struct CachedInterpreter::StartProfiledBlockOperands
+ {
+   JitBlock::ProfileData* profile_data;
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterBlockCache.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterBlockCache.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "Core/PowerPC/CachedInterpreter/CachedInterpreterBlockCache.h"
+ 
++#include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
+ #include "Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h"
+ #include "Core/PowerPC/JitCommon/JitBase.h"
+ 
+@@ -19,6 +20,7 @@
+ void CachedInterpreterBlockCache::DestroyBlock(JitBlock& block)
+ {
+   JitBaseBlockCache::DestroyBlock(block);
++  CachedInterpreter::ForgetThreadedIndirectExits();
+ 
+   if (block.near_begin != block.near_end)
+     m_ranges_to_free_on_next_codegen.emplace_back(block.near_begin, block.near_end);
+@@ -32,6 +34,8 @@
+ void CachedInterpreterBlockCache::WriteLinkBlock(const JitBlock::LinkData& source,
+                                                  const JitBlock* dest)
+ {
++  // Texel: only threaded blocks have link data; exitPtrs points at a ThreadedLinkSlot.
++  CachedInterpreter::WriteThreadedLink(source.exitPtrs, dest ? dest->normalEntry : nullptr);
+ }
+ 
+ void CachedInterpreterBlockCache::WriteDestroyBlock(const JitBlock& block)
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h
+@@ -68,6 +68,15 @@
+     Write(AnyCallbackCast(callback), &operands, sizeof(Operands));
+   }
+   void Write(AnyCallback callback) { Write(callback, nullptr, 0); }
++  // Texel: for threaded callbacks, which all take their operands as `const void*`.
++  template <class Operands>
++  void WriteAny(AnyCallback callback, const Operands& operands)
++  {
++    static_assert(
++        std::is_trivially_copyable_v<Operands> && std::is_trivially_destructible_v<Operands> &&
++        alignof(Operands) <= alignof(AnyCallback) && sizeof(Operands) % alignof(AnyCallback) == 0);
++    Write(callback, &operands, sizeof(Operands));
++  }
+ 
+   const u8* GetCodePtr() const { return m_code; }
+   u8* GetWritableCodePtr() { return m_code; }
+--- a/Source/Core/Core/PowerPC/MMU.cpp
++++ b/Source/Core/Core/PowerPC/MMU.cpp
+@@ -28,7 +28,9 @@
+ #include <algorithm>
+ #include <bit>
+ #include <cstddef>
++#include <cstdlib>
+ #include <cstring>
++#include <string_view>
+ #include <memory>
+ #include <string>
+ #include <utility>
+@@ -60,10 +62,65 @@
+ namespace PowerPC
+ {
+ MMU::MMU(Core::System& system, Memory::MemoryManager& memory, PowerPC::PowerPCManager& power_pc)
+-    : m_system(system), m_memory(memory), m_power_pc(power_pc), m_ppc_state(power_pc.GetPPCState())
++    : m_system(system), m_memory(memory), m_power_pc(power_pc), m_ppc_state(power_pc.GetPPCState()),
++      m_msr_hex(&power_pc.GetPPCState().msr.Hex)
+ {
+ }
+ 
++bool TexelClassicInterpreter()
++{
++  // Read once: TEXEL_DOLPHIN_INTERP=classic turns off Texel's interpreter speedups.
++  static const bool classic = [] {
++    const char* value = std::getenv("TEXEL_DOLPHIN_INTERP");
++    return value != nullptr && std::string_view(value) == "classic";
++  }();
++  return classic;
++}
++
++void MMU::UpdateFastDataTable()
++{
++  m_fast_dbat_host.fill(nullptr);
++  // The same conditions under which the JITs may turn an access into a plain host access
++  // (IsOptimizableRAMAddress), restricted to RAM whose size is a whole number of BAT pages.
++  if (TexelClassicInterpreter() || m_ppc_state.m_enable_dcache ||
++      m_power_pc.GetMemChecks().HasAny())
++  {
++    return;
++  }
++
++  u8* const ram = m_memory.GetRAM();
++  u8* const exram = m_memory.GetEXRAM();
++  u8* const fake_vmem = m_memory.GetFakeVMEM();
++  for (u32 i = 0; i < BAT_PAGE_COUNT; ++i)
++  {
++    const u32 entry = m_dbat_table[i];
++    if ((entry & (BAT_MAPPED_BIT | BAT_PHYSICAL_BIT | BAT_WI_BIT)) !=
++        (BAT_MAPPED_BIT | BAT_PHYSICAL_BIT))
++    {
++      continue;
++    }
++    const u32 physical = entry & BAT_RESULT_MASK;
++    u8* host = nullptr;
++    if (ram && (physical & 0xF8000000) == 0 &&
++        u64{physical} + BAT_PAGE_SIZE <= m_memory.GetRamSizeReal())
++    {
++      host = ram + physical;
++    }
++    else if (exram && (physical >> 28) == 0x1 &&
++             u64{physical & 0x0FFFFFFF} + BAT_PAGE_SIZE <= m_memory.GetExRamSizeReal())
++    {
++      host = exram + (physical & 0x0FFFFFFF);
++    }
++    else if (fake_vmem && (physical & 0xFE000000) == 0x7E000000 &&
++             m_memory.GetFakeVMemMask() + 1 >= BAT_PAGE_SIZE)
++    {
++      host = fake_vmem + (physical & m_memory.GetFakeVMemMask());
++    }
++    // The locked L1 cache (0xE0000000) is smaller than a BAT page: it keeps the full path.
++    m_fast_dbat_host[i] = host;
++  }
++}
++
+ MMU::~MMU() = default;
+ 
+ void MMU::Reset()
+@@ -636,17 +693,17 @@
+ }
+ 
+ template <std::unsigned_integral T>
+-T MMU::Read(const u32 address)
++T MMU::ReadSlow(const u32 address)
+ {
+   T var = ReadFromHardware<XCheckTLBFlag::Read, T>(address);
+   if (m_power_pc.GetMemChecks().HasAny()) [[unlikely]]
+     Memcheck(address, var, false, sizeof(T));
+   return var;
+ }
+-template u8 MMU::Read<u8>(const u32 address);
+-template u16 MMU::Read<u16>(const u32 address);
+-template u32 MMU::Read<u32>(const u32 address);
+-template u64 MMU::Read<u64>(const u32 address);
++template u8 MMU::ReadSlow<u8>(const u32 address);
++template u16 MMU::ReadSlow<u16>(const u32 address);
++template u32 MMU::ReadSlow<u32>(const u32 address);
++template u64 MMU::ReadSlow<u64>(const u32 address);
+ 
+ template <std::unsigned_integral T>
+ std::optional<ReadResult<T>> MMU::HostTryRead(const Core::CPUThreadGuard& guard, const u32 address,
+@@ -694,17 +751,17 @@
+                                                               RequestedAddressSpace space);
+ 
+ template <std::unsigned_integral T>
+-void MMU::Write(const Common::MakeAtLeastU32<T> var, const u32 address)
++void MMU::WriteSlow(const Common::MakeAtLeastU32<T> var, const u32 address)
+ {
+   if (m_power_pc.GetMemChecks().HasAny()) [[unlikely]]
+     Memcheck(address, var, true, sizeof(T));
+   WriteToHardware<XCheckTLBFlag::Write>(address, var, sizeof(T));
+ }
+-template void MMU::Write<u8>(const u32 var, const u32 address);
+-template void MMU::Write<u16>(const u32 var, const u32 address);
+-template void MMU::Write<u32>(const u32 var, const u32 address);
++template void MMU::WriteSlow<u8>(const u32 var, const u32 address);
++template void MMU::WriteSlow<u16>(const u32 var, const u32 address);
++template void MMU::WriteSlow<u32>(const u32 var, const u32 address);
+ template <>
+-void MMU::Write<u64>(const u64 var, const u32 address)
++void MMU::WriteSlow<u64>(const u64 var, const u32 address)
+ {
+   if (m_power_pc.GetMemChecks().HasAny()) [[unlikely]]
+     Memcheck(address, var, true, 8);
+@@ -2025,6 +2082,8 @@
+     ReloadPageTable();
+ #endif
+ 
++  UpdateFastDataTable();
++
+   // IsOptimizable*Address and dcbz depends on the BAT mapping, so we need a flush here.
+   m_system.GetJitInterface().ClearSafe();
+ }
+--- a/Source/Core/Core/PowerPC/MMU.h
++++ b/Source/Core/Core/PowerPC/MMU.h
+@@ -5,6 +5,7 @@
+ 
+ #include <array>
+ #include <cstddef>
++#include <cstring>
+ #include <map>
+ #include <optional>
+ #include <set>
+@@ -14,6 +15,7 @@
+ 
+ #include "Common/BitField.h"
+ #include "Common/CommonTypes.h"
++#include "Common/Swap.h"
+ #include "Common/TypeUtils.h"
+ 
+ class PointerWrap;
+@@ -227,12 +229,58 @@
+   u32 Read_Opcode(u32 address);
+   TryReadInstResult TryReadInstruction(u32 address);
+ 
++  // Texel: loads and stores that hit plain RAM through a cached BAT mapping (no memchecks, no
++  // dcache emulation) go straight to host memory; everything else takes the full path.
+   template <std::unsigned_integral T>
+-  T Read(u32 address);
++  T Read(u32 address)
++  {
++    if (u8* const host = GetFastDataPointer(address, sizeof(T))) [[likely]]
++    {
++      T value;
++      std::memcpy(&value, host, sizeof(T));
++      return FastSwap(value);
++    }
++    return ReadSlow<T>(address);
++  }
+ 
+   template <std::unsigned_integral T>
+-  void Write(Common::MakeAtLeastU32<T> var, u32 address);
++  void Write(Common::MakeAtLeastU32<T> var, u32 address)
++  {
++    if (u8* const host = GetFastDataPointer(address, sizeof(T))) [[likely]]
++    {
++      const T value = FastSwap(static_cast<T>(var));
++      std::memcpy(host, &value, sizeof(T));
++      return;
++    }
++    WriteSlow<T>(var, address);
++  }
+ 
++  // Host pointer for a data access of `size` bytes, or nullptr when it must take the full path.
++  u8* GetFastDataPointer(u32 address, u32 size) const
++  {
++    return GetFastDataPointer(address, size, *m_msr_hex);
++  }
++  // The same, for callers that already hold the MSR.
++  u8* GetFastDataPointer(u32 address, u32 size, u32 msr_hex) const
++  {
++    if ((msr_hex & MSR_DR_BIT) == 0)
++      return nullptr;
++    u8* const page = m_fast_dbat_host[address >> BAT_INDEX_SHIFT];
++    const u32 offset = address & (BAT_PAGE_SIZE - 1);
++    if (page == nullptr || offset > BAT_PAGE_SIZE - size)
++      return nullptr;
++    return page + offset;
++  }
++
++  // Rebuilds the table GetFastDataPointer uses from the DBAT table and the current settings.
++  void UpdateFastDataTable();
++
++  template <std::unsigned_integral T>
++  T ReadSlow(u32 address);
++
++  template <std::unsigned_integral T>
++  void WriteSlow(Common::MakeAtLeastU32<T> var, u32 address);
++
+   void Write_U16_Swap(u32 var, u32 address);
+   void Write_U32_Swap(u32 var, u32 address);
+   void Write_U64_Swap(u64 var, u32 address);
+@@ -371,8 +419,29 @@
+ 
+   BatTable m_ibat_table;
+   BatTable m_dbat_table;
++
++  static constexpr u32 MSR_DR_BIT = 1U << 4;
++  template <typename T>
++  static T FastSwap(T value)
++  {
++    if constexpr (sizeof(T) == 1)
++      return value;
++    else if constexpr (sizeof(T) == 2)
++      return Common::swap16(value);
++    else if constexpr (sizeof(T) == 4)
++      return Common::swap32(value);
++    else
++      return Common::swap64(value);
++  }
++
++  // Texel: see GetFastDataPointer. Points at m_ppc_state.msr.Hex.
++  const u32* m_msr_hex;
++  std::array<u8*, BAT_PAGE_COUNT> m_fast_dbat_host{};
+ };
+ 
++// Texel: true when TEXEL_DOLPHIN_INTERP=classic (read once) turns off the interpreter speedups.
++bool TexelClassicInterpreter();
++
+ void ClearDCacheLineFromJit(MMU& mmu, u32 address);
+ template <std::unsigned_integral T>
+ // Returns zero-extended value
+--- a/Source/Core/Core/PowerPC/PowerPC.cpp
++++ b/Source/Core/Core/PowerPC/PowerPC.cpp
+@@ -262,6 +262,10 @@
+     INFO_LOG_FMT(POWERPC, "Flushing data cache");
+     m_ppc_state.dCache.FlushAll(m_system.GetMemory());
+   }
++
++  // Texel: the MMU's direct RAM table is only valid without data cache emulation.
++  if (old_enable_dcache != m_ppc_state.m_enable_dcache)
++    m_system.GetMMU().UpdateFastDataTable();
+ }
+ 
+ void PowerPCManager::Init(CPUCore cpu_core)
+--- a/Source/Core/DolphinLibretro/Boot.cpp
++++ b/Source/Core/DolphinLibretro/Boot.cpp
+@@ -824,6 +824,15 @@
+     Libretro::generate_cht_from_ini(filename_str);
+   }
+ 
++#ifdef TEXEL_HOST_HARNESS
++  // Host benchmark builds only: no frontend context reset ever initializes the Null backend.
++  if (Libretro::Video::hw_render.context_type == RETRO_HW_CONTEXT_NONE &&
++      !g_context_status.IsInitialized() && Libretro::Video::Video_InitializeBackend())
++  {
++    g_context_status.MarkInitialized();
++  }
++#endif
++
+   return true;
+ }
+ 

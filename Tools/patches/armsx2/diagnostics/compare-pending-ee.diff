@@ -1,0 +1,170 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index a7cd493..d559c57 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -2207,6 +2207,11 @@ extern "C" RETRO_API unsigned texel_play_vblank_count(void)
+ #include <objc/runtime.h>
+ #endif
+ 
++namespace EEFast
++{
++	bool ComparingPending();
++	void SelectPending(bool candidate);
++}
+ namespace InterpreterComparison
+ {
+ 	using Clock = std::chrono::steady_clock;
+@@ -2269,7 +2274,9 @@ namespace InterpreterComparison
+ 	}
+ 	static void Select(bool candidate)
+ 	{
+-		if (CompareIOP())
++		if (EEFast::ComparingPending())
++			EEFast::SelectPending(candidate);
++		else if (CompareIOP())
+ 			IopIdleLoop::SetGameEnabled(candidate);
+ 		else if (CompareEE())
+ 			EECountedLoop::SetGameEnabled(candidate);
+@@ -2282,7 +2289,7 @@ namespace InterpreterComparison
+ 			const char* value = std::getenv("TEXEL_VU1_COMPARE");
+ 			return value && std::strcmp(value, "1") == 0;
+ 		}();
+-		return enabled || CompareEE() || CompareIOP();
++		return enabled || CompareEE() || CompareIOP() || EEFast::ComparingPending();
+ 	}
+ }
+ 
+diff --git a/pcsx2/Interpreter.cpp b/pcsx2/Interpreter.cpp
+index 1c303c2..72dcb3d 100644
+--- a/pcsx2/Interpreter.cpp
++++ b/pcsx2/Interpreter.cpp
+@@ -653,7 +653,7 @@ namespace EEFast
+ {
+ 	static void Reset();
+ 	static void Clear(u32 addr, u32 size);
+-	[[noreturn]] static void Run();
++	static void Run();
+ 	extern const bool s_classic;
+ }
+ 
+@@ -742,7 +742,22 @@ namespace EEFast
+ 		return env && std::strcmp(env, value) == 0;
+ 	}
+ 
+-	extern const bool s_classic = ReadEnvIs("TEXEL_EE_INTERP", "classic");
++	bool ComparingPending()
++	{
++		static const bool enabled = ReadEnvIs("TEXEL_PENDING_EE_COMPARE", "1");
++		return enabled;
++	}
++	// Hold the IOP fetch path constant while comparing the two EE interpreters.
++	extern const bool s_classic = ComparingPending() || ReadEnvIs("TEXEL_EE_INTERP", "classic");
++	static std::atomic_bool s_compare_fast{false};
++	void SelectPending(bool candidate)
++	{
++		s_compare_fast.store(candidate, std::memory_order_relaxed);
++	}
++	static bool UsePredecoded()
++	{
++		return !s_classic || s_compare_fast.load(std::memory_order_relaxed);
++	}
+ #if defined(__APPLE__) && TARGET_OS_IPHONE
+ 	// Compare guest instructions with ordinary RAM on iOS, including after stores.
+ 	static constexpr bool s_smcCheck = true;
+@@ -810,7 +825,7 @@ namespace EEFast
+ 		u8 count = 0;  // instructions run by the loop, the last one included
+ 		u8 kind = KIND_MANUAL;
+ 		u8 words = 0;  // instruction words the block was decoded from (delay slot included)
+-		u8 pad = 0;
++		bool maybe_counted = false;
+ 		uptr host = 0; // host address of pc
+ 		// The block that ran next after a taken branch or jump [0] and after falling through [1], and the
+ 		// s_epoch when that was recorded: still valid while s_epoch has not moved. Protected blocks only.
+@@ -1115,6 +1130,17 @@ namespace EEFast
+ 		b.ppage = ppage;
+ 		b.gen = s_pageGen[ppage];
+ 		b.host = host;
++		b.maybe_counted = false;
++		for (u32 i = 0; i + 1 < b.words && i < 16; ++i)
++		{
++			const Insn& item = b.insn[i];
++			if (!(item.opc->flags & IS_BRANCH))
++				continue;
++			const u32 major = item.code >> 26;
++			b.maybe_counted = (major == 4 || major == 5) &&
++				static_cast<s16>(item.code) == -static_cast<s32>(i + 1);
++			break;
++		}
+ 		b.pc = pc;
+ 		return &b;
+ 	}
+@@ -1316,7 +1342,7 @@ namespace EEFast
+ 		}
+ 	}
+ 
+-	[[noreturn]] static void Run()
++	static void Run()
+ 	{
+ 		static const void* const s_labels[OP_COUNT] = {
+ #define EEFAST_LABEL(name) &&L_##name,
+@@ -1324,6 +1350,8 @@ namespace EEFast
+ #undef EEFAST_LABEL
+ 		};
+ 
++		if (ComparingPending())
++			std::fprintf(stderr, "texel-pending-ee enter predecoded loop\n");
+ 		s_labelTable = s_labels;
+ 		GPR_reg* const R = cpuRegs.GPR.r;
+ 		const Insn* in;
+@@ -1365,11 +1393,31 @@ namespace EEFast
+ 			}
+ 		enter:
+ 			{
++				if (!UsePredecoded())
++					return;
+ 				if (!b) [[unlikely]]
+ 				{
+ 					execI();
+ 					continue;
+ 				}
++				if (b->maybe_counted && intLastBranchTo == b->pc)
++				{
++					u32 count;
++					const u32 *code, *memory;
++					const R5900::OPCODE* const* opcodes;
++					bool delay;
++					if (NoJITImprovements::GetEEBlock(b->pc, count, code, opcodes, memory, delay) &&
++						memory && delay && EECountedLoop::TryRun(b->pc, count, code, opcodes))
++					{
++						static bool logged = false;
++						if (ComparingPending() && !logged)
++						{
++							logged = true;
++							std::fprintf(stderr, "texel-pending-ee counted-loop active\n");
++						}
++						goto dispatch;
++					}
++				}
+ 				cur = b;
+ 				in = b->insn;
+ 				ipc = b->pc;
+@@ -1596,15 +1644,17 @@ static void intExecute()
+ 				}
+ 			}
+ 		}
+-		else if (!EEFast::s_classic && !CHECK_EEREC && !CHECK_CACHE)
++		else if (EEFast::UsePredecoded() && !CHECK_EEREC && !CHECK_CACHE)
+ 		{
+-			// Texel: the fast interpreter (above). It only returns through intJmpBuf.
++			// A comparison restore can select the ordinary loop at a block boundary.
+ 			EEFast::Run();
+ 		}
+ 		else
+ 		{
+ 			while (true)
+ 			{
++				if (EEFast::UsePredecoded() && !CHECK_EEREC && !CHECK_CACHE)
++					break;
+ 				u32 count;
+ 				const u32* code;
+ 				const R5900::OPCODE* const* opcodes;

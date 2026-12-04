@@ -1,0 +1,142 @@
+diff --git a/pcsx2/MTGS.cpp b/pcsx2/MTGS.cpp
+index 239f070..d59c3c8 100644
+--- a/pcsx2/MTGS.cpp
++++ b/pcsx2/MTGS.cpp
+@@ -6,6 +6,7 @@
+ #include "Gif_Unit.h"
+ #include "MTGS.h"
+ #include "MTVU.h"
++#include "MTVUPacketCompletion.h"
+ #include "Host.h"
+ #include "IconsFontAwesome.h"
+ #include "PerformanceMetrics.h"
+@@ -556,11 +557,15 @@ void MTGS::MainLoop()
+ 				case Command::MTVUGSPacket:
+ 				{
+ 					MTVU_LOG("MTGS - Waiting on semaXGkick!");
+-					if (!vu1Thread.semaXGkick.TryWait())
++					const bool address_wait = MTVUPacketCompletion::Enabled();
++					if (!(address_wait ? MTVUPacketCompletion::ready.TryWait() : vu1Thread.semaXGkick.TryWait()))
+ 					{
+ 						mtvu_lock.unlock();
+ 						// Wait for MTVU to complete vu1 program
+-						vu1Thread.semaXGkick.WaitWithSpin();
++						if (address_wait)
++							MTVUPacketCompletion::ready.Wait();
++						else
++							vu1Thread.semaXGkick.WaitWithSpin();
+ 						mtvu_lock.lock();
+ 					}
+ 					Gif_Path& path = gifUnit.gifPath[GIF_PATH_1];
+diff --git a/pcsx2/MTVU.cpp b/pcsx2/MTVU.cpp
+index f4e3230..73e62c9 100644
+--- a/pcsx2/MTVU.cpp
++++ b/pcsx2/MTVU.cpp
+@@ -5,6 +5,7 @@
+ #include "EECycleRateSampler.h"
+ #include "Gif_Unit.h"
+ #include "MTVU.h"
++#include "MTVUPacketCompletion.h"
+ #include "PerformanceMetrics.h"
+ #include "VMManager.h"
+ #include "Vif_Dynarec.h"
+@@ -158,7 +159,10 @@ void VU_Thread::ExecuteRingBuffer()
+ 					CpuVU1->SetStartPC(VU1.VI[REG_TPC].UL << 3);
+ 					CpuVU1->Execute(vu1RunCycles);
+ 					gifUnit.gifPath[GIF_PATH_1].FinishGSPacketMTVU();
+-					semaXGkick.Post(); // Tell MTGS a path1 packet is complete
++					if (MTVUPacketCompletion::Enabled())
++						MTVUPacketCompletion::ready.Post();
++					else
++						semaXGkick.Post();
+ 					vuCycles[vuCycleIdx].store(VU1.cycle, std::memory_order_release);
+ 					vuCycleIdx = (vuCycleIdx + 1) & 3;
+ 					break;
+diff --git a/pcsx2/MTVUPacketCompletion.h b/pcsx2/MTVUPacketCompletion.h
+new file mode 100644
+index 0000000..ed7229b
+--- /dev/null
++++ b/pcsx2/MTVUPacketCompletion.h
+@@ -0,0 +1,82 @@
++// SPDX-License-Identifier: GPL-3.0+
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#if defined(__APPLE__) && __has_include(<os/os_sync_wait_on_address.h>)
++#include <os/os_sync_wait_on_address.h>
++#endif
++
++namespace MTVUPacketCompletion
++{
++	// MTVU posts finished packets. MTGS is the only consumer. A nonnegative
++	// count holds ready packets. -1 reserves the next packet for a sleeping MTGS.
++	class alignas(64) AddressCounter
++	{
++		std::atomic<int32_t> m_count{0};
++
++	public:
++		void Post()
++		{
++			if (m_count.fetch_add(1, std::memory_order_release) >= 0)
++				return;
++#if defined(__APPLE__) && __has_include(<os/os_sync_wait_on_address.h>)
++			if (__builtin_available(macOS 14.4, iOS 17.4, tvOS 17.4, watchOS 10.4, *))
++			{
++				os_sync_wake_by_address_any(&m_count, sizeof(int32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
++				return;
++			}
++#endif
++			m_count.notify_one();
++		}
++
++		bool TryWait()
++		{
++			int32_t count = m_count.load(std::memory_order_relaxed);
++			while (count > 0)
++			{
++				if (m_count.compare_exchange_weak(count, count - 1, std::memory_order_acquire,
++					std::memory_order_relaxed))
++					return true;
++			}
++			return false;
++		}
++
++		void Wait()
++		{
++			if (m_count.fetch_sub(1, std::memory_order_acquire) > 0)
++				return;
++			// The post can precede entry to the kernel. Compare-and-wait and the
++			// acquire reload handle that race, interruptions and spurious wakes.
++			while (m_count.load(std::memory_order_acquire) < 0)
++			{
++#if defined(__APPLE__) && __has_include(<os/os_sync_wait_on_address.h>)
++				if (__builtin_available(macOS 14.4, iOS 17.4, tvOS 17.4, watchOS 10.4, *))
++				{
++					os_sync_wait_on_address(&m_count, UINT32_MAX, sizeof(int32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
++					continue;
++				}
++#endif
++				m_count.wait(-1, std::memory_order_acquire);
++			}
++		}
++	};
++
++	static_assert(sizeof(std::atomic<int32_t>) == sizeof(int32_t));
++	inline AddressCounter ready;
++
++	inline bool Enabled()
++	{
++		static const bool enabled = [] {
++			const char* value = std::getenv("TEXEL_GS_PACKET_WAIT");
++			const bool use_address = value && std::strcmp(value, "address") == 0;
++			if (value)
++				std::fprintf(stderr, "texel-gs-packet-wait address=%u\n", unsigned(use_address));
++			return use_address;
++		}();
++		return enabled;
++	}
++}

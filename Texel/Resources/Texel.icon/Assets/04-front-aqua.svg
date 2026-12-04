@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Front aqua tile</title>
+  <defs>
+    <linearGradient id="body-colour" gradientUnits="userSpaceOnUse" x1="512.000" y1="891.000" x2="716.000" y2="725.000">
+      <stop stop-color="#259EAA" offset="0.0" />
+      <stop stop-color="#167797" offset="1.0" />
+    </linearGradient>
+    <linearGradient id="left-wall-colour" gradientUnits="userSpaceOnUse" x1="308.000" y1="725.000" x2="512.000" y2="891.000">
+      <stop stop-color="#337FA7" offset="0.0" />
+      <stop stop-color="#36A9AD" offset="1.0" />
+    </linearGradient>
+    <linearGradient id="top-colour" gradientUnits="userSpaceOnUse" x1="379.400" y1="650.700" x2="556.880" y2="828.480">
+      <stop stop-color="#59D0CA" offset="0.0" />
+      <stop stop-color="#44BEC6" offset="0.5" />
+      <stop stop-color="#2BA6B7" offset="1.0" />
+    </linearGradient>
+  </defs>
+  <path id="body" fill="url(#body-colour)" d="M313.207,699.485 Q313.207,695.478 318.768,691.716 L501.232,568.284 Q506.616,564.642 512.000,564.642 Q517.384,564.642 522.768,568.284 L705.232,691.716 Q710.793,695.478 710.793,699.485 L710.793,751.485 Q710.793,755.237 705.917,759.205 L522.083,908.795 Q517.042,912.897 512.000,912.897 Q506.958,912.897 501.917,908.795 L318.083,759.205 Q313.207,755.237 313.207,751.485 Z" />
+  <path id="left-wall" fill="url(#left-wall-colour)" d="M512.000,860.897 L512.000,912.897 Q506.958,912.897 501.917,908.795 L318.083,759.205 Q313.207,755.237 313.207,751.485 L313.207,699.485 L512.000,713.000 Z" />
+  <path id="top" fill="url(#top-colour)" d="M512.000,564.642 Q517.384,564.642 522.768,568.284 L705.232,691.716 Q710.793,695.478 710.793,699.485 Q710.793,703.237 705.917,707.205 L522.083,856.795 Q517.042,860.897 512.000,860.897 Q506.958,860.897 501.917,856.795 L318.083,707.205 Q313.207,703.237 313.207,699.485 Q313.207,695.478 318.768,691.716 L501.232,568.284 Q506.616,564.642 512.000,564.642 Z" />
+</svg>

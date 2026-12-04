@@ -1,0 +1,13 @@
+diff --git a/src/Texel.Switch/Core.cs b/src/Texel.Switch/Core.cs
+index 4a3fc04..c54e376 100644
+--- a/src/Texel.Switch/Core.cs
++++ b/src/Texel.Switch/Core.cs
+@@ -163,7 +163,7 @@ namespace Texel.SwitchCore
+                     };
+                     if (!loaded) throw new InvalidOperationException("Could not load this Switch program. Check the game and its required keys.");
+                     ulong applicationPid = device.Processes.ActiveApplication.ProcessId;
+-                    bool useFrameImages = showFrame != null && device.Processes.ActiveApplication.PreferFrameImages;
++                    bool useFrameImages = showFrame != null && (device.Processes.ActiveApplication.PreferFrameImages || (device.Processes.ActiveApplication.ProgramId == 0x0100633007d48000UL && System.Environment.GetEnvironmentVariable("TEXEL_HOLLOW_LAYER") != "0"));
+                     if (useFrameImages) Logger.Info?.Print(LogClass.Gpu, "Using Core Animation frame images for Shovel Knight v3.00");
+                     renderer.SynchronousFrameCapture = (pixels, width, height, isBgra, flipX, flipY) =>
+                     {

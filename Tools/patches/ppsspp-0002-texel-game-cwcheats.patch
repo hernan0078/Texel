@@ -1,0 +1,100 @@
+diff --git a/libretro/libretro.cpp b/libretro/libretro.cpp
+index 50e9903..765da12 100644
+--- a/libretro/libretro.cpp
++++ b/libretro/libretro.cpp
+@@ -8,6 +8,7 @@
+ #include <vector>
+ #include <cstdlib>
+ #include <mutex>
++#include <memory>
+ 
+ // Puts the exact compiler version in the build log, to see what libretro's buildbot runs. Clang reports
+ // this pragma as a warning, so only MSVC and GCC.
+@@ -1417,12 +1418,67 @@ void Libretro::GetFrameSize(unsigned *width, unsigned *height)
+ 
+ unsigned retro_api_version(void) { return RETRO_API_VERSION; }
+ 
++// The frontend owns these selections. Keep the user's native PSP/Cheats INI intact.
++namespace {
++std::mutex frontendCheatMutex;
++std::atomic<bool> hasFrontendCheats{false};
++std::vector<CheatCode> frontendCheats;
++bool frontendCheatsChanged = false;
++std::unique_ptr<CWCheatEngine> frontendCheatEngine;
++
++void RunFrontendCheats() {
++   if (!hasFrontendCheats.load(std::memory_order_acquire))
++      return;
++   std::lock_guard<std::mutex> lock(frontendCheatMutex);
++   if (frontendCheats.empty())
++      return;
++   if (!frontendCheatEngine)
++      frontendCheatEngine = std::make_unique<CWCheatEngine>(g_paramSFO.GetDiscID());
++   if (frontendCheatsChanged) {
++      frontendCheatEngine->SetCheats(frontendCheats);
++      frontendCheatsChanged = false;
++   }
++   frontendCheatEngine->Run();
++}
++}
++
++// Unencrypted CWCheat direct writes to PSP user RAM, in the original row order.
++extern "C" RETRO_API bool retro_texel_set_psp_cheats(const uint32_t *pairs, size_t count) {
++   if (count > 4096 || (count && !pairs))
++      return false;
++   std::vector<CheatCode> next;
++   if (count) {
++      CheatCode code;
++      code.lines.reserve(count);
++      for (size_t i = 0; i < count; ++i) {
++         const uint32_t op = pairs[2 * i], value = pairs[2 * i + 1];
++         const uint32_t type = op >> 28, offset = op & 0x0fffffff;
++         if (type > 2 || (op == 0 && value == 0))
++            return false;
++         // PPSSPP widens type zero if its value exceeds a byte.
++         const uint32_t width = type == 0 ? (value > 0xffff ? 4 : value > 0xff ? 2 : 1) : 1u << type;
++         if (offset > 0x03800000 - width || offset % width || (type == 1 && value > 0xffff))
++            return false;
++         code.lines.push_back({op, value});
++      }
++      next.push_back(std::move(code));
++   }
++   std::lock_guard<std::mutex> lock(frontendCheatMutex);
++   frontendCheats.swap(next);
++   frontendCheatsChanged = true;
++   if (frontendCheats.empty())
++      frontendCheatEngine.reset();
++   hasFrontendCheats.store(!frontendCheats.empty(), std::memory_order_release);
++   return true;
++}
++
+ namespace Libretro {
+    bool useEmuThread = false;
+    std::atomic<EmuThreadState> emuThreadState(EmuThreadState::DISABLED);
+ 
+    static std::thread emuThread;
+    static void EmuFrame() {
++      RunFrontendCheats();
+       ctx->SetRenderTarget();
+       Draw::DrawContext *draw = ctx->GetDrawContext();
+       if (draw) {
+@@ -1665,6 +1721,7 @@ bool retro_load_game(const struct retro_game_info *game) {
+ }
+ 
+ void retro_unload_game(void) {
++   retro_texel_set_psp_cheats(nullptr, 0);
+    if (Libretro::useEmuThread) {
+       Libretro::EmuThreadStop();
+    }
+diff --git a/libretro/libretro.osx.def b/libretro/libretro.osx.def
+index 53a556a..0e4f482 100644
+--- a/libretro/libretro.osx.def
++++ b/libretro/libretro.osx.def
+@@ -19,6 +19,7 @@ _retro_serialize
+ _retro_unserialize
+ _retro_cheat_reset
+ _retro_cheat_set
++_retro_texel_set_psp_cheats
+ _retro_load_game
+ _retro_load_game_special
+ _retro_unload_game

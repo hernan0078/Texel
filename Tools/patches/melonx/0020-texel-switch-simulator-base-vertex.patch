@@ -1,0 +1,95 @@
+diff --git a/src/Ryujinx.Graphics.Vulkan/PipelineBase.cs b/src/Ryujinx.Graphics.Vulkan/PipelineBase.cs
+index d0c1b29..78622e4 100644
+--- a/src/Ryujinx.Graphics.Vulkan/PipelineBase.cs
++++ b/src/Ryujinx.Graphics.Vulkan/PipelineBase.cs
+@@ -80,6 +80,11 @@ namespace Ryujinx.Graphics.Vulkan
+         private readonly BufferState[] _transformFeedbackBuffers;
+         private readonly VertexBufferState[] _vertexBuffers;
+         private ulong _vertexBuffersDirty;
++        // Texel: the iOS simulator's Metal can't draw with a non-zero base vertex. MoltenVK drops such a draw and fails
++        // the command buffer with ErrorFeatureNotPresent, which ended Hollow Knight at its title screen. In the
++        // simulator, DrawIndexed binds the per-vertex buffers that many vertices further along instead.
++        private static readonly bool _shiftsBaseVertex = Environment.GetEnvironmentVariable("SIMULATOR_UDID") != null;
++        private int _baseVertexShift;
+         protected Rectangle<int> ClearScissor;
+ 
+         private readonly VertexBufferUpdater _vertexBufferUpdater;
+@@ -387,6 +392,28 @@ namespace Ryujinx.Graphics.Vulkan
+         }
+ 
+         public void DrawIndexed(int indexCount, int instanceCount, int firstIndex, int firstVertex, int firstInstance)
++        {
++            if (_shiftsBaseVertex && firstVertex > 0 && indexCount != 0)
++            {
++                ulong allBuffers = ulong.MaxValue >> (64 - _vertexBuffers.Length);
++                _baseVertexShift = firstVertex;
++                _vertexBuffersDirty = allBuffers;
++                try
++                {
++                    DrawIndexedCore(indexCount, instanceCount, firstIndex, 0, firstInstance);
++                }
++                finally
++                {
++                    _baseVertexShift = 0;
++                    _vertexBuffersDirty = allBuffers;
++                }
++                return;
++            }
++
++            DrawIndexedCore(indexCount, instanceCount, firstIndex, firstVertex, firstInstance);
++        }
++
++        private void DrawIndexedCore(int indexCount, int instanceCount, int firstIndex, int firstVertex, int firstInstance)
+         {
+             if (indexCount == 0)
+             {
+@@ -1699,7 +1726,7 @@ namespace Ryujinx.Graphics.Vulkan
+                 {
+                     int i = BitOperations.TrailingZeroCount(_vertexBuffersDirty);
+ 
+-                    _vertexBuffers[i].BindVertexBuffer(Gd, Cbs, (uint)i, ref _newState, _vertexBufferUpdater);
++                    _vertexBuffers[i].BindVertexBuffer(Gd, Cbs, (uint)i, ref _newState, _vertexBufferUpdater, _baseVertexShift);
+ 
+                     _vertexBuffersDirty &= ~(1UL << i);
+                 }
+diff --git a/src/Ryujinx.Graphics.Vulkan/VertexBufferState.cs b/src/Ryujinx.Graphics.Vulkan/VertexBufferState.cs
+index 89ccc0c..e0124d1 100644
+--- a/src/Ryujinx.Graphics.Vulkan/VertexBufferState.cs
++++ b/src/Ryujinx.Graphics.Vulkan/VertexBufferState.cs
+@@ -49,9 +49,13 @@ namespace Ryujinx.Graphics.Vulkan
+             AttributeScalarAlignment = 1;
+         }
+ 
+-        public void BindVertexBuffer(VulkanRenderer gd, CommandBufferScoped cbs, uint binding, ref PipelineState state, VertexBufferUpdater updater)
++        // baseVertex: Texel, for the iOS simulator (see PipelineBase.DrawIndexed). A per-vertex buffer is bound that many
++        // vertices further along, so the draw itself can use base vertex 0.
++        public void BindVertexBuffer(VulkanRenderer gd, CommandBufferScoped cbs, uint binding, ref PipelineState state, VertexBufferUpdater updater, int baseVertex = 0)
+         {
+             Auto<DisposableBuffer> autoBuffer = _buffer;
++            bool perVertex = baseVertex != 0 && _stride != 0 &&
++                state.Internal.VertexBindingDescriptions[DescriptorIndex].InputRate == VertexInputRate.Vertex;
+ 
+             if (_handle != BufferHandle.Null)
+             {
+@@ -69,8 +73,9 @@ namespace Ryujinx.Graphics.Vulkan
+                         int newSize = (_size / _stride) * stride;
+ 
+                         Buffer buffer = autoBuffer.Get(cbs, 0, newSize).Value;
++                        int skip = perVertex ? System.Math.Min(baseVertex * stride, newSize) : 0;
+ 
+-                        updater.BindVertexBuffer(cbs, binding, buffer, 0, (ulong)newSize, (ulong)stride);
++                        updater.BindVertexBuffer(cbs, binding, buffer, (ulong)skip, (ulong)(newSize - skip), (ulong)stride);
+ 
+                         _buffer = autoBuffer;
+ 
+@@ -96,8 +101,9 @@ namespace Ryujinx.Graphics.Vulkan
+                 int offset = _offset;
+                 bool mirrorable = _size <= VertexBufferMaxMirrorable;
+                 Buffer buffer = mirrorable ? autoBuffer.GetMirrorable(cbs, ref offset, _size, out _).Value : autoBuffer.Get(cbs, offset, _size).Value;
++                int skip = perVertex ? System.Math.Min(baseVertex * _stride, _size) : 0;
+ 
+-                updater.BindVertexBuffer(cbs, binding, buffer, (ulong)offset, (ulong)_size, (ulong)_stride);
++                updater.BindVertexBuffer(cbs, binding, buffer, (ulong)(offset + skip), (ulong)(_size - skip), (ulong)_stride);
+             }
+         }
+ 

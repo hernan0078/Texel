@@ -1,0 +1,48 @@
+From: Texel
+Subject: [PATCH] Texel: async Vulkan shader compilation and Info logging in the libretro core
+
+Desktop Azahar offers "Async shader compilation"; the libretro core never sets it, so every new pipeline
+freezes the picture while it compiles (3D Land dropped to 39-52 fps for a second as new objects appeared).
+On by default; TEXEL_3DS_ASYNC_SHADERS=off restores the stall.
+
+The core also logged at Debug, formatting about 280 audio-mixer lines a second that Texel dropped; it now
+logs at Info like desktop Azahar.
+---
+--- a/src/citra_libretro/core_settings.cpp
++++ b/src/citra_libretro/core_settings.cpp
+@@ -2,6 +2,8 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include <cstdlib>
++#include <cstring>
+ #include <boost/hana/string.hpp>
+ 
+ #include "citra_libretro/core_settings.h"
+@@ -1020,6 +1022,14 @@
+     Settings::values.use_disk_shader_cache =
+         LibRetro::FetchVariable(config::graphics::use_disk_shader_cache, config::enabled) ==
+         config::enabled;
++
++    // Texel: build new Vulkan pipelines on worker threads instead of stalling the frame, as desktop Azahar's
++    // "Async shader compilation" does. Something drawn with a new shader can appear a frame or two late; without
++    // it the whole picture freezes while the pipeline compiles. TEXEL_3DS_ASYNC_SHADERS=off restores the stall.
++    {
++        const char* async = std::getenv("TEXEL_3DS_ASYNC_SHADERS");
++        Settings::values.async_shader_compilation = async == nullptr || std::strcmp(async, "off") != 0;
++    }
+ 
+     auto resolution = LibRetro::FetchVariable(config::graphics::resolution_factor, "1");
+     Settings::values.resolution_factor = std::stoi(resolution);
+--- a/src/citra_libretro/citra_libretro.cpp
++++ b/src/citra_libretro/citra_libretro.cpp
+@@ -63,7 +63,8 @@
+ 
+ class CitraLibRetro {
+ public:
+-    CitraLibRetro() : log_filter(Common::Log::Level::Debug) {}
++    // Texel: Info, as desktop Azahar; Debug formatted ~280 audio-mixer lines a second that Texel then dropped.
++    CitraLibRetro() : log_filter(Common::Log::Level::Info) {}
+ 
+     Common::Log::Filter log_filter;
+     std::unique_ptr<EmuWindow_LibRetro> emu_window;

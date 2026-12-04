@@ -1,0 +1,170 @@
+[
+ {
+  "id": 6502453075,
+  "name": "Balatro",
+  "developer": "Playstack Ltd",
+  "genre": "Card",
+  "blurb": "Poker hands bent into a roguelike deck builder."
+ },
+ {
+  "id": 1389752090,
+  "name": "Dead Cells",
+  "developer": "Playdigious",
+  "genre": "Action",
+  "blurb": "Fast, punishing action platformer with a new castle every run."
+ },
+ {
+  "id": 1406710800,
+  "name": "Stardew Valley",
+  "developer": "ConcernedApe LLC",
+  "genre": "Simulation",
+  "blurb": "Farm, fish and make friends at your own pace."
+ },
+ {
+  "id": 1491530147,
+  "name": "Slay the Spire",
+  "developer": "Good Games Group, Inc",
+  "genre": "Card",
+  "blurb": "Climb the spire one carefully built deck at a time."
+ },
+ {
+  "id": 6444525702,
+  "name": "Vampire Survivors",
+  "developer": "Poncle Limited",
+  "genre": "Action",
+  "blurb": "One stick, thousands of enemies, thirty minutes."
+ },
+ {
+  "id": 6462360082,
+  "name": "Resident Evil 4",
+  "developer": "CAPCOM Co., Ltd",
+  "genre": "Action",
+  "blurb": "The survival horror remake, running natively on iPhone."
+ },
+ {
+  "id": 6449748961,
+  "name": "DEATH STRANDING DIRECTOR'S CUT",
+  "developer": "505 Games (US), Inc.",
+  "genre": "Adventure",
+  "blurb": "A full console open world in your pocket."
+ },
+ {
+  "id": 6472704261,
+  "name": "Assassin's Creed Mirage",
+  "developer": "Ubisoft",
+  "genre": "Adventure",
+  "blurb": "Stealth through ninth-century Baghdad."
+ },
+ {
+  "id": 1573029040,
+  "name": "Alien: Isolation",
+  "developer": "Feral Interactive Ltd",
+  "genre": "Horror",
+  "blurb": "Hide from one very patient creature."
+ },
+ {
+  "id": 1179421849,
+  "name": "GRID Autosport",
+  "developer": "Feral Interactive Ltd",
+  "genre": "Racing",
+  "blurb": "A complete circuit racer with no shortcuts taken."
+ },
+ {
+  "id": 1288508230,
+  "name": "XCOM 2 Collection",
+  "developer": "Feral Interactive Ltd",
+  "genre": "Strategy",
+  "blurb": "Turn-based squad tactics with everything included."
+ },
+ {
+  "id": 1601446687,
+  "name": "Streets of Rage 4",
+  "developer": "Playdigious",
+  "genre": "Action",
+  "blurb": "Hand-drawn side-scrolling brawler."
+ },
+ {
+  "id": 1435456830,
+  "name": "Castlevania: SotN",
+  "developer": "Konami Digital Entertainment",
+  "genre": "Action",
+  "blurb": "The castle that named half a genre."
+ },
+ {
+  "id": 479431697,
+  "name": "CHRONO TRIGGER",
+  "developer": "SQUARE ENIX Co., Ltd.",
+  "genre": "Role Playing",
+  "blurb": "A time-travel role-playing classic."
+ },
+ {
+  "id": 1201642309,
+  "name": "Playdead's INSIDE",
+  "developer": "Playdead ApS",
+  "genre": "Adventure",
+  "blurb": "A wordless, unsettling puzzle platformer."
+ },
+ {
+  "id": 6526463862,
+  "name": "DREDGE",
+  "developer": "Black Salt Games Limited",
+  "genre": "Adventure",
+  "blurb": "A fishing game that gets strange after dark."
+ },
+ {
+  "id": 1369179088,
+  "name": "Grimvalor",
+  "developer": "Direlight Oy",
+  "genre": "Action",
+  "blurb": "Hack-and-slash platformer built for phones."
+ },
+ {
+  "id": 640364616,
+  "name": "Terraria",
+  "developer": "505 Games (US), Inc.",
+  "genre": "Adventure",
+  "blurb": "Dig, build and fight across a 2D sandbox."
+ },
+ {
+  "id": 1247397901,
+  "name": "Oddmar",
+  "developer": "MOBGE",
+  "genre": "Action",
+  "blurb": "A lush Viking platformer."
+ },
+ {
+  "id": 1445379072,
+  "name": "GRIS",
+  "developer": "Devolver Digital, Inc.",
+  "genre": "Adventure",
+  "blurb": "A watercolour platformer about loss."
+ },
+ {
+  "id": 6478639011,
+  "name": "Subnautica",
+  "developer": "Unknown Worlds Entertainment",
+  "genre": "Adventure",
+  "blurb": "Survive an alien ocean."
+ },
+ {
+  "id": 6504011865,
+  "name": "Prince of Persia Lost Crown",
+  "developer": "Ubisoft",
+  "genre": "Action",
+  "blurb": "A sharp modern take on the side-scrolling series."
+ },
+ {
+  "id": 728293409,
+  "name": "Monument Valley",
+  "developer": "ustwo Games Ltd",
+  "genre": "Puzzle",
+  "blurb": "Impossible architecture, perfectly paced."
+ },
+ {
+  "id": 1462117269,
+  "name": "Sky: Children of the Light",
+  "developer": "thatgamecompany",
+  "genre": "Adventure",
+  "blurb": "A gentle social adventure above the clouds."
+ }
+]

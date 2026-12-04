@@ -1,0 +1,63 @@
+diff --git a/Texel/Emulation/EmulatorSession.swift b/Texel/Emulation/EmulatorSession.swift
+index 0c7ed1e..c28f049 100644
+--- a/Texel/Emulation/EmulatorSession.swift
++++ b/Texel/Emulation/EmulatorSession.swift
+@@ -421,7 +421,7 @@ final class EmulatorSession {
+                 #if DEBUG
+                 if ProcessInfo.processInfo.arguments.contains("-snapshot") { writeDebugSnapshot() }
+                 #endif
+-                #if DEBUG
++                #if DEBUG || TEXEL_PS2_MEASURE
+                 NSLog("texel-emu frames=%d fps=%.1f audioFrames=%d speed=%d", frameCount, measured, audio.totalFrames, steps)
+                 #endif
+                 DispatchQueue.main.async { [weak self] in self?.measuredFPS = measured }
+diff --git a/Texel/Emulation/PlayerView.swift b/Texel/Emulation/PlayerView.swift
+index 166e460..bfb38ba 100644
+--- a/Texel/Emulation/PlayerView.swift
++++ b/Texel/Emulation/PlayerView.swift
+@@ -513,6 +513,15 @@ struct PlayerView: View {
+             autoSaveTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in tickAutoSave() }
+         }
+ 
++        #if TEXEL_PS2_MEASURE
++        if game.system == .ps2 && ProcessInfo.processInfo.arguments.contains("-measureShipFight") {
++            DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
++                let slot = session.slots().first { $0.id == "manual-2" }
++                let loaded = slot.map { session.loadSlot($0) } ?? false
++                NSLog("texel-emu hook: loaded manual-2 ok=%d", loaded ? 1 : 0)
++            }
++        }
++        #endif
+         #if DEBUG
+         runDebugScript()
+         // UserDefaults reads -rewindInterval from the launch arguments for this run.
+diff --git a/Texel/Views/GameDetailView.swift b/Texel/Views/GameDetailView.swift
+index ab6c03a..85d6c64 100644
+--- a/Texel/Views/GameDetailView.swift
++++ b/Texel/Views/GameDetailView.swift
+@@ -167,7 +167,7 @@ struct GameDetailView: View {
+             }
+         }
+         .onDisappear { pad.pop("detail") }
+-        #if DEBUG
++        #if DEBUG || TEXEL_PS2_MEASURE
+         .task {
+             // Test hook: `-autoPlay` starts the game as soon as its detail screen opens.
+             if ProcessInfo.processInfo.arguments.contains("-autoPlay") { play() }
+diff --git a/Texel/Views/RootView.swift b/Texel/Views/RootView.swift
+index c9603a3..bca3014 100644
+--- a/Texel/Views/RootView.swift
++++ b/Texel/Views/RootView.swift
+@@ -129,6 +129,12 @@ struct RootView: View {
+                 skin.systems.forEach { skins.select("import:\(skin.id)", for: $0) }
+             }
+             #endif
++            #if TEXEL_PS2_MEASURE
++            if ProcessInfo.processInfo.arguments.contains("-measureShipFight"),
++               let game = library.games.first(where: { $0.system == .ps2 && $0.title.caseInsensitiveCompare("God of War") == .orderedSame }) {
++                app.selectedGame = game
++            }
++            #endif
+             #if DEBUG
+             // Test hook: `-playPath <file>` adds a file to the library without the import sheet and opens it
+             // (add `-autoPlay` to start it). Used to exercise a core from the command line.

@@ -1,0 +1,22 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index bb24296..307c9d8 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -2279,7 +2279,7 @@ namespace TexelCombatInput
+ 		}
+ 		start = lastWindow = Clock::now();
+ 		active.store(true, std::memory_order_release);
+-		log_cb(RETRO_LOG_INFO, "texel-combat-input started at restore\n");
++		std::fprintf(stderr, "texel-combat-input started at restore\n");
+ 	}
+ 	static void Tick()
+ 	{
+@@ -2319,7 +2319,7 @@ namespace TexelCombatInput
+ 			const auto now = Clock::now();
+ 			const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - lastWindow).count();
+ 			const auto total = std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count();
+-			log_cb(RETRO_LOG_INFO, "texel-combat-input fields=%u window_ns=%lld total_ns=%lld\n", field,
++			std::fprintf(stderr, "texel-combat-input fields=%u window_ns=%lld total_ns=%lld\n", field,
+ 				static_cast<long long>(ns), static_cast<long long>(total));
+ 			lastWindow = now;
+ 		}

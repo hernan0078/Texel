@@ -1,0 +1,190 @@
+diff --git a/pcsx2/EEWordFetch.inl b/pcsx2/EEWordFetch.inl
+index 89342d2..9ee470f 100644
+--- a/pcsx2/EEWordFetch.inl
++++ b/pcsx2/EEWordFetch.inl
+@@ -73,4 +73,77 @@ namespace NoJITImprovements
+ 		if (hasDelay)
+ 			RunFetchedWord<true>(pc, pc + ordinary * sizeof(u32), words + ordinary, opcodes + ordinary, cycleScale);
+ 	}
++	static bool UsePackedFetch()
++	{
++		static const bool enabled = [] {
++			const char* value = std::getenv("TEXEL_EE_PACKED_FETCH");
++			return value && std::strcmp(value, "on") == 0;
++		}();
++		return enabled;
++	}
++	template <bool HasDelay>
++	static __fi bool RunPackedWord(u32 blockPc, u32 address, const FetchedOp* record,
++		const R5900::OPCODE* const* decoded, u32 cycleScale)
++	{
++		using namespace vtlb_private;
++		// Every instruction in this block is on the same guest page. Reload the
++		// descriptor before each fetch so a changed mapping or a store is visible.
++		const auto mapping = vtlbdata.vmap[blockPc >> VTLB_PAGE_BITS];
++		if (mapping.isHandler(address))
++		{
++			DiscardEEBlock(blockPc);
++			return false;
++		}
++		const auto* words = reinterpret_cast<const u32*>(mapping.assumePtr(address));
++		const u32 word = record->word;
++		if (*words != word)
++		{
++			DiscardEEBlock(blockPc);
++			return false;
++		}
++		if constexpr (HasDelay)
++		{
++			if (words[1] == record[1].word)
++			{
++				s_cachedDelayPc = address + sizeof(u32);
++				s_cachedDelayCode = record[1].word;
++				s_cachedDelayOpcode = decoded[1];
++			}
++		}
++
++		cpuRegs.pc = address + sizeof(u32);
++		cpuRegs.code = word;
++		cpuBlockCycles += record->cycles * cycleScale;
++		if (word != 0)
++			record->execute();
++#ifdef PCSX2_RECOMPILER_TESTS
++		if (ee_divtrace::g_enabled.load(std::memory_order_relaxed))
++			ee_divtrace::RecordSample(cpuRegs.pc);
++#endif
++		return cpuRegs.pc == address + sizeof(u32);
++	}
++
++	static __fi void RunPackedBlock(u32 pc, u32 count, const FetchedOp* records,
++		const R5900::OPCODE* const* opcodes, bool hasDelay)
++	{
++		static bool reported = false;
++		if (!reported) [[unlikely]]
++		{
++			reported = true;
++			std::fprintf(stderr, "texel-packed-words executed=1\n");
++		}
++		if (cpuRegs.pc != pc)
++			return;
++		// The decoder ends a block at every branch and every COP0 instruction.
++		// An instruction that changes the multiplier is therefore the last one.
++		const u32 cycleScale = 2 - ((cpuRegs.CP0.n.Config >> 18) & 1);
++		const u32 ordinary = count - static_cast<unsigned>(hasDelay);
++		for (u32 i = 0; i < ordinary; ++i)
++		{
++			if (!RunPackedWord<false>(pc, pc + i * sizeof(u32), records + i, opcodes + i, cycleScale))
++				return;
++		}
++		if (hasDelay)
++			RunPackedWord<true>(pc, pc + ordinary * sizeof(u32), records + ordinary, opcodes + ordinary, cycleScale);
++	}
+ }
+diff --git a/pcsx2/Interpreter.cpp b/pcsx2/Interpreter.cpp
+index 34200e3..9f7580e 100644
+--- a/pcsx2/Interpreter.cpp
++++ b/pcsx2/Interpreter.cpp
+@@ -766,7 +766,10 @@ static void intExecute()
+ 				const u32 pc = cpuRegs.pc;
+ 				s_cachedDelayPc = 0xFFFFFFFFu;
+ 				const bool word_fetch = NoJITImprovements::word_fetch_enabled.load(std::memory_order_relaxed);
+-				if (!NoJITImprovements::GetEEBlock(pc, count, code, opcodes, memory, has_delay_slot, word_fetch) || !memory)
++				const NoJITImprovements::FetchedOp* packed = nullptr;
++				const bool wantPacked = word_fetch && NoJITImprovements::UsePackedFetch();
++				if (!NoJITImprovements::GetEEBlock(pc, count, code, opcodes, memory, has_delay_slot, word_fetch,
++						wantPacked ? &packed : nullptr) || !memory)
+ 				{
+ 					execI();
+ 					continue;
+@@ -775,7 +778,10 @@ static void intExecute()
+ 					continue;
+ 				if (word_fetch)
+ 				{
+-					NoJITImprovements::RunWordCheckedBlock(pc, count, code, opcodes, has_delay_slot);
++					if (packed)
++						NoJITImprovements::RunPackedBlock(pc, count, packed, opcodes, has_delay_slot);
++					else
++						NoJITImprovements::RunWordCheckedBlock(pc, count, code, opcodes, has_delay_slot);
+ 					continue;
+ 				}
+ 				// Texel: the block runs here so execCachedI inlines (one indirect call per instruction
+diff --git a/pcsx2/no-jit-improvements.cpp b/pcsx2/no-jit-improvements.cpp
+index 791b0ff..03b14d0 100644
+--- a/pcsx2/no-jit-improvements.cpp
++++ b/pcsx2/no-jit-improvements.cpp
+@@ -32,6 +32,13 @@ namespace NoJITImprovements
+ 		};
+ 
+ 		static std::array<EEBlock, BLOCK_CACHE_SIZE> s_ee_blocks;
++		struct PackedSlot
++		{
++			std::array<FetchedOp, BLOCK_INSTRUCTION_CAPACITY + 1> ops;
++			bool ready = false;
++		};
++		static std::array<PackedSlot, BLOCK_CACHE_SIZE> packedSlots;
++
+ 
+ 		static __fi u32 GetCacheIndex(u32 pc)
+ 		{
+@@ -67,6 +74,7 @@ namespace NoJITImprovements
+ 
+ 		static bool BuildBlock(EEBlock& block, u32 pc)
+ 		{
++			packedSlots[GetCacheIndex(pc)].ready = false;
+ 			block.start_pc = INVALID_PC;
+ 			block.instruction_count = 0;
+ 			block.has_delay_slot = false;
+@@ -153,7 +161,7 @@ namespace NoJITImprovements
+ 		return true;
+ 	}
+ 
+-	bool GetEEBlock(u32 pc, u32& count, const u32*& code, const R5900::OPCODE* const*& opcodes, const u32*& memory, bool& has_delay_slot, bool check_at_fetch)
++	bool GetEEBlock(u32 pc, u32& count, const u32*& code, const R5900::OPCODE* const*& opcodes, const u32*& memory, bool& has_delay_slot, bool check_at_fetch, const FetchedOp** packed)
+ 	{
+ 		if (!IsCacheEnabled() || (check_at_fetch && (pc & 3)))
+ 			return false;
+@@ -173,6 +181,18 @@ namespace NoJITImprovements
+ 			memory = vmv.isHandler(pc) ? nullptr : reinterpret_cast<const u32*>(vmv.assumePtr(pc));
+ 		}
+ 		opcodes = block.opcodes.data();
++		if (packed)
++		{
++			auto& slot = packedSlots[GetCacheIndex(pc)];
++			if (!slot.ready)
++			{
++				const u32 length = count + static_cast<u32>(has_delay_slot);
++				for (u32 i = 0; i < length; ++i)
++					slot.ops[i] = {opcodes[i]->interpret, code[i], opcodes[i]->cycles};
++				slot.ready = true;
++			}
++			*packed = slot.ops.data();
++		}
+ 		return true;
+ 	}
+ 
+diff --git a/pcsx2/no-jit-improvements.h b/pcsx2/no-jit-improvements.h
+index f0484cd..1389ae9 100644
+--- a/pcsx2/no-jit-improvements.h
++++ b/pcsx2/no-jit-improvements.h
+@@ -12,6 +12,12 @@ namespace R5900
+ 
+ namespace NoJITImprovements
+ {
++	struct FetchedOp
++	{
++		void (*execute)();
++		u32 word;
++		u16 cycles;
++	};
+ 	using ExecuteInstruction = bool (*)(u32 pc, u32 code, const R5900::OPCODE& opcode);
+ 
+ 	// Executes a validated block of predecoded EE interpreter instructions.
+@@ -20,7 +26,7 @@ namespace NoJITImprovements
+ 
+ 	// Texel: the validated block for pc, or false when it cannot be cached. The caller runs the
+ 	// instructions itself, which lets the per-instruction step be inlined.
+-	bool GetEEBlock(u32 pc, u32& count, const u32*& code, const R5900::OPCODE* const*& opcodes, const u32*& memory, bool& has_delay_slot, bool check_at_fetch = false);
++	bool GetEEBlock(u32 pc, u32& count, const u32*& code, const R5900::OPCODE* const*& opcodes, const u32*& memory, bool& has_delay_slot, bool check_at_fetch = false, const FetchedOp** packed = nullptr);
+ 
+ 	// Select fetching each instruction from the active mapping for validated games.
+ 	void SetWordFetchGameEnabled(bool enabled);

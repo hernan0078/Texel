@@ -1,0 +1,104 @@
+{
+  "identifier": "640C626E",
+  "nonRenewingSubscriptions": [],
+  "products": [
+    {
+      "displayPrice": "10.00",
+      "familyShareable": false,
+      "internalID": "451D424E",
+      "localizations": [
+        {
+          "description": "Rewind, fast forward and keep unlimited save states.",
+          "displayName": "Texel Pro Lifetime",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "app.texel.emulator.pro.lifetime",
+      "referenceName": "Texel Pro Lifetime",
+      "type": "NonConsumable"
+    },
+    {
+      "displayPrice": "0.99",
+      "familyShareable": false,
+      "internalID": "053E4304",
+      "localizations": [
+        {
+          "description": "A small thank-you.",
+          "displayName": "Small tip",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "app.texel.emulator.tip.small",
+      "referenceName": "Small tip",
+      "type": "Consumable"
+    },
+    {
+      "displayPrice": "2.99",
+      "familyShareable": false,
+      "internalID": "CC72BF01",
+      "localizations": [
+        {
+          "description": "A generous thank-you.",
+          "displayName": "Medium tip",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "app.texel.emulator.tip.medium",
+      "referenceName": "Medium tip",
+      "type": "Consumable"
+    },
+    {
+      "displayPrice": "4.99",
+      "familyShareable": false,
+      "internalID": "6C3A3D48",
+      "localizations": [
+        {
+          "description": "A very generous thank-you.",
+          "displayName": "Large tip",
+          "locale": "en_US"
+        }
+      ],
+      "productID": "app.texel.emulator.tip.large",
+      "referenceName": "Large tip",
+      "type": "Consumable"
+    }
+  ],
+  "settings": {
+    "_locale": "en_US",
+    "_storefront": "USA"
+  },
+  "subscriptionGroups": [
+    {
+      "id": "DE241748",
+      "localizations": [],
+      "name": "Texel Pro",
+      "subscriptions": [
+        {
+          "adHocOffers": [],
+          "codeOffers": [],
+          "displayPrice": "1.99",
+          "familyShareable": false,
+          "groupNumber": 1,
+          "internalID": "9A54DC99",
+          "introductoryOffer": null,
+          "localizations": [
+            {
+              "description": "Rewind, fast forward and keep unlimited save states.",
+              "displayName": "Texel Pro Monthly",
+              "locale": "en_US"
+            }
+          ],
+          "productID": "app.texel.emulator.pro.monthly",
+          "recurringSubscriptionPeriod": "P1M",
+          "referenceName": "Texel Pro Monthly",
+          "subscriptionGroupID": "DE241748",
+          "type": "RecurringSubscription"
+        }
+      ]
+    }
+  ],
+  "version": {
+    "major": 3,
+    "minor": 0
+  }
+}

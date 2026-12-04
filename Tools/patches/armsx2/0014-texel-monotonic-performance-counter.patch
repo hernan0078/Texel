@@ -1,0 +1,63 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index fc116fa..b40664b 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -2288,7 +2288,7 @@ RETRO_API void retro_unload_game(void)
+ // Texel: PS2 vertical blanks so far, the frontend's measure of emulated speed (60 a second is full speed).
+ extern "C" RETRO_API unsigned texel_play_vblank_count(void)
+ {
+-	return g_FrameCount;
++	return GetHostVBlankCount();
+ }
+ 
+ RETRO_API void retro_run(void)
+diff --git a/pcsx2/Counters.cpp b/pcsx2/Counters.cpp
+index bed05b6..e5744b7 100644
+--- a/pcsx2/Counters.cpp
++++ b/pcsx2/Counters.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-3.0+
+ 
+ #include <time.h>
++#include <atomic>
+ #include <cmath>
+ 
+ #include "Common.h"
+@@ -25,6 +26,15 @@
+ #include "VMManager.h"
+ #include "VUmicro.h"
+ 
++// The guest frame number is serialized. The frontend samples this separate
++// counter on its own thread and computes unsigned deltas across samples.
++static std::atomic<u32> s_host_vblank_count{0};
++
++u32 GetHostVBlankCount()
++{
++	return s_host_vblank_count.load(std::memory_order_relaxed);
++}
++
+ static const uint EECNT_FUTURE_TARGET = 0x10000000;
+ 
+ uint g_FrameCount = 0;
+@@ -622,6 +632,8 @@ static __fi void VSyncEnd(u64 sCycle)
+ 		rcntEndGate(true, sCycle); // Counters End Gate Code
+ 	}
+ 
++	s_host_vblank_count.fetch_add(1, std::memory_order_relaxed);
++
+ 	// This doesn't seem to be needed here.  Games only seem to break with regard to the
+ 	// vsyncstart irq.
+ 	//cpuRegs.eCycle[30] = 2;
+diff --git a/pcsx2/Counters.h b/pcsx2/Counters.h
+index 4476fc6..154b3b5 100644
+--- a/pcsx2/Counters.h
++++ b/pcsx2/Counters.h
+@@ -121,6 +121,8 @@ extern SyncCounter vsyncCounter;
+ extern s32 nextDeltaCounter;		// delta until the next counter event (must be signed)
+ extern u64 nextStartCounter;
+ extern uint g_FrameCount;
++// Counts completed fields for host timing across guest resets and state loads.
++u32 GetHostVBlankCount();
+ 
+ // The counters' per-event-test update. Instances for Off and Lockstep, called by the instance of the
+ // event test for the same mode (_cpuEventTest_Shared<M>), so the calls they make to the IOP's counters

@@ -1,0 +1,24 @@
+From: Texel
+Subject: [PATCH] Texel Switch: keep the disk shader cache on
+
+Patch 0002 turned GraphicsConfig.EnableShaderCache off, so every launch translated and compiled every shader
+again while the game ran. On the iPhone Air, Hollow Knight's King's Pass ran at 14-16 presentations/s on its
+first visit. With the cache, shaders seen before are rebuilt in the background at boot.
+TEXEL_SWITCH_SHADER_CACHE=off restores the old behaviour.
+---
+diff --git a/src/Texel.Switch/Core.cs b/src/Texel.Switch/Core.cs
+index c54e376..c1dc97a 100644
+--- a/src/Texel.Switch/Core.cs
++++ b/src/Texel.Switch/Core.cs
+@@ -128,7 +128,10 @@ namespace Texel.SwitchCore
+                 Logger.SetEnable(LogLevel.Debug, false);
+                 Logger.SetEnable(LogLevel.Stub, false);
+                 InitializeStorage(Marshal.PtrToStringUTF8(dataPath), vulkanLibrary);
+-                GraphicsConfig.EnableShaderCache = false;
++                // Translated shaders are kept on disk and rebuilt in the background at boot, so an area only
++                // compiles its shaders the first time it is ever drawn (Hollow Knight's King's Pass ran at 14-16
++                // presentations/s on a cold cache). TEXEL_SWITCH_SHADER_CACHE=off turns the cache off again.
++                GraphicsConfig.EnableShaderCache = System.Environment.GetEnvironmentVariable("TEXEL_SWITCH_SHADER_CACHE") != "off";
+                 GraphicsConfig.EnableMacroHLE = true;
+                 GraphicsConfig.EnableMacroJit = false;
+                 using var vk = new Vk(new DefaultNativeContext(vulkanLibrary));

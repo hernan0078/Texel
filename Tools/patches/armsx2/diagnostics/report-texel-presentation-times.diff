@@ -1,0 +1,92 @@
+diff --git a/Texel/Emulation/HardwareRender/TexelHardwareRender.c b/Texel/Emulation/HardwareRender/TexelHardwareRender.c
+index a3c3011..06d9cfe 100644
+--- a/Texel/Emulation/HardwareRender/TexelHardwareRender.c
++++ b/Texel/Emulation/HardwareRender/TexelHardwareRender.c
+@@ -107,6 +107,8 @@ INSTANCE_FUNCTIONS(DECLARE)
+ DEVICE_FUNCTIONS(DECLARE)
+ #undef DECLARE
+ 
++static PFN_vkGetPastPresentationTimingGOOGLE panel_history;
++static uint32_t panel_id;
+ static void *driver;
+ static PFN_vkGetInstanceProcAddr get_instance_proc_addr;
+ 
+@@ -399,13 +401,26 @@ static bool create_device(void) {
+     if (gpu_count == 0) return fail("No Vulkan device");
+     hw.gpu = gpus[0];
+ 
++    panel_history = NULL;
++    panel_id = 0;
+     hw.core_owns_device_creation = false;
+     if (hw.negotiation && hw.negotiation->create_device) {
+-        static const char *const required[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
++        const char *required[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME };
++        uint32_t required_count = 1;
++        const char *setting = getenv("TEXEL_PANEL_TIMING");
++        const bool measure_display = setting && strcmp(setting, "1") == 0;
++        if (measure_display) {
++            VkExtensionProperties available[256];
++            uint32_t count = 256;
++            VkResult status = vkEnumerateDeviceExtensionProperties(hw.gpu, NULL, &count, available);
++            if ((status == VK_SUCCESS || status == VK_INCOMPLETE) &&
++                has_extension(available, count, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME))
++                required_count++;
++        }
+         static const VkPhysicalDeviceFeatures features;   // nothing beyond what the core enables for itself
+         struct retro_vulkan_context context = { 0 };
+         bool created = hw.negotiation->create_device(&context, hw.instance, hw.gpu, hw.surface, get_instance_proc_addr,
+-                                                     (const char **)required, 1, NULL, 0, &features);
++                                                     required, required_count, NULL, 0, &features);
+         if (created && context.device) {
+             hw.gpu = context.gpu;
+             hw.device = context.device;
+@@ -414,6 +429,9 @@ static bool create_device(void) {
+             if (context.presentation_queue && context.presentation_queue != context.queue)
+                 note("texel-hw: the core gave a separate presentation queue; using it for everything");
+             hw.core_owns_device_creation = true;
++            panel_history = required_count == 2 ? (PFN_vkGetPastPresentationTimingGOOGLE)
++                vkGetDeviceProcAddr(hw.device, "vkGetPastPresentationTimingGOOGLE") : NULL;
++            if (measure_display) note("texel-panel timing=%d", panel_history != NULL);
+         } else {
+             note("texel-hw: the core's create_device failed; creating a default device");
+         }
+@@ -823,6 +841,7 @@ bool texel_hw_context_create(void *metal_layer, uint32_t width, uint32_t height)
+ }
+ 
+ void texel_hw_context_destroy(void) {
++    panel_history = NULL;
+     if (hw.alive && hw.render.context_destroy) hw.render.context_destroy();
+     hw.alive = false;
+     hw.has_image = false;
+@@ -942,6 +961,16 @@ static void swapchain_barrier(VkCommandBuffer commands, VkImage image, VkImageLa
+                          0, NULL, 0, NULL, 1, &barrier);
+ }
+ 
++static void read_panel_history(void) {
++    VkPastPresentationTimingGOOGLE recent[32];
++    uint32_t count = 32;
++    VkResult status = panel_history(hw.device, hw.swapchain, &count, recent);
++    if (status != VK_SUCCESS && status != VK_INCOMPLETE) return;
++    for (uint32_t i = 0; i < count; ++i)
++        fprintf(stderr, "texel-panel id=%u ns=%llu\n", recent[i].presentID,
++                (unsigned long long)recent[i].actualPresentTime);
++}
++
+ void texel_hw_present(void) {
+     if (!hw.alive || !hw.has_image || !hw.swapchain) return;
+ 
+@@ -1039,6 +1068,14 @@ void texel_hw_present(void) {
+         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &slot->rendered,
+         .swapchainCount = 1, .pSwapchains = &hw.swapchain, .pImageIndices = &index,
+     };
++    VkPresentTimeGOOGLE timing = { 0 };
++    VkPresentTimesInfoGOOGLE times = { .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE,
++        .swapchainCount = 1, .pTimes = &timing };
++    if (panel_history) {
++        timing.presentID = ++panel_id;
++        present.pNext = &times;
++        if ((timing.presentID & 7u) == 0) read_panel_history();
++    }
+     pthread_mutex_lock(&hw.queue_lock);
+     result = vkQueueSubmit(hw.queue, 1, &submit, slot->fence);
+     if (result == VK_SUCCESS) {

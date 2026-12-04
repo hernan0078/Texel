@@ -1,0 +1,250 @@
+diff --git a/pcsx2/EETransferRuns.h b/pcsx2/EETransferRuns.h
+new file mode 100644
+index 0000000..8247013
+--- /dev/null
++++ b/pcsx2/EETransferRuns.h
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: GPL-3.0+
++#pragma once
++#include "common/Pcsx2Types.h"
++
++namespace EETransferRuns
++{
++	static inline bool Match(u32 first, u32 second)
++	{
++		// Both instructions must use the same integer transfer and base register.
++		if ((first >> 21) != (second >> 21))
++			return false;
++		switch (first >> 26)
++		{
++			case 0x23: case 0x37: case 0x1e: // LW, LD and LQ
++				return ((first >> 16) & 31) != ((first >> 21) & 31);
++			case 0x2b: case 0x3f: case 0x1f: // SW, SD and SQ
++				return true;
++			default:
++				return false;
++		}
++	}
++}
+diff --git a/pcsx2/EEWordFetch.inl b/pcsx2/EEWordFetch.inl
+index 89342d2..1c3668f 100644
+--- a/pcsx2/EEWordFetch.inl
++++ b/pcsx2/EEWordFetch.inl
+@@ -1,8 +1,87 @@
+ // SPDX-License-Identifier: GPL-3.0+
+ 
++#include "EETransferRuns.h"
++
+ namespace NoJITImprovements
+ {
+ 	static std::atomic_bool word_fetch_enabled{false};
++	static std::atomic_bool useTransferRuns{false};
++	void SetTransferRuns(bool enabled) { useTransferRuns.store(enabled, std::memory_order_relaxed); }
++
++	template <typename T, bool Store>
++	static u32 RunEETransfers(u32 pc, const u32* words, u32 remaining, u32 scale,
++		const R5900::OPCODE* const* opcodes)
++	{
++		using namespace vtlb_private;
++		if (CHECK_CACHE || cpuRegs.pc != pc || remaining < 2)
++			return 0;
++		const u32 first = words[0];
++		const u32 baseReg = (first >> 21) & 31;
++		const u32 base = cpuRegs.GPR.r[baseReg].UL[0];
++		const u32 firstAddress = base + static_cast<s16>(first);
++		const u32 page = firstAddress & ~VTLB_PAGE_MASK;
++		const auto codeMap = vtlbdata.vmap[pc >> VTLB_PAGE_BITS];
++		const auto dataMap = vtlbdata.vmap[page >> VTLB_PAGE_BITS];
++		if (codeMap.isHandler(pc) || dataMap.isHandler(page) || (page & 0xffffe000) == 0x10000000)
++			return 0;
++		const u32* live = reinterpret_cast<const u32*>(codeMap.assumePtr(pc));
++		const uptr hostPage = dataMap.assumePtr(page);
++		const uptr ram = reinterpret_cast<uptr>(eeMem->Main);
++		if ((hostPage & VTLB_PAGE_MASK) || hostPage - ram > Ps2MemSize::ExposedRam - VTLB_PAGE_SIZE ||
++			(reinterpret_cast<uptr>(live) & ~static_cast<uptr>(VTLB_PAGE_MASK)) == hostPage)
++			return 0;
++		u32 done = 0;
++		for (; done < remaining; ++done)
++		{
++			const u32 word = words[done];
++			const u32 reg = (word >> 16) & 31;
++			if ((word >> 21) != (first >> 21) || live[done] != word || (!Store && reg == 0))
++				break;
++			u32 address = base + static_cast<s16>(word);
++			if constexpr (sizeof(T) == 16)
++				address &= ~15u;
++			if ((address & ~VTLB_PAGE_MASK) != page || (address & (sizeof(T)-1)))
++				break;
++			void* ptr = reinterpret_cast<void*>(hostPage + (address & VTLB_PAGE_MASK));
++			cpuRegs.pc = pc + 4*(done + 1);
++			cpuRegs.code = word;
++			cpuBlockCycles += opcodes[done]->cycles * scale;
++			auto& gpr = cpuRegs.GPR.r[reg];
++			if constexpr (Store)
++				std::memcpy(ptr, &gpr, sizeof(T));
++			else if constexpr (sizeof(T) == 16)
++				std::memcpy(&gpr, ptr, sizeof(T));
++			else
++			{
++				T value;
++				std::memcpy(&value, ptr, sizeof(value));
++				if constexpr (sizeof(T) == 4)
++					gpr.SD[0] = value;
++				else
++					gpr.UD[0] = value;
++			}
++			if constexpr (!Store)
++				if (reg == baseReg)
++					return done + 1;
++		}
++		return done;
++	}
++
++	static u32 TryEETransfers(u32 pc, const u32* words, u32 remaining, u32 scale,
++		const R5900::OPCODE* const* opcodes)
++	{
++		switch (words[0] >> 26)
++		{
++			case 0x23: return RunEETransfers<s32, false>(pc, words, remaining, scale, opcodes);
++			case 0x37: return RunEETransfers<u64, false>(pc, words, remaining, scale, opcodes);
++			case 0x1e: return RunEETransfers<u128, false>(pc, words, remaining, scale, opcodes);
++			case 0x2b: return RunEETransfers<u32, true>(pc, words, remaining, scale, opcodes);
++			case 0x3f: return RunEETransfers<u64, true>(pc, words, remaining, scale, opcodes);
++			case 0x1f: return RunEETransfers<u128, true>(pc, words, remaining, scale, opcodes);
++			default: return 0;
++		}
++	}
++
+ 
+ 	void SetWordFetchGameEnabled(bool enabled)
+ 	{
+@@ -56,8 +135,9 @@ namespace NoJITImprovements
+ 		return cpuRegs.pc == address + sizeof(u32);
+ 	}
+ 
++	template <bool WithTransfers = false>
+ 	static __fi void RunWordCheckedBlock(u32 pc, u32 count, const u32* words,
+-		const R5900::OPCODE* const* opcodes, bool hasDelay)
++		const R5900::OPCODE* const* opcodes, bool hasDelay, u32 starts = 0)
+ 	{
+ 		if (cpuRegs.pc != pc)
+ 			return;
+@@ -67,6 +147,20 @@ namespace NoJITImprovements
+ 		const u32 ordinary = count - static_cast<unsigned>(hasDelay);
+ 		for (u32 i = 0; i < ordinary; ++i)
+ 		{
++#ifndef PCSX2_RECOMPILER_TESTS
++			if constexpr (WithTransfers)
++			{
++				if (starts & (1u << i))
++				{
++					const u32 done = TryEETransfers(pc + 4*i, words+i, ordinary-i, cycleScale, opcodes+i);
++					if (done)
++					{
++						i += done - 1;
++						continue;
++					}
++				}
++			}
++#endif
+ 			if (!RunFetchedWord<false>(pc, pc + i * sizeof(u32), words + i, opcodes + i, cycleScale))
+ 				return;
+ 		}
+diff --git a/pcsx2/Interpreter.cpp b/pcsx2/Interpreter.cpp
+index 34200e3..ab3a830 100644
+--- a/pcsx2/Interpreter.cpp
++++ b/pcsx2/Interpreter.cpp
+@@ -766,7 +766,9 @@ static void intExecute()
+ 				const u32 pc = cpuRegs.pc;
+ 				s_cachedDelayPc = 0xFFFFFFFFu;
+ 				const bool word_fetch = NoJITImprovements::word_fetch_enabled.load(std::memory_order_relaxed);
+-				if (!NoJITImprovements::GetEEBlock(pc, count, code, opcodes, memory, has_delay_slot, word_fetch) || !memory)
++				u32 transfer_starts = 0;
++				const bool grouped = word_fetch && NoJITImprovements::useTransferRuns.load(std::memory_order_relaxed);
++				if (!NoJITImprovements::GetEEBlock(pc, count, code, opcodes, memory, has_delay_slot, word_fetch, grouped ? &transfer_starts : nullptr) || !memory)
+ 				{
+ 					execI();
+ 					continue;
+@@ -775,7 +777,10 @@ static void intExecute()
+ 					continue;
+ 				if (word_fetch)
+ 				{
+-					NoJITImprovements::RunWordCheckedBlock(pc, count, code, opcodes, has_delay_slot);
++					if (transfer_starts)
++						NoJITImprovements::RunWordCheckedBlock<true>(pc, count, code, opcodes, has_delay_slot, transfer_starts);
++					else
++						NoJITImprovements::RunWordCheckedBlock(pc, count, code, opcodes, has_delay_slot);
+ 					continue;
+ 				}
+ 				// Texel: the block runs here so execCachedI inlines (one indirect call per instruction
+diff --git a/pcsx2/no-jit-improvements.cpp b/pcsx2/no-jit-improvements.cpp
+index 791b0ff..1eb3fe8 100644
+--- a/pcsx2/no-jit-improvements.cpp
++++ b/pcsx2/no-jit-improvements.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-3.0+
+ 
+ #include "no-jit-improvements.h"
++#include "EETransferRuns.h"
+ 
+ #include "Config.h"
+ #include "R5900OpcodeTables.h"
+@@ -25,6 +26,7 @@ namespace NoJITImprovements
+ 		{
+ 			u32 start_pc = INVALID_PC;
+ 			u8 instruction_count = 0;
++			u32 transfer_starts = 0;
+ 			// Texel: the branch delay slot after the last instruction, kept at index instruction_count.
+ 			bool has_delay_slot = false;
+ 			std::array<u32, BLOCK_INSTRUCTION_CAPACITY + 1> code{};
+@@ -113,6 +115,12 @@ namespace NoJITImprovements
+ 
+ 			// Publish the key last so a partially rebuilt slot is never treated
+ 			// as a valid hit if execution is interrupted by a VM exit.
++			block.transfer_starts = 0;
++			for (u32 i = 0; i + 1 < block.instruction_count; ++i)
++			{
++				if (EETransferRuns::Match(block.code[i], block.code[i+1]))
++					block.transfer_starts |= 1u << i;
++			}
+ 			block.start_pc = pc;
+ 			return true;
+ 		}
+@@ -153,7 +161,7 @@ namespace NoJITImprovements
+ 		return true;
+ 	}
+ 
+-	bool GetEEBlock(u32 pc, u32& count, const u32*& code, const R5900::OPCODE* const*& opcodes, const u32*& memory, bool& has_delay_slot, bool check_at_fetch)
++	bool GetEEBlock(u32 pc, u32& count, const u32*& code, const R5900::OPCODE* const*& opcodes, const u32*& memory, bool& has_delay_slot, bool check_at_fetch, u32* transfer_starts)
+ 	{
+ 		if (!IsCacheEnabled() || (check_at_fetch && (pc & 3)))
+ 			return false;
+@@ -172,6 +180,7 @@ namespace NoJITImprovements
+ 			const auto vmv = vtlbdata.vmap[pc >> VTLB_PAGE_BITS];
+ 			memory = vmv.isHandler(pc) ? nullptr : reinterpret_cast<const u32*>(vmv.assumePtr(pc));
+ 		}
++		if (transfer_starts) *transfer_starts = block.transfer_starts;
+ 		opcodes = block.opcodes.data();
+ 		return true;
+ 	}
+diff --git a/pcsx2/no-jit-improvements.h b/pcsx2/no-jit-improvements.h
+index f0484cd..a400ab5 100644
+--- a/pcsx2/no-jit-improvements.h
++++ b/pcsx2/no-jit-improvements.h
+@@ -12,6 +12,7 @@ namespace R5900
+ 
+ namespace NoJITImprovements
+ {
++	void SetTransferRuns(bool enabled);
+ 	using ExecuteInstruction = bool (*)(u32 pc, u32 code, const R5900::OPCODE& opcode);
+ 
+ 	// Executes a validated block of predecoded EE interpreter instructions.
+@@ -20,7 +21,7 @@ namespace NoJITImprovements
+ 
+ 	// Texel: the validated block for pc, or false when it cannot be cached. The caller runs the
+ 	// instructions itself, which lets the per-instruction step be inlined.
+-	bool GetEEBlock(u32 pc, u32& count, const u32*& code, const R5900::OPCODE* const*& opcodes, const u32*& memory, bool& has_delay_slot, bool check_at_fetch = false);
++	bool GetEEBlock(u32 pc, u32& count, const u32*& code, const R5900::OPCODE* const*& opcodes, const u32*& memory, bool& has_delay_slot, bool check_at_fetch = false, u32* transfer_starts = nullptr);
+ 
+ 	// Select fetching each instruction from the active mapping for validated games.
+ 	void SetWordFetchGameEnabled(bool enabled);

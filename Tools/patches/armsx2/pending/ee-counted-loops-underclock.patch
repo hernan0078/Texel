@@ -1,0 +1,120 @@
+diff --git a/pcsx2/EECountedLoop.inl b/pcsx2/EECountedLoop.inl
+index 1492c39..56b497d 100644
+--- a/pcsx2/EECountedLoop.inl
++++ b/pcsx2/EECountedLoop.inl
+@@ -22,12 +22,36 @@ namespace EECountedLoop
+ 		}();
+ 		enabled.store(mode == Mode::PerGame ? validated : mode == Mode::On, std::memory_order_relaxed);
+ 	}
++	// At negative EE rates each taken branch retains the low three raw cycle
++	// bits. The starting remainder repeats after eight identical iterations.
++	// prefix[n] includes the optional wait-loop tick for the first n branches.
++	static u32 UnderclockLimit(s8 rate, u32 cost, u32 wait, u32 remainder, u64 room, u32 (&prefix)[9])
++	{
++		prefix[0] = 0;
++		for (unsigned i = 0; i < 8; ++i)
++		{
++			const u32 raw = remainder + cost;
++			// TryRun requires cost >= 8, so the minimum one-cycle charge is satisfied.
++			const u32 ticks = raw <= 40 ? raw >> 3 : intUnderclockedCycles(raw, rate);
++			prefix[i + 1] = prefix[i] + ticks + wait;
++			remainder = raw & 7;
++		}
++		const u32 periods = static_cast<u32>(std::min<u64>(4096 / 8, room / prefix[8]));
++		if (periods == 4096 / 8)
++			return 4096;
++		const u32 remaining = static_cast<u32>(room - periods * prefix[8]);
++		u32 tail = 0;
++		while (tail < 7 && prefix[tail + 1] <= remaining)
++			++tail;
++		return periods * 8 + tail;
++	}
++
+ 	// Run complete taken iterations of a register-only counter loop. The last
+ 	// iteration and the next device event still go through the ordinary interpreter.
+ 	static bool TryRun(u32 pc, u32 count, const u32* code, const R5900::OPCODE* const* opcodes, const u32* current_words = nullptr)
+ 	{
+ 		// A second consecutive branch to this address has the normal wait-loop
+-		// timing adjustment. Only handle plain EE RAM and the default cycle rate.
++		// timing adjustment. Only handle plain EE RAM.
+ 		if (pc != intLastBranchTo || count == 0 || count > 16 || Cpu != &intCpu ||
+ 			intExitExecution || cpuRegs.branch || cpuBlockCycles >= 8 || pc == 0x81fc0)
+ 			return false;
+@@ -36,8 +60,18 @@ namespace EECountedLoop
+ 		const u32 major = branch >> 26;
+ 		if ((major != 5 && major != 4) || static_cast<s16>(branch) != -static_cast<s32>(count))
+ 			return false;
+-		if (!enabled.load(std::memory_order_relaxed) || EECycleRate::GetEffective() != 0 || !PSM(pc))
++		if (!enabled.load(std::memory_order_relaxed) || !PSM(pc))
+ 			return false;
++		const s8 rate = EECycleRate::GetEffective();
++		if (rate != 0)
++		{
++			static const bool allowed = [] {
++				const char* value = std::getenv("TEXEL_EE_BATCH_UNDERCLOCK");
++				return !value || std::strcmp(value, "off") != 0;
++			}();
++			if (!allowed || rate < -3 || rate > 0)
++				return false;
++		}
+ 		const u32 lhs = (branch >> 21) & 31, rhs = (branch >> 16) & 31;
+ 		u32 counter = 0;
+ 		s32 delta = 0;
+@@ -66,7 +100,10 @@ namespace EECountedLoop
+ 		const u64 room = std::min<u64>(cpuRegs.nextEventCycle - cpuRegs.cycle - 1, 0x40000000u);
+ 		// intUpdateCPUCycles carries eighths to the next branch. The wait-loop
+ 		// check adds one minimum cycle on its second update, retaining the remainder.
+-		const u32 limit = static_cast<u32>(std::min<u64>(4096, ((room + 1) * 8 - 1 - cpuBlockCycles) / (cost + 8 * wait)));
++		u32 prefix[9];
++		const u32 limit = rate == 0 ?
++			static_cast<u32>(std::min<u64>(4096, ((room + 1) * 8 - 1 - cpuBlockCycles) / (cost + 8 * wait))) :
++			UnderclockLimit(rate, cost, wait, cpuBlockCycles, room, prefix);
+ 		if (!limit)
+ 			return false;
+ 		const u64 other = cpuRegs.GPR.r[counter == lhs ? rhs : lhs].UD[0];
+@@ -91,7 +128,10 @@ namespace EECountedLoop
+ 			return false;
+ 		cpuRegs.GPR.r[counter].UD[0] = value;
+ 		const u32 accumulated = cpuBlockCycles + completed * cost;
+-		cpuRegs.cycle += (accumulated >> 3) + completed * wait;
++		if (rate == 0)
++			cpuRegs.cycle += (accumulated >> 3) + completed * wait;
++		else
++			cpuRegs.cycle += (completed / 8) * prefix[8] + prefix[completed % 8];
+ 		cpuBlockCycles = accumulated & 7;
+ 		cpuRegs.code = code[count];
+ 		// The PC stays at the loop head after a taken branch. Its delay slot has retired.
+diff --git a/pcsx2/Interpreter.cpp b/pcsx2/Interpreter.cpp
+index 34200e3..0a1d4e9 100644
+--- a/pcsx2/Interpreter.cpp
++++ b/pcsx2/Interpreter.cpp
+@@ -46,6 +46,15 @@ void intChargeSkippedHandlerCycles(u32 raw_block_cycles)
+ 	cpuBlockCycles += raw_block_cycles;
+ }
+ 
++// Shared by a single taken branch and batched counted loops after the
++// low-cycle exception has been checked. These are the core's negative EE rates.
++static __fi u32 intUnderclockedCycles(u32 raw, s8 rate)
++{
++	if (rate == -1)
++		return (raw <= 80 || raw > 168 ? 5 : 7) * raw / 32;
++	return ((5 + (-2 * (rate + 1))) * raw) >> 5;
++}
++
+ void intUpdateCPUCycles()
+ {
+ 	const bool lowcycles = (cpuBlockCycles <= 40);
+@@ -61,12 +70,8 @@ void intUpdateCPUCycles()
+ 	else if (cyclerate == 1)
+ 		scale_cycles = (cpuBlockCycles >> 3) / 1.3f; // Adds a mild 30% increase in clockspeed for value 1.
+ 
+-	else if (cyclerate == -1) // the mildest value.
+-		// These values were manually tuned to yield mild speedup with high compatibility
+-		scale_cycles = (cpuBlockCycles <= 80 || cpuBlockCycles > 168 ? 5 : 7) * cpuBlockCycles / 32;
+-
+ 	else
+-		scale_cycles = ((5 + (-2 * (cyclerate + 1))) * cpuBlockCycles) >> 5;
++		scale_cycles = intUnderclockedCycles(cpuBlockCycles, cyclerate);
+ 
+ 	// Ensure block cycle count is never less than 1.
+ 	cpuRegs.cycle += (scale_cycles < 1) ? 1 : scale_cycles;

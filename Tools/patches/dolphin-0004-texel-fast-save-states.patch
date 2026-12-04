@@ -1,0 +1,15 @@
+diff --git a/Source/Core/Core/Config/GraphicsSettings.cpp b/Source/Core/Core/Config/GraphicsSettings.cpp
+index f91b87e..f6bf700 100644
+--- a/Source/Core/Core/Config/GraphicsSettings.cpp
++++ b/Source/Core/Core/Config/GraphicsSettings.cpp
+@@ -113,7 +113,9 @@ const Info<int> GFX_SHADER_COMPILER_THREADS{{System::GFX, "Settings", "ShaderCom
+ const Info<int> GFX_SHADER_PRECOMPILER_THREADS{
+     {System::GFX, "Settings", "ShaderPrecompilerThreads"}, -1};
+ const Info<bool> GFX_SAVE_TEXTURE_CACHE_TO_STATE{
+-    {System::GFX, "Settings", "SaveTextureCacheToState"}, true};
++    // Texel: off. Saving the texture cache and the frame buffers reads every texture back from the GPU,
++    // twice (once to measure, once to write), which froze the game for seconds on an iPhone.
++    {System::GFX, "Settings", "SaveTextureCacheToState"}, false};
+ const Info<bool> GFX_PREFER_VS_FOR_LINE_POINT_EXPANSION{
+     {System::GFX, "Settings", "PreferVSForLinePointExpansion"}, false};
+ const Info<bool> GFX_CPU_CULL{{System::GFX, "Settings", "CPUCull"}, false};

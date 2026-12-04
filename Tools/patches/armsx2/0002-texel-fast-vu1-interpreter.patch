@@ -1,0 +1,1014 @@
+diff --git a/pcsx2/VU1microInterp.cpp b/pcsx2/VU1microInterp.cpp
+index 82e6c84..e2868e5 100644
+--- a/pcsx2/VU1microInterp.cpp
++++ b/pcsx2/VU1microInterp.cpp
+@@ -13,8 +13,15 @@
+ 
+ #include <atomic>
+ #include <cfenv>
++#include <cstdlib>
+ #include <cstring>
+ 
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#else
++#error "VU1Fast uses NEON"
++#endif
++
+ extern void _vuFlushAll(VURegs* VU);
+ extern void _vuXGKICKFlush(VURegs* VU);
+ 
+@@ -228,6 +235,12 @@ static void _vu1Exec(VURegs* VU)
+ 	if (stopbit)
+ 		VU->ebit = (VU->ebit == 0 && lregs.pipe == VUPIPE_BRANCH) ? 2 : 1;
+ 
++	// Progress the write position of the FMAC pipeline by one place. Texel: done before the E-bit end,
++	// which returns early on the MTVU thread; skipping it there left the write position one slot behind
++	// the read position after _vuFlushAll, so later flag writebacks read stale pipeline slots.
++	if (uregs.pipe == VUPIPE_FMAC || lregs.pipe == VUPIPE_FMAC)
++		VU->fmacwritepos = (VU->fmacwritepos + 1) & 3;
++
+ 	if (VU->branch > 0)
+ 	{
+ 		if (VU->branch-- == 1)
+@@ -273,9 +286,6 @@ static void _vu1Exec(VURegs* VU)
+ 		}
+ 	}
+ 
+-	// Progress the write position of the FMAC pipeline by one place
+-	if (uregs.pipe == VUPIPE_FMAC || lregs.pipe == VUPIPE_FMAC)
+-		VU->fmacwritepos = (VU->fmacwritepos + 1) & 3;
+ }
+ 
+ void vu1Exec(VURegs* VU)
+@@ -295,6 +305,642 @@ void vu1Exec(VURegs* VU)
+ 		DbgCon.Error("VF[0].w != 1.0!!!!\n");
+ }
+ 
++// --------------------------------------------------------------------------------------
++//  Texel: fast VU1 interpreter
++// --------------------------------------------------------------------------------------
++// The same machine model as _vu1Exec (same stalls, same 4-cycle flag writeback, same Q/P latencies,
++// same VI branch backup, same cycle count), with the per-instruction work moved out of the loop:
++//
++//  * Every instruction pair is decoded once into a Pair record (final handlers, instruction words,
++//    the register reads that can stall, the pipeline writes, the I/E/D/T bits and the upper/lower
++//    same-register write rules). A record is checked against the two instruction words before use,
++//    so a new micro upload (MTVU_VU_WRITE_MICRO, VIF MPG, Clear) just decodes the pair again.
++//  * The FMAC/IALU stall search over the pipeline rings is replaced by ready-time tables (the cycle
++//    each VF component / VI register becomes readable), so a stall check is a handful of max().
++//  * The ring buffers (fmac/fdiv/efu/ialu in VURegs) are still kept exactly as _vu1Exec keeps them:
++//    they carry the delayed MAC/status/clip flags, Q and P, and stay valid for save states, the
++//    end-of-program flush and the classic path. The ready-time tables are rebuilt from them on every
++//    Execute, so nothing that touches the rings outside this loop can leave them stale.
++//
++// TEXEL_VU1_INTERP=classic in the environment selects the original _vu1Exec path (and the scalar
++// FMAC lane code in VUops.cpp) for comparison.
++namespace VU1Fast
++{
++	enum : u16
++	{
++		kI = 1 << 0,         // lower word is the I immediate
++		kE = 1 << 1,
++		kD = 1 << 2,
++		kT = 1 << 3,
++		kFmac = 1 << 4,      // the pair takes an FMAC pipeline slot (flag writeback)
++		kBranch = 1 << 5,    // lower op is a branch/jump
++		kFdivWait = 1 << 6,  // lower op is in the FDIV pipe (waits for a running divide)
++		kEfuWait = 1 << 7,   // lower op is in the EFU pipe (waits for a running EFU op)
++		kFdivAdd = 1 << 8,   // lower op starts a divide (writes Q)
++		kEfuAdd = 1 << 9,    // lower op starts an EFU op (writes P)
++		kIaluAdd = 1 << 10,  // lower op is an ILW/ILWR (delayed VI write)
++		kSwap = 1 << 11,     // upper/lower write the same register or the lower reads the upper's target
++		kXgkick = 1 << 12,   // lower op is XGKICK (may move the cycle count off the MTVU thread)
++	};
++
++	struct Pair
++	{
++		u64 words;
++		FnPtr_VuVoid upper;
++		FnPtr_VuVoid lower;
++		u32 ucode;
++		u32 lcode;
++		u32 flagreg;      // VIwrite mask the FMAC slot records (clip/status flag writes)
++		u16 bits;
++		u16 viRead;       // VI 1..15 the lower op reads (an ILW in flight stalls it)
++		u16 viWrite;      // VI an ILW/ILWR writes
++		u8 lcycles;       // FDIV/EFU/IALU latency
++		u8 nrd;           // number of VF reads in rdReg/rdMask (the rest are VF0 with no lanes)
++		u8 rdReg[4];      // VF reads that wait for an FMAC write: register
++		u8 rdMask[4];     // and its lanes (bit c = component c of the ready table)
++		u8 uw, uwm;       // upper FMAC write: register, xyzw
++		u8 lw, lwm;       // lower FMAC write
++		u8 discard;       // upper and lower write the same VF / the clip flag: the lower op is dropped
++		u8 saveVF;        // the lower op reads this VF the upper op writes: it sees the old value
++		u8 saveVI;        // the lower op reads the clip flag the upper op (CLIP) writes
++		bool valid;
++	};
++
++	static Pair s_pairs[VU1_PROGSIZE / 8];
++	// Cycle each VF component can be read again, relative to s_base (the cycle count at Execute entry,
++	// so a u32 is plenty for one Execute). Row 0 is never written (VF0 has no pending writes) and is
++	// what unused read slots read; row kNoWrite is where a pair with no FMAC write stores, and is
++	// never read. Keeping the two apart matters: a store to a row the next pair reads makes that read
++	// wait for it, which chained every pair's stall check to the one before.
++	static constexpr u32 kNoWrite = 32;
++	alignas(16) static u32 s_vfReady[33][4];
++	static u64 s_base;
++	static u64 s_viReady[16];
++	static u32 s_viPending;
++
++	// Lane mask for a ready-table xyzw field: bit c selects lane c.
++	alignas(16) static const u32 kCompMask[16][4] = {
++		{0, 0, 0, 0}, {~0u, 0, 0, 0}, {0, ~0u, 0, 0}, {~0u, ~0u, 0, 0},
++		{0, 0, ~0u, 0}, {~0u, 0, ~0u, 0}, {0, ~0u, ~0u, 0}, {~0u, ~0u, ~0u, 0},
++		{0, 0, 0, ~0u}, {~0u, 0, 0, ~0u}, {0, ~0u, 0, ~0u}, {~0u, ~0u, 0, ~0u},
++		{0, 0, ~0u, ~0u}, {~0u, 0, ~0u, ~0u}, {0, ~0u, ~0u, ~0u}, {~0u, ~0u, ~0u, ~0u},
++	};
++
++	static bool InitEnabled()
++	{
++		const char* e = std::getenv("TEXEL_VU1_INTERP");
++		return !(e && std::strcmp(e, "classic") == 0);
++	}
++	static const bool s_enabled = InitEnabled();
++
++	static void Decode(Pair& p, const u32* ptr, u64 words)
++	{
++		_VURegsNum u = {};
++		_VURegsNum l = {};
++		const u32 upper = ptr[1];
++		const u32 lower = ptr[0];
++
++		VU1.code = upper;
++		VU1regs_UPPER_OPCODE[upper & 0x3f](&u);
++		const bool ibit = (upper & 0x80000000) != 0;
++		if (!ibit)
++		{
++			VU1.code = lower;
++			l.cycles = 0;
++			VU1regs_LOWER_OPCODE[lower >> 25](&l);
++		}
++
++		p = Pair{};
++		p.uw = kNoWrite;
++		p.lw = kNoWrite;
++		p.words = words;
++		p.ucode = upper;
++		p.lcode = lower;
++		p.upper = VU1_ResolveUpper(upper);
++		p.lower = ibit ? nullptr : VU1_ResolveLower(lower);
++
++		u16 b = 0;
++		if (ibit) b |= kI;
++		if (upper & 0x40000000) b |= kE;
++		if (upper & 0x10000000) b |= kD;
++		if (upper & 0x08000000) b |= kT;
++
++		auto addRead = [&p](u8 reg, u8 xyzw) {
++			if (reg != 0 && (xyzw & 0xF) != 0)
++			{
++				p.rdReg[p.nrd] = reg;
++				p.rdMask[p.nrd] = xyzw & 0xF;
++				p.nrd++;
++			}
++		};
++
++		if (u.pipe == VUPIPE_FMAC)
++		{
++			addRead(u.VFread0, u.VFr0xyzw);
++			addRead(u.VFread1, u.VFr1xyzw);
++			b |= kFmac;
++			p.uw = u.VFwrite ? u.VFwrite : kNoWrite;
++			p.uwm = u.VFwrite ? (u.VFwxyzw & 0xF) : 0;
++			p.flagreg = u.VIwrite;
++		}
++
++		if (!ibit)
++		{
++			if (l.pipe == VUPIPE_FMAC || l.pipe == VUPIPE_FDIV || l.pipe == VUPIPE_EFU)
++			{
++				addRead(l.VFread0, l.VFr0xyzw);
++				addRead(l.VFread1, l.VFr1xyzw);
++			}
++			if (l.pipe == VUPIPE_FMAC)
++			{
++				b |= kFmac;
++				p.lw = l.VFwrite ? l.VFwrite : kNoWrite;
++				p.lwm = l.VFwrite ? (l.VFwxyzw & 0xF) : 0;
++				p.flagreg |= l.VIwrite;
++			}
++			if (l.pipe == VUPIPE_FDIV)
++			{
++				b |= kFdivWait;
++				if (l.VIwrite & (1 << REG_Q))
++					b |= kFdivAdd;
++			}
++			if (l.pipe == VUPIPE_EFU)
++			{
++				b |= kEfuWait;
++				if (l.VIwrite & (1 << REG_P))
++					b |= kEfuAdd;
++			}
++			if (l.pipe == VUPIPE_IALU && l.cycles != 0)
++			{
++				b |= kIaluAdd;
++				p.viWrite = (u16)(l.VIwrite & 0xFFFF);
++			}
++			if (l.pipe == VUPIPE_BRANCH)
++				b |= kBranch;
++			if (l.pipe == VUPIPE_XGKICK)
++				b |= kXgkick;
++			p.lcycles = (u8)l.cycles;
++			p.viRead = (u16)(l.VIread & 0xFFFE);
++
++			// The same rules _vu1Exec applies per pair.
++			if (u.VFwrite)
++			{
++				if (l.VFwrite == u.VFwrite)
++					p.discard = 1;
++				if (l.VFread0 == u.VFwrite || l.VFread1 == u.VFwrite)
++					p.saveVF = u.VFwrite;
++			}
++			if (u.VIwrite & (1 << REG_CLIP_FLAG))
++			{
++				if (l.VIwrite & (1 << REG_CLIP_FLAG))
++					p.discard = 1;
++				if (l.VIread & (1 << REG_CLIP_FLAG))
++					p.saveVI = 1;
++			}
++			if (p.discard || p.saveVF || p.saveVI)
++				b |= kSwap;
++		}
++
++		p.bits = b;
++		p.valid = true;
++	}
++
++	static __fi void MarkVF(u32 reg, u32 xyzw, u64 ready)
++	{
++		if (reg == 0 || reg >= 32 || ready <= s_base)
++			return;
++		const u32 rel = (u32)std::min<u64>(ready - s_base, 0xFFFFFFFFu);
++		u32* r = s_vfReady[reg];
++		for (int c = 0; c < 4; c++)
++			if ((xyzw & (1u << c)) && r[c] < rel)
++				r[c] = rel;
++	}
++
++	// Rebuild the ready-time tables from the pipeline rings.
++	static void SyncFromPipes(VURegs& VU)
++	{
++		s_base = VU.cycle;
++		std::memset(s_vfReady, 0, sizeof(s_vfReady));
++		std::memset(s_viReady, 0, sizeof(s_viReady));
++		s_viPending = 0;
++		for (u32 n = 0, i = VU.fmacreadpos; n < VU.fmaccount && n < 4; n++, i = (i + 1) & 3)
++		{
++			const fmacPipe& f = VU.fmac[i];
++			const u64 ready = f.sCycle + f.Cycle;
++			MarkVF(f.regupper, f.xyzwupper, ready);
++			MarkVF(f.reglower, f.xyzwlower, ready);
++		}
++		for (u32 n = 0, i = VU.ialureadpos; n < VU.ialucount && n < 4; n++, i = (i + 1) & 3)
++		{
++			const ialuPipe& a = VU.ialu[i];
++			const u64 ready = a.sCycle + a.Cycle;
++			const u32 regs = (u32)a.reg & 0xFFFE;
++			for (u32 r = 1; r < 16; r++)
++			{
++				if ((regs & (1u << r)) && s_viReady[r] < ready)
++					s_viReady[r] = ready;
++			}
++			s_viPending |= regs;
++		}
++	}
++
++	static __fi void ApplyFmac(VURegs& VU, const fmacPipe& f)
++	{
++		if (f.flagreg & (1 << REG_CLIP_FLAG))
++			VU.VI[REG_CLIP_FLAG].UL = f.clipflag;
++		if (f.flagreg & (1 << REG_STATUS_FLAG))
++			VU.VI[REG_STATUS_FLAG].UL = (VU.VI[REG_STATUS_FLAG].UL & 0x30) | (f.statusflag & 0xFC0) | (f.statusflag & 0xF);
++		else
++			VU.VI[REG_STATUS_FLAG].UL = (VU.VI[REG_STATUS_FLAG].UL & 0xFF0) | (f.statusflag & 0x3C0) | (f.statusflag & 0xF);
++		VU.VI[REG_MAC_FLAG].UL = f.macflag;
++	}
++
++	// The pipeline state the loop touches on every pair, kept in registers for the whole Execute and
++	// written back to VURegs (Store) before anything else can look at it (_vuFlushAll, Execute's exit).
++	// Through memory, each of these was a store-to-load chain from one pair to the next.
++	struct Hot
++	{
++		u64 cycle;
++		u32 pc;
++		u32 fmacRead, fmacWrite, fmacCount;
++		u32 ialuRead, ialuWrite, ialuCount;
++
++		__fi void Load(const VURegs& VU)
++		{
++			cycle = VU.cycle;
++			pc = VU.VI[REG_TPC].UL;
++			fmacRead = VU.fmacreadpos;
++			fmacWrite = VU.fmacwritepos;
++			fmacCount = VU.fmaccount;
++			ialuRead = VU.ialureadpos;
++			ialuWrite = VU.ialuwritepos;
++			ialuCount = VU.ialucount;
++		}
++		__fi void Store(VURegs& VU) const
++		{
++			VU.cycle = cycle;
++			VU.VI[REG_TPC].UL = pc;
++			VU.fmacreadpos = fmacRead;
++			VU.fmacwritepos = fmacWrite;
++			VU.fmaccount = fmacCount;
++			VU.ialureadpos = ialuRead;
++			VU.ialuwritepos = ialuWrite;
++			VU.ialucount = ialuCount;
++		}
++	};
++
++	// _vuTestPipes: write back everything whose latency has passed.
++	static __fi void TestPipes(VURegs& VU, Hot& h)
++	{
++		const u64 now = h.cycle;
++		while (h.fmacCount > 0)
++		{
++			const fmacPipe& f = VU.fmac[h.fmacRead];
++			if ((now - f.sCycle) < f.Cycle)
++				break;
++			ApplyFmac(VU, f);
++			h.fmacRead = (h.fmacRead + 1) & 3;
++			h.fmacCount--;
++		}
++		if (VU.fdiv.enable && (now - VU.fdiv.sCycle) >= VU.fdiv.Cycle) [[unlikely]]
++		{
++			VU.fdiv.enable = 0;
++			VU.VI[REG_Q].UL = VU.fdiv.reg.UL;
++			VU.VI[REG_STATUS_FLAG].UL = (VU.VI[REG_STATUS_FLAG].UL & 0xFCF) | (VU.fdiv.statusflag & 0xC30);
++		}
++		if (VU.efu.enable && (now - VU.efu.sCycle) >= VU.efu.Cycle) [[unlikely]]
++		{
++			VU.efu.enable = 0;
++			VU.VI[REG_P].UL = VU.efu.reg.UL;
++		}
++		while (h.ialuCount > 0)
++		{
++			const ialuPipe& a = VU.ialu[h.ialuRead];
++			if ((now - a.sCycle) < a.Cycle)
++				break;
++			h.ialuRead = (h.ialuRead + 1) & 3;
++			h.ialuCount--;
++		}
++		if (VU1.xgkickenable) [[unlikely]]
++		{
++			VU.cycle = h.cycle;
++			_vuXGKICKTransfer((VU1.cycle - VU1.xgkicklastcycle) - 1, false);
++		}
++	}
++
++	// The D and T bits, as _vu1Exec.
++	static __noinline bool TestStopBits(VURegs& VU, u32 b)
++	{
++		bool stopbit = false;
++		if (b & kE)
++			VU.ebit = 2;
++		if (b & kD)
++		{
++			if (THREAD_VU1)
++			{
++				if (vu1Thread.vuFBRST & 0x400)
++				{
++					s_mtvuStopIsInterrupt = true;
++					stopbit = true;
++				}
++			}
++			else if (VU0.VI[REG_FBRST].UL & 0x400)
++			{
++				VU0.VI[REG_VPU_STAT].UL |= 0x200;
++				hwIntcIrq(INTC_VU1);
++				stopbit = true;
++			}
++		}
++		if (b & kT)
++		{
++			if (THREAD_VU1)
++			{
++				if (vu1Thread.vuFBRST & 0x800)
++				{
++					s_mtvuStopIsInterrupt = true;
++					stopbit = true;
++				}
++			}
++			else if (VU0.VI[REG_FBRST].UL & 0x800)
++			{
++				VU0.VI[REG_VPU_STAT].UL |= 0x400;
++				hwIntcIrq(INTC_VU1);
++				stopbit = true;
++			}
++		}
++		return stopbit;
++	}
++
++	// The end of the program (the pair after the E bit's), as _vu1Exec. h is in VURegs here.
++	static __noinline void EndProgram(VURegs& VU)
++	{
++		VU.VIBackupCycles = 0;
++		_vuFlushAll(&VU);
++		if (THREAD_VU1)
++		{
++			if (VU1.xgkickenable)
++				_vuXGKICKTransfer(0, true);
++			s_mtvuRunning = false;
++			vu1Thread.mtvuInterrupts.fetch_or(s_mtvuStopIsInterrupt ? VU_Thread::InterruptFlagVUTBit : VU_Thread::InterruptFlagVUEBit,
++				std::memory_order_release);
++			s_mtvuStopIsInterrupt = false;
++			return;
++		}
++		VU0.VI[REG_VPU_STAT].UL &= ~0x100;
++		vif1Regs.stat.VEW = false;
++		if (VU1.xgkickenable)
++			_vuXGKICKTransfer(0, true);
++		if (INSTANT_VU1)
++			VU1.xgkicklastcycle = cpuRegs.cycle;
++	}
++
++	// The upper/lower pair when the two write the same register or the lower reads the upper's target.
++	static __noinline void ExecSwap(VURegs& VU, const Pair& p)
++	{
++		VECTOR oldVF, newVF;
++		REG_VI oldVI, newVI;
++		if (p.saveVF)
++			oldVF = VU.VF[p.saveVF];
++		if (p.saveVI)
++			oldVI = VU.VI[REG_CLIP_FLAG];
++		VU.code = p.ucode;
++		p.upper();
++		if (p.discard)
++			return;
++		if (p.saveVF)
++		{
++			newVF = VU.VF[p.saveVF];
++			VU.VF[p.saveVF] = oldVF;
++		}
++		if (p.saveVI)
++		{
++			newVI = VU.VI[REG_CLIP_FLAG];
++			VU.VI[REG_CLIP_FLAG] = oldVI;
++		}
++		VU.code = p.lcode;
++		p.lower();
++		if (p.saveVF)
++			VU.VF[p.saveVF] = newVF;
++		if (p.saveVI)
++			VU.VI[REG_CLIP_FLAG] = newVI;
++	}
++
++	// One instruction pair, as _vu1Exec (h.cycle already counts this pair).
++	static __fi void Step(VURegs& VU, Hot& h)
++	{
++		const u32 pc = h.pc;
++		const u32* ptr = (const u32*)&VU.Micro[pc];
++		h.pc = pc + 8;
++
++		u64 words;
++		std::memcpy(&words, ptr, sizeof(words));
++		Pair& p = s_pairs[(pc >> 3) & (VU1_PROGSIZE / 8 - 1)];
++		if (!p.valid || p.words != words) [[unlikely]]
++			Decode(p, ptr, words);
++
++		const u32 b = p.bits;
++		bool stopbit = false;
++		if (b & (kE | kD | kT)) [[unlikely]]
++			stopbit = TestStopBits(VU, b);
++
++		const u64 cyclesBeforeOp = h.cycle - 1;
++
++		// Stalls (_vuTestUpperStalls / _vuTestLowerStalls): every rule is "wait until X is ready", so
++		// the order does not matter.
++		u64 c;
++		{
++			// Unused read slots are VF0 with no lanes, so all four are checked without branches.
++			// The current cycle joins in the integer max, which keeps the vector part off the chain from one
++			// pair's cycle count to the next.
++			uint32x4_t m = vandq_u32(vld1q_u32(s_vfReady[p.rdReg[0]]), vld1q_u32(kCompMask[p.rdMask[0]]));
++			for (u32 i = 1; i < 4; i++)
++				m = vmaxq_u32(m, vandq_u32(vld1q_u32(s_vfReady[p.rdReg[i]]), vld1q_u32(kCompMask[p.rdMask[i]])));
++			const u64 ready = s_base + vmaxvq_u32(m);
++			c = ready > h.cycle ? ready : h.cycle;
++		}
++		if (b & (kFdivWait | kEfuWait)) [[unlikely]]
++		{
++			if ((b & kFdivWait) && VU.fdiv.enable)
++			{
++				const u64 ready = VU.fdiv.sCycle + VU.fdiv.Cycle;
++				if (ready > c) c = ready;
++			}
++			if ((b & kEfuWait) && VU.efu.enable)
++			{
++				// _vuTestEFUStalls releases the stall a cycle before P is written, and writes P then.
++				VU.efu.Cycle -= 1;
++				const u64 ready = VU.efu.sCycle + VU.efu.Cycle;
++				if (ready > c) c = ready;
++			}
++		}
++		if (const u32 pending = p.viRead & s_viPending) [[unlikely]]
++		{
++			for (u32 m = pending; m; m &= m - 1)
++			{
++				const u32 r = (u32)__builtin_ctz(m);
++				if (s_viReady[r] > c)
++					c = s_viReady[r];
++			}
++			// What this pair waited for is loaded now.
++			s_viPending &= ~pending;
++		}
++		h.cycle = c;
++
++		TestPipes(VU, h);
++
++		if (VU.VIBackupCycles > 0)
++			VU.VIBackupCycles -= std::min((u8)(h.cycle - cyclesBeforeOp), VU.VIBackupCycles);
++
++		// The handlers read the cycle count (VI backup, XGKICK) and the PC (branches).
++		VU.cycle = h.cycle;
++		VU.VI[REG_TPC].UL = h.pc;
++		if (b & kI)
++		{
++			VU.code = p.ucode;
++			p.upper();
++			VU.VI[REG_I].UL = p.lcode;
++		}
++		else if (!(b & kSwap)) [[likely]]
++		{
++			VU.code = p.ucode;
++			p.upper();
++			VU.code = p.lcode;
++			p.lower();
++		}
++		else
++		{
++			ExecSwap(VU, p);
++		}
++		// An XGKICK off the MTVU thread can move the cycle count on.
++		if (b & kXgkick) [[unlikely]]
++			h.cycle = VU.cycle;
++
++		// _vuClearFMAC + _vuAddUpperStalls / _vuAddLowerStalls
++		if (b & kFmac)
++		{
++			fmacPipe& f = VU.fmac[h.fmacWrite];
++			f.regupper = p.uw == kNoWrite ? 0 : p.uw;
++			f.xyzwupper = p.uwm;
++			f.reglower = p.lw == kNoWrite ? 0 : p.lw;
++			f.xyzwlower = p.lwm;
++			f.flagreg = (int)p.flagreg;
++			f.sCycle = h.cycle;
++			f.Cycle = 4;
++			f.macflag = VU.macflag;
++			f.statusflag = VU.statusflag;
++			f.clipflag = VU.clipflag;
++			h.fmacCount++;
++			h.fmacWrite = (h.fmacWrite + 1) & 3;
++			// A full xyzw write is a plain store; a partial one keeps the other lanes. A pair with no write
++			// skips it, so no row is rewritten pair after pair (each rewrite would wait for the last).
++			const uint32x4_t ready = vdupq_n_u32((u32)(h.cycle - s_base) + 4);
++			if (p.uwm)
++			{
++				u32* ru = s_vfReady[p.uw];
++				if (p.uwm == 0xF)
++					vst1q_u32(ru, ready);
++				else
++					vst1q_u32(ru, vbslq_u32(vld1q_u32(kCompMask[p.uwm]), ready, vld1q_u32(ru)));
++			}
++			if (p.lwm)
++			{
++				u32* rl = s_vfReady[p.lw];
++				if (p.lwm == 0xF)
++					vst1q_u32(rl, ready);
++				else
++					vst1q_u32(rl, vbslq_u32(vld1q_u32(kCompMask[p.lwm]), ready, vld1q_u32(rl)));
++			}
++		}
++		if (b & (kFdivAdd | kEfuAdd | kIaluAdd)) [[unlikely]]
++		{
++			if (b & kFdivAdd)
++			{
++				VU.fdiv.enable = 1;
++				VU.fdiv.sCycle = h.cycle;
++				VU.fdiv.Cycle = p.lcycles;
++				VU.fdiv.reg.F = VU.q.F;
++				VU.fdiv.statusflag = VU.statusflag;
++			}
++			if (b & kEfuAdd)
++			{
++				VU.efu.enable = 1;
++				VU.efu.sCycle = h.cycle;
++				VU.efu.Cycle = p.lcycles;
++				VU.efu.reg.UL = VU.p.UL;
++			}
++			if (b & kIaluAdd)
++			{
++				const u32 i = h.ialuWrite;
++				VU.ialu[i].sCycle = h.cycle;
++				VU.ialu[i].Cycle = p.lcycles;
++				VU.ialu[i].reg = p.viWrite;
++				h.ialuWrite = (h.ialuWrite + 1) & 3;
++				h.ialuCount++;
++				const u64 ready = h.cycle + p.lcycles;
++				const u32 regs = p.viWrite & 0xFFFE;
++				for (u32 r = 1; r < 16; r++)
++				{
++					if (regs & (1u << r))
++						s_viReady[r] = ready;
++				}
++				s_viPending |= regs;
++			}
++		}
++
++		if (stopbit) [[unlikely]]
++			VU.ebit = (VU.ebit == 0 && (b & kBranch)) ? 2 : 1;
++
++		if (VU.branch > 0)
++		{
++			if (VU.branch-- == 1)
++			{
++				h.pc = VU.branchpc;
++				if (VU.takedelaybranch)
++				{
++					VU.branch = 1;
++					VU.branchpc = VU.delaybranchpc;
++					VU.takedelaybranch = false;
++				}
++			}
++		}
++
++		if (VU.ebit > 0) [[unlikely]]
++		{
++			if (VU.ebit-- == 1)
++			{
++				h.Store(VU);
++				EndProgram(VU);
++				h.Load(VU);
++			}
++		}
++	}
++
++	static void Execute(u32 cycles, u64 startcycles, bool threaded)
++	{
++		VURegs& VU = VU1;
++		SyncFromPipes(VU);
++		Hot h;
++		h.Load(VU);
++		while ((h.cycle - startcycles) < cycles)
++		{
++			if (!(threaded ? s_mtvuRunning : (VU0.VI[REG_VPU_STAT].UL & 0x100) != 0))
++			{
++				if (VU.branch == 1)
++				{
++					h.pc = VU.branchpc;
++					VU.branch = 0;
++				}
++				break;
++			}
++			h.pc &= VU1_PROGMASK;
++			h.cycle++;
++			// After a threaded end, s_mtvuRunning is clear and the check above stops the loop.
++			Step(VU, h);
++		}
++		h.Store(VU);
++	}
++} // namespace VU1Fast
++
+ InterpVU1 CpuIntVU1;
+ 
+ InterpVU1::InterpVU1()
+@@ -356,6 +1002,17 @@ void InterpVU1::Execute(u32 cycles)
+ 		s_mtvuStopIsInterrupt = false;
+ 	}
+ 
++	if (VU1Fast::s_enabled)
++	{
++		VU1Fast::Execute(cycles, startcycles, threaded);
++		VU1.VI[REG_TPC].UL >>= 3;
++		VU1.nextBlockCycles = (VU1.cycle - cpuRegs.cycle) + 1;
++#ifdef PCSX2_RECOMPILER_TESTS
++		vu1_trace::finish(trace);
++#endif
++		return;
++	}
++
+ 	while ((VU1.cycle - startcycles) < cycles)
+ 	{
+ 		if (!(threaded ? s_mtvuRunning : (VU0.VI[REG_VPU_STAT].UL & 0x100) != 0))
+diff --git a/pcsx2/VUops.cpp b/pcsx2/VUops.cpp
+index 496d95b..d058380 100644
+--- a/pcsx2/VUops.cpp
++++ b/pcsx2/VUops.cpp
+@@ -626,6 +626,138 @@ namespace VuFloat
+ 	}
+ } // namespace VuFloat
+ 
++// Texel: the same arithmetic as VuFloat (clamped inputs, native single precision under the VU FPCR,
++// saturated results) on all four lanes at once, with the MAC and status flags worked out from vector
++// masks instead of lane by lane. Lane for lane it gives the words and flags the scalar path gives;
++// it only runs when VuFloat::g_exact is off.
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#define TEXEL_VU_NEON 1
++#include <cstdlib>
++namespace VuNeon
++{
++	enum class Op { None, Add, Sub, Mul, MAdd, MSub };
++
++	// TEXEL_VU1_INTERP=classic turns this off along with the fast VU1 loop (VU1microInterp.cpp).
++	static bool InitEnabled()
++	{
++		const char* e = std::getenv("TEXEL_VU1_INTERP");
++		return !(e && std::strcmp(e, "classic") == 0);
++	}
++	static const bool g_enabled = InitEnabled();
++
++	// xyzw field (x in bit 3) to a lane mask (x in lane 0).
++	alignas(16) static const u32 kLaneMask[16][4] = {
++		{0, 0, 0, 0}, {0, 0, 0, ~0u}, {0, 0, ~0u, 0}, {0, 0, ~0u, ~0u},
++		{0, ~0u, 0, 0}, {0, ~0u, 0, ~0u}, {0, ~0u, ~0u, 0}, {0, ~0u, ~0u, ~0u},
++		{~0u, 0, 0, 0}, {~0u, 0, 0, ~0u}, {~0u, 0, ~0u, 0}, {~0u, 0, ~0u, ~0u},
++		{~0u, ~0u, 0, 0}, {~0u, ~0u, 0, ~0u}, {~0u, ~0u, ~0u, 0}, {~0u, ~0u, ~0u, ~0u},
++	};
++	// MAC flag bits of each lane: x is the high bit of each nibble.
++	alignas(16) static const u32 kMacZ[4] = {0x0008, 0x0004, 0x0002, 0x0001};
++	alignas(16) static const u32 kMacS[4] = {0x0080, 0x0040, 0x0020, 0x0010};
++	alignas(16) static const u32 kMacU[4] = {0x0800, 0x0400, 0x0200, 0x0100};
++	alignas(16) static const u32 kMacO[4] = {0x8000, 0x4000, 0x2000, 0x1000};
++
++	struct Res
++	{
++		uint32x4_t bits, over, under;
++	};
++
++	// VuFloat::Load on four lanes.
++	static __fi float32x4_t Load(uint32x4_t v)
++	{
++		const uint32x4_t expMask = vdupq_n_u32(0x7F800000u);
++		const uint32x4_t sign = vandq_u32(v, vdupq_n_u32(0x80000000u));
++		const uint32x4_t exp = vandq_u32(v, expMask);
++		v = vbslq_u32(vceqzq_u32(exp), sign, v);
++		v = vbslq_u32(vceqq_u32(exp, expMask), vorrq_u32(sign, vdupq_n_u32(0x7F7FFFFFu)), v);
++		return vreinterpretq_f32_u32(v);
++	}
++
++	// VuFloat::Store on four lanes.
++	static __fi Res Store(float32x4_t r, uint32x4_t nonzeroProduct)
++	{
++		const uint32x4_t expMask = vdupq_n_u32(0x7F800000u);
++		const uint32x4_t b = vreinterpretq_u32_f32(r);
++		const uint32x4_t sign = vandq_u32(b, vdupq_n_u32(0x80000000u));
++		const uint32x4_t exp = vandq_u32(b, expMask);
++		const uint32x4_t over = vceqq_u32(exp, expMask);
++		const uint32x4_t expZero = vceqzq_u32(exp);
++		const uint32x4_t under = vandq_u32(expZero, vorrq_u32(vtstq_u32(b, vdupq_n_u32(0x007FFFFFu)), nonzeroProduct));
++		uint32x4_t bits = vbslq_u32(over, vorrq_u32(sign, vdupq_n_u32(0x7FFFFFFFu)), b);
++		bits = vbslq_u32(expZero, sign, bits);
++		return {bits, over, under};
++	}
++
++	static __fi Res Mul(uint32x4_t a, uint32x4_t b)
++	{
++		const float32x4_t fa = Load(a), fb = Load(b);
++		const uint32x4_t nonzero = vmvnq_u32(vorrq_u32(vceqzq_f32(fa), vceqzq_f32(fb)));
++		return Store(vmulq_f32(fa, fb), nonzero);
++	}
++
++	template <Op O>
++	static __fi Res Binary(uint32x4_t a, uint32x4_t b)
++	{
++		if constexpr (O == Op::Mul)
++			return Mul(a, b);
++		const float32x4_t fa = Load(a), fb = Load(b);
++		return Store(O == Op::Sub ? vsubq_f32(fa, fb) : vaddq_f32(fa, fb), vdupq_n_u32(0));
++	}
++
++	// VuFloat::MulAccumulate plus vuProductSticky, OR'd over the enabled lanes.
++	template <Op O>
++	static __fi Res Ternary(uint32x4_t acc, uint32x4_t fs, uint32x4_t ft, uint32x4_t en, u32& sticky)
++	{
++		const Res p = Mul(fs, ft);
++		const float32x4_t facc = Load(acc);
++		// The product is clean here (no denormal, no exponent 255 outside the overflow lanes, which are
++		// replaced below), so it needs no second clamp.
++		const float32x4_t fp = vreinterpretq_f32_u32(p.bits);
++		const Res s = Store(O == Op::MSub ? vsubq_f32(facc, fp) : vaddq_f32(facc, fp), vdupq_n_u32(0));
++		const uint32x4_t flipped = O == Op::MSub ? veorq_u32(p.bits, vdupq_n_u32(0x80000000u)) : p.bits;
++		Res r;
++		r.bits = vbslq_u32(p.over, flipped, s.bits);
++		r.over = vorrq_u32(p.over, s.over);
++		r.under = vbicq_u32(s.under, p.over);
++
++		// Product sticky nibble per lane: S 2, O 8, U 4 (with Z 1), Z 1.
++		const uint32x4_t pS = vtstq_u32(p.bits, vdupq_n_u32(0x80000000u));
++		const uint32x4_t pZ = vceqzq_u32(vandq_u32(p.bits, vdupq_n_u32(0x7FFFFFFFu)));
++		uint32x4_t nib = vandq_u32(pS, vdupq_n_u32(2));
++		nib = vorrq_u32(nib, vandq_u32(p.over, vdupq_n_u32(8)));
++		nib = vorrq_u32(nib, vandq_u32(p.under, vdupq_n_u32(4)));
++		nib = vorrq_u32(nib, vandq_u32(pZ, vdupq_n_u32(1)));
++		nib = vandq_u32(nib, en);
++		const uint32x2_t o = vorr_u32(vget_low_u32(nib), vget_high_u32(nib));
++		sticky = vget_lane_u32(o, 0) | vget_lane_u32(o, 1);
++		return r;
++	}
++
++	// VU_MACx..w_UPDATE / _CLEAR for all lanes, then VU_STAT_UPDATE; stores the enabled lanes.
++	static __fi void Finish(VURegs* VU, VECTOR* dst, const Res& r, uint32x4_t en, u32 sticky)
++	{
++		const uint32x4_t z = vceqzq_u32(vandq_u32(r.bits, vdupq_n_u32(0x7FFFFFFFu)));
++		const uint32x4_t s = vtstq_u32(r.bits, vdupq_n_u32(0x80000000u));
++		uint32x4_t m = vandq_u32(z, vld1q_u32(kMacZ));
++		m = vorrq_u32(m, vandq_u32(s, vld1q_u32(kMacS)));
++		m = vorrq_u32(m, vandq_u32(r.under, vld1q_u32(kMacU)));
++		m = vorrq_u32(m, vandq_u32(r.over, vld1q_u32(kMacO)));
++		m = vandq_u32(m, en);
++		const u32 mac = vaddvq_u32(m);
++		VU->macflag = mac;
++		const u32 nf = ((mac & 0x000F) ? 1u : 0u) | ((mac & 0x00F0) ? 2u : 0u) | ((mac & 0x0F00) ? 4u : 0u) | ((mac & 0xF000) ? 8u : 0u);
++		VU->statusflag = (VU->statusflag & 0xFC0) | nf | ((nf | sticky) << 6);
++		u32* d = &dst->i.x;
++		vst1q_u32(d, vbslq_u32(en, r.bits, vld1q_u32(d)));
++	}
++
++	static __fi uint32x4_t Vec(const VECTOR& v) { return vld1q_u32(&v.i.x); }
++	static __fi uint32x4_t Mask(u32 xyzw) { return vld1q_u32(kLaneMask[xyzw & 0xF]); }
++} // namespace VuNeon
++#endif
++
+ struct VuMacValue
+ {
+ 	u32 bits;
+@@ -653,6 +785,52 @@ static __fi VuMacValue vuMacValue(const EeFpuModel::Result& s, u32 mulSticky = 0
+ 	return {s.bits, s.overflow, s.underflow, mulSticky};
+ }
+ 
++// Texel: the vector path below picks itself by the lane function a template is given.
++static __fi VuMacValue _vuOpADD(u32 fs, u32 ft);
++static __fi VuMacValue _vuOpSUB(u32 fs, u32 ft);
++static __fi VuMacValue _vuOpMUL(u32 fs, u32 ft);
++static __fi VuMacValue _vuOpMADD(u32 acc, u32 fs, u32 ft);
++static __fi VuMacValue _vuOpMSUB(u32 acc, u32 fs, u32 ft);
++
++#ifdef TEXEL_VU_NEON
++template <VuMacValue(*Fn)(u32, u32)>
++static constexpr VuNeon::Op vuNeonBinaryOp()
++{
++	return Fn == _vuOpADD ? VuNeon::Op::Add : Fn == _vuOpSUB ? VuNeon::Op::Sub : Fn == _vuOpMUL ? VuNeon::Op::Mul : VuNeon::Op::None;
++}
++template <VuMacValue(*Fn)(u32, u32, u32)>
++static constexpr VuNeon::Op vuNeonTernaryOp()
++{
++	return Fn == _vuOpMADD ? VuNeon::Op::MAdd : Fn == _vuOpMSUB ? VuNeon::Op::MSub : VuNeon::Op::None;
++}
++#define TEXEL_NEON_BINARY(FT_VEC) \
++	if constexpr (vuNeonBinaryOp<Fn>() != VuNeon::Op::None) \
++	{ \
++		if (VuNeon::g_enabled && !VuFloat::g_exact) \
++		{ \
++			const uint32x4_t en = VuNeon::Mask(_XYZW); \
++			const VuNeon::Res r = VuNeon::Binary<vuNeonBinaryOp<Fn>()>(VuNeon::Vec(VU->VF[_Fs_]), FT_VEC); \
++			VuNeon::Finish(VU, dst, r, en, 0); \
++			return; \
++		} \
++	}
++#define TEXEL_NEON_TERNARY(FT_VEC) \
++	if constexpr (vuNeonTernaryOp<Fn>() != VuNeon::Op::None) \
++	{ \
++		if (VuNeon::g_enabled && !VuFloat::g_exact) \
++		{ \
++			const uint32x4_t en = VuNeon::Mask(_XYZW); \
++			u32 nsticky; \
++			const VuNeon::Res r = VuNeon::Ternary<vuNeonTernaryOp<Fn>()>(VuNeon::Vec(VU->ACC), VuNeon::Vec(VU->VF[_Fs_]), FT_VEC, en, nsticky); \
++			VuNeon::Finish(VU, dst, r, en, nsticky); \
++			return; \
++		} \
++	}
++#else
++#define TEXEL_NEON_BINARY(FT_VEC)
++#define TEXEL_NEON_TERNARY(FT_VEC)
++#endif
++
+ template <u32(*Fn)(u32)>
+ void __fi applyUnaryFunction(VURegs* VU)
+ {
+@@ -692,6 +870,7 @@ template <VuMacValue(*Fn)(u32, u32), MACOpDst Dst>
+ static __fi void applyBinaryMACOp(VURegs* VU)
+ {
+ 	VECTOR* dst = _getDst<Dst>(VU);
++	TEXEL_NEON_BINARY(VuNeon::Vec(VU->VF[_Ft_]))
+ 	u32 sticky = 0;
+ 	if (_X) { const VuMacValue rx = Fn(VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x); dst->i.x = VU_MACx_UPDATE(VU, rx.bits, rx.overflow, rx.underflow); sticky |= rx.mulSticky; } else VU_MACx_CLEAR(VU);
+ 	if (_Y) { const VuMacValue ry = Fn(VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y); dst->i.y = VU_MACy_UPDATE(VU, ry.bits, ry.overflow, ry.underflow); sticky |= ry.mulSticky; } else VU_MACy_CLEAR(VU);
+@@ -704,6 +883,7 @@ template <VuMacValue(*Fn)(u32, u32), MACOpDst Dst>
+ static __fi void applyBinaryMACOpBroadcast(VURegs* VU, u32 bc)
+ {
+ 	VECTOR* dst = _getDst<Dst>(VU);
++	TEXEL_NEON_BINARY(vdupq_n_u32(bc))
+ 	u32 sticky = 0;
+ 	if (_X) { const VuMacValue rx = Fn(VU->VF[_Fs_].i.x, bc); dst->i.x = VU_MACx_UPDATE(VU, rx.bits, rx.overflow, rx.underflow); sticky |= rx.mulSticky; } else VU_MACx_CLEAR(VU);
+ 	if (_Y) { const VuMacValue ry = Fn(VU->VF[_Fs_].i.y, bc); dst->i.y = VU_MACy_UPDATE(VU, ry.bits, ry.overflow, ry.underflow); sticky |= ry.mulSticky; } else VU_MACy_CLEAR(VU);
+@@ -842,6 +1022,7 @@ template <VuMacValue(*Fn)(u32, u32, u32), MACOpDst Dst>
+ static __fi void applyTernaryMACOp(VURegs* VU)
+ {
+ 	VECTOR* dst = _getDst<Dst>(VU);
++	TEXEL_NEON_TERNARY(VuNeon::Vec(VU->VF[_Ft_]))
+ 	u32 sticky = 0;
+ 	if (_X) { const VuMacValue rx = Fn(VU->ACC.i.x, VU->VF[_Fs_].i.x, VU->VF[_Ft_].i.x); dst->i.x = VU_MACx_UPDATE(VU, rx.bits, rx.overflow, rx.underflow); sticky |= rx.mulSticky; } else VU_MACx_CLEAR(VU);
+ 	if (_Y) { const VuMacValue ry = Fn(VU->ACC.i.y, VU->VF[_Fs_].i.y, VU->VF[_Ft_].i.y); dst->i.y = VU_MACy_UPDATE(VU, ry.bits, ry.overflow, ry.underflow); sticky |= ry.mulSticky; } else VU_MACy_CLEAR(VU);
+@@ -854,6 +1035,7 @@ template <VuMacValue(*Fn)(u32, u32, u32), MACOpDst Dst>
+ static __fi void applyTernaryMACOpBroadcast(VURegs* VU, u32 bc)
+ {
+ 	VECTOR* dst = _getDst<Dst>(VU);
++	TEXEL_NEON_TERNARY(vdupq_n_u32(bc))
+ 	u32 sticky = 0;
+ 	if (_X) { const VuMacValue rx = Fn(VU->ACC.i.x, VU->VF[_Fs_].i.x, bc); dst->i.x = VU_MACx_UPDATE(VU, rx.bits, rx.overflow, rx.underflow); sticky |= rx.mulSticky; } else VU_MACx_CLEAR(VU);
+ 	if (_Y) { const VuMacValue ry = Fn(VU->ACC.i.y, VU->VF[_Fs_].i.y, bc); dst->i.y = VU_MACy_UPDATE(VU, ry.bits, ry.overflow, ry.underflow); sticky |= ry.mulSticky; } else VU_MACy_CLEAR(VU);
+@@ -1023,6 +1205,14 @@ static __fi VuOpOperands _vuOpRotate(const VURegs* VU)
+ static __fi void _vuOPMULA(VURegs* VU)
+ {
+ 	const VuOpOperands op = _vuOpRotate(VU);
++#ifdef TEXEL_VU_NEON
++	if (VuNeon::g_enabled && !VuFloat::g_exact)
++	{
++		const uint32x4_t en = VuNeon::Mask(_XYZW);
++		VuNeon::Finish(VU, &VU->ACC, VuNeon::Binary<VuNeon::Op::Mul>(vld1q_u32(op.fs), vld1q_u32(op.ft)), en, 0);
++		return;
++	}
++#endif
+ 	u32 sticky = 0;
+ 	if (_X) { const VuMacValue rx = _vuOpMUL(op.fs[0], op.ft[0]); VU->ACC.i.x = VU_MACx_UPDATE(VU, rx.bits, rx.overflow, rx.underflow); sticky |= rx.mulSticky; } else VU_MACx_CLEAR(VU);
+ 	if (_Y) { const VuMacValue ry = _vuOpMUL(op.fs[1], op.ft[1]); VU->ACC.i.y = VU_MACy_UPDATE(VU, ry.bits, ry.overflow, ry.underflow); sticky |= ry.mulSticky; } else VU_MACy_CLEAR(VU);
+@@ -1035,6 +1225,16 @@ static __fi void _vuOPMSUB(VURegs* VU)
+ {
+ 	VECTOR* dst = _getDst<MACOpDst::Fd>(VU);
+ 	const VuOpOperands op = _vuOpRotate(VU);
++#ifdef TEXEL_VU_NEON
++	if (VuNeon::g_enabled && !VuFloat::g_exact)
++	{
++		const uint32x4_t en = VuNeon::Mask(_XYZW);
++		u32 nsticky;
++		const VuNeon::Res r = VuNeon::Ternary<VuNeon::Op::MSub>(VuNeon::Vec(VU->ACC), vld1q_u32(op.fs), vld1q_u32(op.ft), en, nsticky);
++		VuNeon::Finish(VU, dst, r, en, nsticky);
++		return;
++	}
++#endif
+ 	u32 sticky = 0;
+ 	if (_X) { const VuMacValue rx = _vuOpMSUB(VU->ACC.i.x, op.fs[0], op.ft[0]); dst->i.x = VU_MACx_UPDATE(VU, rx.bits, rx.overflow, rx.underflow); sticky |= rx.mulSticky; } else VU_MACx_CLEAR(VU);
+ 	if (_Y) { const VuMacValue ry = _vuOpMSUB(VU->ACC.i.y, op.fs[1], op.ft[1]); dst->i.y = VU_MACy_UPDATE(VU, ry.bits, ry.overflow, ry.underflow); sticky |= ry.mulSticky; } else VU_MACy_CLEAR(VU);
+@@ -4181,6 +4381,34 @@ _vuTablesPost(VU1, VU1)
+ _vuRegsTables(VU0, VU0regs, FnPtr_VuRegsN)
+ _vuRegsTables(VU1, VU1regs, FnPtr_VuRegsN)
+ 
++// Texel: the handler a VU1 instruction word ends up in, without the hops through the sub-tables
++// (the fast interpreter in VU1microInterp.cpp stores it once per instruction pair).
++FnPtr_VuVoid VU1_ResolveUpper(u32 code)
++{
++	switch (code & 0x3f)
++	{
++		case 0x3c: return VU1_UPPER_FD_00_TABLE[(code >> 6) & 0x1f];
++		case 0x3d: return VU1_UPPER_FD_01_TABLE[(code >> 6) & 0x1f];
++		case 0x3e: return VU1_UPPER_FD_10_TABLE[(code >> 6) & 0x1f];
++		case 0x3f: return VU1_UPPER_FD_11_TABLE[(code >> 6) & 0x1f];
++	}
++	return VU1_UPPER_OPCODE[code & 0x3f];
++}
++
++FnPtr_VuVoid VU1_ResolveLower(u32 code)
++{
++	if ((code >> 25) != 0x40)
++		return VU1_LOWER_OPCODE[code >> 25];
++	switch (code & 0x3f)
++	{
++		case 0x3c: return VU1LowerOP_T3_00_OPCODE[(code >> 6) & 0x1f];
++		case 0x3d: return VU1LowerOP_T3_01_OPCODE[(code >> 6) & 0x1f];
++		case 0x3e: return VU1LowerOP_T3_10_OPCODE[(code >> 6) & 0x1f];
++		case 0x3f: return VU1LowerOP_T3_11_OPCODE[(code >> 6) & 0x1f];
++	}
++	return VU1LowerOP_OPCODE[code & 0x3f];
++}
++
+ 
+ // --------------------------------------------------------------------------------------
+ //  VU0macro (COP2)
+diff --git a/pcsx2/VUops.h b/pcsx2/VUops.h
+index e5c8766..54b5fb4 100644
+--- a/pcsx2/VUops.h
++++ b/pcsx2/VUops.h
+@@ -30,6 +30,10 @@ alignas(16) extern const FnPtr_VuVoid VU1_LOWER_OPCODE[128];
+ alignas(16) extern const FnPtr_VuVoid VU1_UPPER_OPCODE[64];
+ alignas(16) extern const FnPtr_VuRegsN VU1regs_LOWER_OPCODE[128];
+ alignas(16) extern const FnPtr_VuRegsN VU1regs_UPPER_OPCODE[64];
++
++// Texel: the final handler for a VU1 upper / lower instruction word (no sub-table dispatch).
++extern FnPtr_VuVoid VU1_ResolveUpper(u32 code);
++extern FnPtr_VuVoid VU1_ResolveLower(u32 code);
+ extern void _vuClearFMAC(VURegs * VU);
+ extern void _vuTestPipes(VURegs * VU);
+ extern void _vuTestUpperStalls(VURegs * VU, _VURegsNum *VUregsn);

@@ -1,0 +1,106 @@
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 748535d..7e524f2 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -407,6 +407,8 @@ struct uc_struct {
+     bool emulation_done; // emulation is done by uc_emu_start()
+     bool timed_out;      // emulation timed out, that can retrieve via
+                          // uc_query(UC_QUERY_TIMEOUT)
++    uint64_t tci_deadline; // Absolute host time while a signed TCI run is timed.
++    unsigned tci_time_check;
+     QemuThread timer;    // timer for emulation timeout
+     uint64_t timeout;    // timeout for uc_emu_start()
+ 
+diff --git a/qemu/tcg/tci.c b/qemu/tcg/tci.c
+index 332290a..b5eecb2 100644
+--- a/qemu/tcg/tci.c
++++ b/qemu/tcg/tci.c
+@@ -32,6 +32,9 @@
+ #include "exec/cpu_ldst.h"
+ #include "tcg/tcg-op.h"
+ #include "uc_priv.h"
++#ifdef TEXEL_TCI_POLL_TIMEOUT
++#include "qemu/timer.h"
++#endif
+ 
+ _Thread_local uintptr_t tci_tb_ptr;
+ 
+@@ -536,6 +539,18 @@ TCI_STORE(tci_st_beq, uint64_t, stq_be_p, helper_be_stq_mmu)
+ #endif
+ 
+ /* Interpret pseudo code in tb. */
++#ifdef TEXEL_TCI_POLL_TIMEOUT
++static inline void tci_poll_deadline(CPUArchState *env)
++{
++    struct uc_struct *uc = env_cpu(env)->uc;
++    if (uc->tci_deadline && !(uc->tci_time_check++ & 63) &&
++        (uint64_t)get_clock() >= uc->tci_deadline) {
++        uc->timed_out = true;
++        uc_emu_stop(uc);
++    }
++}
++#endif
++
+ uintptr_t tcg_qemu_tb_exec(CPUArchState *env, uint8_t *tb_ptr)
+ {
+     tcg_target_ulong regs[TCG_TARGET_NB_REGS];
+@@ -549,6 +564,9 @@ uintptr_t tcg_qemu_tb_exec(CPUArchState *env, uint8_t *tb_ptr)
+     regs[TCG_AREG0] = (tcg_target_ulong)env;
+     regs[TCG_REG_CALL_STACK] = sp_value;
+     tci_assert(tb_ptr);
++#ifdef TEXEL_TCI_POLL_TIMEOUT
++    tci_poll_deadline(env);
++#endif
+ 
+     for (;;) {
+         TCGOpcode opc = tb_ptr[0];
+@@ -1238,6 +1256,9 @@ uintptr_t tcg_qemu_tb_exec(CPUArchState *env, uint8_t *tb_ptr)
+             goto exit;
+             break;
+         case INDEX_op_goto_tb:
++#ifdef TEXEL_TCI_POLL_TIMEOUT
++            tci_poll_deadline(env);
++#endif
+             /* Jump address is aligned */
+             tb_ptr = QEMU_ALIGN_PTR_UP(tb_ptr, 4);
+             t0 = atomic_read((int32_t *)tb_ptr);
+diff --git a/uc.c b/uc.c
+index 9c1757b..8778953 100644
+--- a/uc.c
++++ b/uc.c
+@@ -1257,11 +1257,23 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+         uc->exits[uc->nested_level - 1] = until;
+     }
+ 
+-    if (timeout) {
+-        enable_emu_timer(uc, timeout * 1000); // microseconds -> nanoseconds
++    bool timer_thread = (timeout != 0);
++#ifdef TEXEL_TCI_POLL_TIMEOUT
++    uint64_t previous_deadline = uc->tci_deadline;
++    if (uc->arch == UC_ARCH_ARM && uc->nested_level == 1 && timeout) {
++        uint64_t now = (uint64_t)get_clock();
++        uc->tci_deadline = timeout <= (UINT64_MAX - now) / 1000 ? now + timeout * 1000 : UINT64_MAX;
++        uc->tci_time_check = 0;
++        timer_thread = false;
++    } else {
++        uc->tci_deadline = 0;
+     }
+-
++#endif
++    if (timer_thread) enable_emu_timer(uc, timeout * 1000);
+     uc->vm_start(uc);
++#ifdef TEXEL_TCI_POLL_TIMEOUT
++    uc->tci_deadline = previous_deadline;
++#endif
+ 
+     uc->nested_level--;
+ 
+@@ -1277,7 +1289,7 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+         restore_jit_state(uc);
+     }
+ 
+-    if (timeout) {
++    if (timer_thread) {
+         // wait for the timer to finish
+         qemu_thread_join(&uc->timer);
+     }

@@ -1,0 +1,53 @@
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+index 3ec24a3..246090d 100644
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -125,8 +125,12 @@ s32 CachedInterpreter::EndBlock(PowerPC::PowerPCState& ppc_state,
+ {
+   ppc_state.pc = ppc_state.npc;
+   ppc_state.downcount -= operands.downcount;
+-  PowerPC::UpdatePerformanceMonitor(operands.downcount, operands.num_load_stores,
+-                                    operands.num_fp_inst, ppc_state);
++  // Texel: every counter select lives in MMCR0 or MMCR1; with both zero nothing is counted.
++  if ((ppc_state.spr[SPR_MMCR0] | ppc_state.spr[SPR_MMCR1]) != 0) [[unlikely]]
++  {
++    PowerPC::UpdatePerformanceMonitor(operands.downcount, operands.num_load_stores,
++                                      operands.num_fp_inst, ppc_state);
++  }
+   if constexpr (profiled)
+     JitBlock::ProfileData::EndProfiling(operands.profile_data, operands.downcount);
+   return 0;
+diff --git a/Source/Core/Core/PowerPC/MMU.cpp b/Source/Core/Core/PowerPC/MMU.cpp
+index 940e93c..2dd0e33 100644
+--- a/Source/Core/Core/PowerPC/MMU.cpp
++++ b/Source/Core/Core/PowerPC/MMU.cpp
+@@ -639,7 +639,8 @@ template <std::unsigned_integral T>
+ T MMU::Read(const u32 address)
+ {
+   T var = ReadFromHardware<XCheckTLBFlag::Read, T>(address);
+-  Memcheck(address, var, false, sizeof(T));
++  if (m_power_pc.GetMemChecks().HasAny()) [[unlikely]]
++    Memcheck(address, var, false, sizeof(T));
+   return var;
+ }
+ template u8 MMU::Read<u8>(const u32 address);
+@@ -695,7 +696,8 @@ template std::optional<ReadResult<u64>> MMU::HostTryRead<u64>(const Core::CPUThr
+ template <std::unsigned_integral T>
+ void MMU::Write(const Common::MakeAtLeastU32<T> var, const u32 address)
+ {
+-  Memcheck(address, var, true, sizeof(T));
++  if (m_power_pc.GetMemChecks().HasAny()) [[unlikely]]
++    Memcheck(address, var, true, sizeof(T));
+   WriteToHardware<XCheckTLBFlag::Write>(address, var, sizeof(T));
+ }
+ template void MMU::Write<u8>(const u32 var, const u32 address);
+@@ -704,7 +706,8 @@ template void MMU::Write<u32>(const u32 var, const u32 address);
+ template <>
+ void MMU::Write<u64>(const u64 var, const u32 address)
+ {
+-  Memcheck(address, var, true, 8);
++  if (m_power_pc.GetMemChecks().HasAny()) [[unlikely]]
++    Memcheck(address, var, true, 8);
+   WriteToHardware<XCheckTLBFlag::Write>(address, static_cast<u32>(var >> 32), 4);
+   WriteToHardware<XCheckTLBFlag::Write>(address + sizeof(u32), static_cast<u32>(var), 4);
+ }

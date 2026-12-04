@@ -1,0 +1,1038 @@
+diff --git a/src/Ryujinx.Cpu/Interpreter/InterpreterEngine.cs b/src/Ryujinx.Cpu/Interpreter/InterpreterEngine.cs
+index ee8cad5..5588f9a 100644
+--- a/src/Ryujinx.Cpu/Interpreter/InterpreterEngine.cs
++++ b/src/Ryujinx.Cpu/Interpreter/InterpreterEngine.cs
+@@ -8,6 +8,11 @@ namespace Ryujinx.Cpu.Interpreter
+ {
+     public sealed class InterpreterEngine(ITickSource ticks, int cacheMiB = 4, bool limitLargeCaches = false) : ICpuEngine
+     {
++        [System.Runtime.InteropServices.DllImport("texel_switch_cpu")] private static extern void nx_cpu_watch(ulong va, ulong size);
++
++        /// <summary>Diagnostic: print the first guest read of each 512-byte piece of a guest range.</summary>
++        public static void WatchReads(ulong va, ulong size) => nx_cpu_watch(va, size);
++
+         public ICpuContext CreateCpuContext(IMemoryManager memoryManager, bool for64Bit)
+             => new InterpreterCpuContext((MemoryManager)memoryManager, ticks, for64Bit, cacheMiB, limitLargeCaches);
+     }
+diff --git a/src/Ryujinx.HLE/HOS/Applets/SoftwareKeyboard/SoftwareKeyboardApplet.cs b/src/Ryujinx.HLE/HOS/Applets/SoftwareKeyboard/SoftwareKeyboardApplet.cs
+index 81b1196..894e335 100644
+--- a/src/Ryujinx.HLE/HOS/Applets/SoftwareKeyboard/SoftwareKeyboardApplet.cs
++++ b/src/Ryujinx.HLE/HOS/Applets/SoftwareKeyboard/SoftwareKeyboardApplet.cs
+@@ -27,6 +27,11 @@ namespace Ryujinx.HLE.HOS.Applets
+         private const int MaxUserWords = 0x1388;
+         private const int MaxUiTextSize = 100;
+ 
++        // Texel: the longest text the game's own text field takes (inline keyboard; from the Appear arguments). Longer
++        // text crashes some games (Tomodachi Life: Living the Dream), so it is cut here and the frontend is told.
++        private int _inlineTextMaxLength;
++        private int InlineTextLimit => _inlineTextMaxLength > 0 ? Math.Min(MaxUiTextSize, _inlineTextMaxLength) : MaxUiTextSize;
++
+         private const Key CycleInputModesKey = Key.F6;
+ 
+         private readonly Switch _device;
+@@ -426,6 +431,12 @@ namespace Ryujinx.HLE.HOS.Applets
+ 
+                     bool updateText = false;
+ 
++                    if ((newCalc.Flags & KeyboardCalcFlags.Appear) != 0 && newCalc.Appear.TextMaxLength > 0)
++                    {
++                        _inlineTextMaxLength = newCalc.Appear.TextMaxLength;
++                        _dynamicTextInputHandler?.SetLengthLimits(Math.Max(0, newCalc.Appear.TextMinLength), InlineTextLimit);
++                    }
++
+                     if ((newCalc.Flags & KeyboardCalcFlags.Initialize) != 0)
+                     {
+                         _interactiveSession.Push(InlineResponses.FinishedInitialize(_backgroundState));
+@@ -458,7 +469,7 @@ namespace Ryujinx.HLE.HOS.Applets
+ 
+                     if (updateText)
+                     {
+-                        _dynamicTextInputHandler.SetText(_textValue, _cursorBegin);
++                        _dynamicTextInputHandler?.SetText(_textValue, _cursorBegin);
+                         _keyboardRenderer?.UpdateTextState(_textValue, _cursorBegin, _cursorBegin, null, null);
+                     }
+ 
+@@ -495,14 +506,15 @@ namespace Ryujinx.HLE.HOS.Applets
+ 
+             _inputMode = KeyboardInputMode.ControllerAndKeyboard;
+ 
+-            _npads.Update(true);
++            // Texel: without a UI handler there is no reader or text handler; keep going instead of crashing the game.
++            _npads?.Update(true);
+ 
+-            NpadButton buttons = _npads.GetCurrentButtonsOfAllNpads();
++            NpadButton buttons = _npads?.GetCurrentButtonsOfAllNpads() ?? 0;
+ 
+             // Block the input if the current accept key is pressed so the applet won't be instantly closed.
+             _canAcceptController = (buttons & NpadButton.A) == 0;
+ 
+-            _dynamicTextInputHandler.TextProcessingEnabled = true;
++            if (_dynamicTextInputHandler != null) _dynamicTextInputHandler.TextProcessingEnabled = true;
+ 
+             _keyboardRenderer?.UpdateCommandState(null, null, true);
+             _keyboardRenderer?.UpdateTextState(null, null, null, null, true);
+@@ -515,8 +527,8 @@ namespace Ryujinx.HLE.HOS.Applets
+             _inputMode = KeyboardInputMode.ControllerAndKeyboard;
+             _canAcceptController = false;
+ 
+-            _dynamicTextInputHandler.TextProcessingEnabled = false;
+-            _dynamicTextInputHandler.SetText(_textValue, _cursorBegin);
++            if (_dynamicTextInputHandler != null) _dynamicTextInputHandler.TextProcessingEnabled = false;
++            _dynamicTextInputHandler?.SetText(_textValue, _cursorBegin);
+         }
+ 
+         private void DestroyFrontend()
+@@ -544,6 +556,20 @@ namespace Ryujinx.HLE.HOS.Applets
+ 
+         private bool HandleKeyPressedEvent(Key key)
+         {
++            // Texel: its text box confirms with Enter and cancels with Escape, like the keyboard's own OK and Cancel.
++            if (key is Key.Enter or Key.Escape)
++            {
++                lock (_lock)
++                {
++                    if (IsKeyboardActive())
++                    {
++                        PushUpdatedState(_textValue, _cursorBegin, key == Key.Enter ? KeyboardResult.Accept : KeyboardResult.Cancel);
++                    }
++                }
++
++                return true;
++            }
++
+             if (key == CycleInputModesKey)
+             {
+                 lock (_lock)
+@@ -555,7 +581,7 @@ namespace Ryujinx.HLE.HOS.Applets
+                         bool typingEnabled = InputModeTypingEnabled();
+                         bool controllerEnabled = InputModeControllerEnabled();
+ 
+-                        _dynamicTextInputHandler.TextProcessingEnabled = typingEnabled;
++                        if (_dynamicTextInputHandler != null) _dynamicTextInputHandler.TextProcessingEnabled = typingEnabled;
+ 
+                         _keyboardRenderer?.UpdateTextState(null, null, null, null, typingEnabled);
+                         _keyboardRenderer?.UpdateCommandState(null, null, controllerEnabled);
+@@ -573,14 +599,15 @@ namespace Ryujinx.HLE.HOS.Applets
+                 // Text processing should not run with typing disabled.
+                 Debug.Assert(InputModeTypingEnabled());
+ 
+-                if (text.Length > MaxUiTextSize)
++                if (text.Length > InlineTextLimit)
+                 {
+                     // Limit the text size and change it back.
+-                    text = text[..MaxUiTextSize];
+-                    cursorBegin = Math.Min(cursorBegin, MaxUiTextSize);
+-                    cursorEnd = Math.Min(cursorEnd, MaxUiTextSize);
++                    int limit = InlineTextLimit;
++                    text = text[..limit];
++                    cursorBegin = Math.Min(cursorBegin, limit);
++                    cursorEnd = Math.Min(cursorEnd, limit);
+ 
+-                    _dynamicTextInputHandler.SetText(text, cursorBegin, cursorEnd);
++                    _dynamicTextInputHandler?.SetText(text, cursorBegin, cursorEnd);
+                 }
+ 
+                 _textValue = text;
+diff --git a/src/Ryujinx.HLE/HOS/Kernel/Memory/KSharedMemory.cs b/src/Ryujinx.HLE/HOS/Kernel/Memory/KSharedMemory.cs
+index e593a7e..f093805 100644
+--- a/src/Ryujinx.HLE/HOS/Kernel/Memory/KSharedMemory.cs
++++ b/src/Ryujinx.HLE/HOS/Kernel/Memory/KSharedMemory.cs
+@@ -48,6 +48,13 @@ namespace Ryujinx.HLE.HOS.Kernel.Memory
+                 return KernelResult.InvalidPermission;
+             }
+ 
++            // Texel diagnostic, TEXEL_A64_WATCH_HID=1: watch the game's reads of the HID shared memory (0x40000 bytes).
++            if (size == 0x40000 && System.Environment.GetEnvironmentVariable("TEXEL_A64_WATCH_HID") == "1")
++            {
++                Ryujinx.Common.Logging.Logger.Info?.Print(Ryujinx.Common.Logging.LogClass.Hid, $"Watching reads of shared memory at 0x{address:x}");
++                Ryujinx.Cpu.Interpreter.InterpreterEngine.WatchReads(address, size);
++            }
++
+             return memoryManager.MapPages(address, _pageList, MemoryState.SharedMemory, permission);
+         }
+ 
+diff --git a/src/Ryujinx.HLE/HOS/Services/Hid/Hid.cs b/src/Ryujinx.HLE/HOS/Services/Hid/Hid.cs
+index a9d1df2..c339e47 100644
+--- a/src/Ryujinx.HLE/HOS/Services/Hid/Hid.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Hid/Hid.cs
+@@ -28,6 +28,7 @@ namespace Ryujinx.HLE.HOS.Services.Hid
+ 
+         public DebugPadDevice DebugPad;
+         public TouchDevice Touchscreen;
++        public GestureDevice Gesture;
+         public MouseDevice Mouse;
+         public DebugMouseDevice DebugMouse;
+         public KeyboardDevice Keyboard;
+@@ -45,6 +46,7 @@ namespace Ryujinx.HLE.HOS.Services.Hid
+         {
+             CheckTypeSizeOrThrow<RingLifo<DebugPadState>>(0x2c8);
+             CheckTypeSizeOrThrow<RingLifo<TouchScreenState>>(0x2C38);
++            CheckTypeSizeOrThrow<RingLifo<Types.SharedMemory.Gesture.GestureState>>(0x708);
+             CheckTypeSizeOrThrow<RingLifo<MouseState>>(0x350);
+             CheckTypeSizeOrThrow<RingLifo<DebugMouseState>>(0x350);
+             CheckTypeSizeOrThrow<RingLifo<KeyboardState>>(0x3D8);
+@@ -66,6 +68,7 @@ namespace Ryujinx.HLE.HOS.Services.Hid
+         {
+             DebugPad = new DebugPadDevice(_device, true);
+             Touchscreen = new TouchDevice(_device, true);
++            Gesture = new GestureDevice(_device, true);
+             Mouse = new MouseDevice(_device, false);
+             DebugMouse = new DebugMouseDevice(_device, false);
+             Keyboard = new KeyboardDevice(_device, false);
+diff --git a/src/Ryujinx.HLE/HOS/Services/Hid/HidDevices/GestureDevice.cs b/src/Ryujinx.HLE/HOS/Services/Hid/HidDevices/GestureDevice.cs
+new file mode 100644
+index 0000000..80c09b4
+--- /dev/null
++++ b/src/Ryujinx.HLE/HOS/Services/Hid/HidDevices/GestureDevice.cs
+@@ -0,0 +1,241 @@
++using Ryujinx.HLE.HOS.Services.Hid.Types.SharedMemory.Common;
++using Ryujinx.HLE.HOS.Services.Hid.Types.SharedMemory.Gesture;
++using Ryujinx.HLE.HOS.Services.Hid.Types.SharedMemory.TouchScreen;
++using System;
++using System.Diagnostics;
++
++namespace Ryujinx.HLE.HOS.Services.Hid
++{
++    // Texel: turns the touch points into nn::hid::Gesture states the way the console does: a finger down is Touch, held
++    // still for half a second Press, lifted quickly Tap, moved Pan (two fingers: Pinch or Rotate), lifted while moving
++    // fast Swipe; every sequence ends with Complete or Cancel. A new state is written only when something changed.
++    public class GestureDevice : BaseDevice
++    {
++        private const int MaxPoints = 4;
++        private const float PressDelay = 0.5f;
++        private const double DoubleTapDelay = 0.35;
++        private const float SwipeThreshold = 400f; // pixels per second
++        private const float PinchThreshold = 0.5f;
++        private const float AngleThreshold = 0.015f;
++
++        private struct Properties
++        {
++            public int ActivePoints;
++            public GesturePoint P0, P1, P2, P3;
++            public float MidX, MidY;
++            public float AverageDistance;
++            public float Angle;
++            public ulong DetectionCount;
++
++            public readonly GesturePoint Point(int index) => index switch { 0 => P0, 1 => P1, 2 => P2, _ => P3 };
++
++            public void SetPoint(int index, GesturePoint value)
++            {
++                switch (index)
++                {
++                    case 0: P0 = value; break;
++                    case 1: P1 = value; break;
++                    case 2: P2 = value; break;
++                    default: P3 = value; break;
++                }
++            }
++
++            public void ClearPoints()
++            {
++                ActivePoints = 0;
++                P0 = P1 = P2 = P3 = default;
++                MidX = MidY = 0;
++            }
++
++            public readonly bool SamePoints(in Properties other)
++            {
++                for (int i = 0; i < MaxPoints; i++)
++                {
++                    GesturePoint a = Point(i), b = other.Point(i);
++                    if (a.X != b.X || a.Y != b.Y) return false;
++                }
++                return true;
++            }
++        }
++
++        private Properties _last;
++        private bool _forceUpdate = true;
++        private bool _enablePressAndTap;
++        private long _lastUpdate = Stopwatch.GetTimestamp();
++        private long _lastTap;
++        private float _lastPanTime = 1f / 60;
++
++        /// Touch coordinates are scaled to this range (SetTouchScreenResolution; the panel's 1280x720 by default).
++        public int Width = 1280;
++        public int Height = 720;
++
++        // TEXEL_SWITCH_GESTURE_LOG=1 logs every gesture state written (tests).
++        private static readonly bool LogStates = Environment.GetEnvironmentVariable("TEXEL_SWITCH_GESTURE_LOG") == "1";
++
++        public GestureDevice(Switch device, bool active) : base(device, active) { }
++
++        public void Update(ReadOnlySpan<TouchPoint> points)
++        {
++            ref RingLifo<GestureState> lifo = ref _device.Hid.SharedMemory.Gesture;
++            if (!Active) return;
++
++            Properties gesture = default;
++            gesture.DetectionCount = _last.DetectionCount;
++            foreach (ref readonly TouchPoint point in points)
++            {
++                if (point.Attribute == TouchAttribute.End || gesture.ActivePoints == MaxPoints) continue;
++                gesture.SetPoint(gesture.ActivePoints++, new GesturePoint { X = (int)point.X, Y = (int)point.Y });
++            }
++            for (int i = 0; i < gesture.ActivePoints; i++)
++            {
++                gesture.MidX += gesture.Point(i).X / (float)gesture.ActivePoints;
++                gesture.MidY += gesture.Point(i).Y / (float)gesture.ActivePoints;
++            }
++            for (int i = 0; i < gesture.ActivePoints; i++)
++            {
++                float dx = gesture.MidX - gesture.Point(i).X, dy = gesture.MidY - gesture.Point(i).Y;
++                gesture.AverageDistance += MathF.Sqrt(dx * dx + dy * dy) / gesture.ActivePoints;
++            }
++            if (gesture.ActivePoints > 0)
++            {
++                gesture.Angle = MathF.Atan2(gesture.MidY - gesture.P0.Y, gesture.MidX - gesture.P0.X);
++            }
++
++            long now = Stopwatch.GetTimestamp();
++            float elapsed = Math.Max((float)Stopwatch.GetElapsedTime(_lastUpdate, now).TotalSeconds, 1e-4f);
++            GestureState last = lifo.GetCurrentEntryRef();
++
++            bool update = _forceUpdate || !gesture.SamePoints(_last);
++            if (!update && last.Type == GestureType.Touch && last.PointCount == 1 && elapsed > PressDelay)
++            {
++                update = _enablePressAndTap;
++            }
++            if (!update) return;
++            _forceUpdate = false;
++            _lastUpdate = now;
++
++            GestureState next = default;
++            next.SamplingNumber = last.SamplingNumber + 1;
++            GestureType type = GestureType.Idle;
++            uint attributes = 0;
++
++            if (gesture.ActivePoints > 0)
++            {
++                if (_last.ActivePoints == 0)
++                {
++                    // A new sequence. A touch right after a cancelled one continues it.
++                    gesture.DetectionCount++;
++                    type = GestureType.Touch;
++                    if (last.Type != GestureType.Cancel)
++                    {
++                        attributes |= 1u << 4;
++                        _enablePressAndTap = true;
++                    }
++                }
++                else if (gesture.ActivePoints != _last.ActivePoints)
++                {
++                    // A finger was added or lifted: the sequence is cancelled.
++                    type = GestureType.Cancel;
++                    _enablePressAndTap = false;
++                    gesture.ClearPoints();
++                }
++                else if (!gesture.SamePoints(_last))
++                {
++                    type = GestureType.Pan;
++                    next.DeltaX = (int)gesture.MidX - last.X;
++                    next.DeltaY = (int)gesture.MidY - last.Y;
++                    next.VelocityX = next.DeltaX / elapsed;
++                    next.VelocityY = next.DeltaY / elapsed;
++                    _lastPanTime = elapsed;
++                    if (_last.AverageDistance > 0 && MathF.Abs(gesture.AverageDistance - _last.AverageDistance) > PinchThreshold)
++                    {
++                        type = GestureType.Pinch;
++                        next.Scale = gesture.AverageDistance / _last.AverageDistance;
++                    }
++                    float between = MathF.Atan((gesture.Angle - _last.Angle) / (1 + gesture.Angle * _last.Angle));
++                    if (gesture.ActivePoints > 1 && MathF.Abs(between) > AngleThreshold)
++                    {
++                        type = GestureType.Rotate;
++                        next.Scale = 0;
++                        next.RotationAngle = between * 180f / MathF.PI;
++                    }
++                }
++                else if (last.Type == GestureType.Touch)
++                {
++                    type = GestureType.Press;
++                }
++                else
++                {
++                    type = last.Type;
++                }
++            }
++            else if (_last.ActivePoints != 0)
++            {
++                switch (last.Type)
++                {
++                    case GestureType.Touch:
++                        if (_enablePressAndTap)
++                        {
++                            type = GestureType.Tap;
++                            gesture = _last;
++                            _forceUpdate = true;
++                            if (_lastTap != 0 && Stopwatch.GetElapsedTime(_lastTap, now).TotalSeconds < DoubleTapDelay)
++                            {
++                                attributes |= 1u << 8;
++                            }
++                            _lastTap = now;
++                        }
++                        else
++                        {
++                            type = GestureType.Cancel;
++                            _forceUpdate = true;
++                        }
++                        break;
++                    case GestureType.Press:
++                    case GestureType.Tap:
++                    case GestureType.Swipe:
++                    case GestureType.Pinch:
++                    case GestureType.Rotate:
++                        type = GestureType.Complete;
++                        _forceUpdate = true;
++                        break;
++                    case GestureType.Pan:
++                        {
++                            float vx = last.DeltaX / _lastPanTime, vy = last.DeltaY / _lastPanTime;
++                            if (MathF.Sqrt(vx * vx + vy * vy) > SwipeThreshold)
++                            {
++                                type = GestureType.Swipe;
++                                gesture = _last;
++                                next.DeltaX = last.DeltaX;
++                                next.DeltaY = last.DeltaY;
++                                next.Direction = Math.Abs(last.DeltaX) > Math.Abs(last.DeltaY)
++                                    ? (last.DeltaX > 0 ? GestureDirection.Right : GestureDirection.Left)
++                                    : (last.DeltaY > 0 ? GestureDirection.Down : GestureDirection.Up);
++                            }
++                            else
++                            {
++                                type = GestureType.Complete;
++                            }
++                            _forceUpdate = true;
++                        }
++                        break;
++                }
++            }
++            else if (last.Type is GestureType.Complete or GestureType.Cancel)
++            {
++                gesture.DetectionCount++;
++            }
++
++            next.ContextNumber = gesture.DetectionCount;
++            next.Type = type;
++            next.Attributes = attributes;
++            next.X = (int)gesture.MidX;
++            next.Y = (int)gesture.MidY;
++            next.PointCount = gesture.ActivePoints;
++            for (int i = 0; i < MaxPoints; i++) next.Points[i] = gesture.Point(i);
++            _last = gesture;
++            lifo.Write(ref next);
++            if (LogStates) Ryujinx.Common.Logging.Logger.Info?.Print(Ryujinx.Common.Logging.LogClass.Hid, $"Gesture {type} at {next.X},{next.Y} points={next.PointCount} context={next.ContextNumber} attributes=0x{attributes:x}");
++        }
++    }
++}
+diff --git a/src/Ryujinx.HLE/HOS/Services/Hid/HidDevices/TouchDevice.cs b/src/Ryujinx.HLE/HOS/Services/Hid/HidDevices/TouchDevice.cs
+index be523c1..87c3188 100644
+--- a/src/Ryujinx.HLE/HOS/Services/Hid/HidDevices/TouchDevice.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Hid/HidDevices/TouchDevice.cs
+@@ -8,6 +8,9 @@ namespace Ryujinx.HLE.HOS.Services.Hid
+     {
+         public TouchDevice(Switch device, bool active) : base(device, active) { }
+ 
++        // Texel: when the previous sample was written, for DeltaTime.
++        private long _lastSample = System.Diagnostics.Stopwatch.GetTimestamp();
++
+         public void Update(params ReadOnlySpan<TouchPoint> points)
+         {
+             ref RingLifo<TouchScreenState> lifo = ref _device.Hid.SharedMemory.TouchScreen;
+@@ -19,6 +22,12 @@ namespace Ryujinx.HLE.HOS.Services.Hid
+                 SamplingNumber = previousEntry.SamplingNumber + 1,
+             };
+ 
++            // Texel: DeltaTime is the time since the previous sample in nanoseconds, as on the console (about 4 ms
++            // there). It used to be the sampling number, so a game timing a touch saw it last almost no time.
++            long now = System.Diagnostics.Stopwatch.GetTimestamp();
++            ulong deltaTime = (ulong)System.Diagnostics.Stopwatch.GetElapsedTime(_lastSample, now).TotalNanoseconds;
++            _lastSample = now;
++
+             if (Active)
+             {
+                 newState.TouchesCount = points.Length;
+@@ -32,7 +41,7 @@ namespace Ryujinx.HLE.HOS.Services.Hid
+                     TouchPoint pi = points[i];
+                     touchesSpan[i] = new TouchState
+                     {
+-                        DeltaTime = newState.SamplingNumber,
++                        DeltaTime = deltaTime,
+                         Attribute = pi.Attribute,
+                         X = pi.X,
+                         Y = pi.Y,
+@@ -45,6 +54,9 @@ namespace Ryujinx.HLE.HOS.Services.Hid
+             }
+ 
+             lifo.Write(ref newState);
++
++            // Texel: the same points as gestures, for games that read nn::hid::Gesture.
++            _device.Hid.Gesture.Update(points);
+         }
+     }
+ }
+diff --git a/src/Ryujinx.HLE/HOS/Services/Hid/IHidServer.cs b/src/Ryujinx.HLE/HOS/Services/Hid/IHidServer.cs
+index 0ebb5e7..daff53d 100644
+--- a/src/Ryujinx.HLE/HOS/Services/Hid/IHidServer.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Hid/IHidServer.cs
+@@ -724,7 +724,7 @@ namespace Ryujinx.HLE.HOS.Services.Hid
+             ulong pid = context.Request.HandleDesc.PId;
+             ushort unknown0 = context.RequestData.ReadUInt16();
+ 
+-            Logger.Stub?.PrintStub(LogClass.ServiceHid, new { pid, unknown0 });
++            Logger.Info?.Print(LogClass.ServiceHid, $"SetGestureOutputRanges 0x{unknown0:x} (request data {context.RequestData.BaseStream.Length} bytes)");
+ 
+             return ResultCode.Success;
+         }
+@@ -1885,7 +1885,8 @@ namespace Ryujinx.HLE.HOS.Services.Hid
+             int height = context.RequestData.ReadInt32();
+             long appletResourceUserId = context.RequestData.ReadInt64();
+ 
+-            Logger.Stub?.PrintStub(LogClass.ServiceHid, new { width, height, appletResourceUserId });
++            // Texel: logged always, to learn what games ask for (the panel is 1280x720).
++            Logger.Info?.Print(LogClass.ServiceHid, $"SetTouchScreenResolution {width}x{height}");
+ 
+             return ResultCode.Success;
+         }
+diff --git a/src/Ryujinx.HLE/HOS/Services/Hid/Types/SharedMemory/Gesture/GestureState.cs b/src/Ryujinx.HLE/HOS/Services/Hid/Types/SharedMemory/Gesture/GestureState.cs
+new file mode 100644
+index 0000000..04f381c
+--- /dev/null
++++ b/src/Ryujinx.HLE/HOS/Services/Hid/Types/SharedMemory/Gesture/GestureState.cs
+@@ -0,0 +1,57 @@
++using Ryujinx.Common.Memory;
++using Ryujinx.HLE.HOS.Services.Hid.Types.SharedMemory.Common;
++using System.Runtime.InteropServices;
++
++namespace Ryujinx.HLE.HOS.Services.Hid.Types.SharedMemory.Gesture
++{
++    enum GestureType
++    {
++        Idle,
++        Complete,
++        Cancel,
++        Touch,
++        Press,
++        Tap,
++        Pan,
++        Swipe,
++        Pinch,
++        Rotate,
++    }
++
++    enum GestureDirection
++    {
++        None,
++        Left,
++        Up,
++        Right,
++        Down,
++    }
++
++    struct GesturePoint
++    {
++        public int X;
++        public int Y;
++    }
++
++    // nn::hid::GestureState (0x60 bytes). Texel: Ryujinx had no gesture input; games that read taps and swipes through
++    // nn::hid::Gesture (Tomodachi Life: Living the Dream) saw nothing when the screen was touched.
++    [StructLayout(LayoutKind.Sequential, Pack = 1)]
++    struct GestureState : ISampledDataStruct
++    {
++        public ulong SamplingNumber;
++        public ulong ContextNumber;
++        public GestureType Type;
++        public GestureDirection Direction;
++        public int X;
++        public int Y;
++        public int DeltaX;
++        public int DeltaY;
++        public float VelocityX;
++        public float VelocityY;
++        public uint Attributes; // bit 4: new touch, bit 8: double tap
++        public float Scale;
++        public float RotationAngle;
++        public int PointCount;
++        public Array4<GesturePoint> Points;
++    }
++}
+diff --git a/src/Ryujinx.HLE/HOS/Services/Hid/Types/SharedMemory/SharedMemory.cs b/src/Ryujinx.HLE/HOS/Services/Hid/Types/SharedMemory/SharedMemory.cs
+index d8a7fe7..fe9f40a 100644
+--- a/src/Ryujinx.HLE/HOS/Services/Hid/Types/SharedMemory/SharedMemory.cs
++++ b/src/Ryujinx.HLE/HOS/Services/Hid/Types/SharedMemory/SharedMemory.cs
+@@ -2,6 +2,7 @@ using Ryujinx.Common.Memory;
+ using Ryujinx.HLE.HOS.Services.Hid.Types.SharedMemory.Common;
+ using Ryujinx.HLE.HOS.Services.Hid.Types.SharedMemory.DebugMouse;
+ using Ryujinx.HLE.HOS.Services.Hid.Types.SharedMemory.DebugPad;
++using Ryujinx.HLE.HOS.Services.Hid.Types.SharedMemory.Gesture;
+ using Ryujinx.HLE.HOS.Services.Hid.Types.SharedMemory.Keyboard;
+ using Ryujinx.HLE.HOS.Services.Hid.Types.SharedMemory.Mouse;
+ using Ryujinx.HLE.HOS.Services.Hid.Types.SharedMemory.Npad;
+@@ -47,6 +48,12 @@ namespace Ryujinx.HLE.HOS.Services.Hid.Types.SharedMemory
+         [FieldOffset(0x9A00)]
+         public Array10<NpadState> Npads;
+ 
++        /// <summary>
++        /// Gestures (Texel).
++        /// </summary>
++        [FieldOffset(0x3BA00)]
++        public RingLifo<GestureState> Gesture;
++
+         /// <summary>
+         /// Debug mouse.
+         /// </summary>
+@@ -72,6 +79,7 @@ namespace Ryujinx.HLE.HOS.Services.Hid.Types.SharedMemory
+             mem.TouchScreen = RingLifo<TouchScreenState>.Create();
+             mem.Mouse       = RingLifo<MouseState>.Create();
+             mem.Keyboard    = RingLifo<KeyboardState>.Create();
++            mem.Gesture     = RingLifo<GestureState>.Create();
+             mem.Condition   = NpadCondition.Create();
+ 
+             Span<NpadState> npadsSpan = mem.Npads.AsSpan();
+diff --git a/src/Ryujinx.HLE/UI/IDynamicTextInputHandler.cs b/src/Ryujinx.HLE/UI/IDynamicTextInputHandler.cs
+index 1ff451d..cae0bf2 100644
+--- a/src/Ryujinx.HLE/UI/IDynamicTextInputHandler.cs
++++ b/src/Ryujinx.HLE/UI/IDynamicTextInputHandler.cs
+@@ -12,5 +12,8 @@ namespace Ryujinx.HLE.UI
+ 
+         void SetText(string text, int cursorBegin);
+         void SetText(string text, int cursorBegin, int cursorEnd);
++
++        /// Texel: the shortest and longest text the game's field takes (0 = not stated).
++        void SetLengthLimits(int minLength, int maxLength) { }
+     }
+ }
+diff --git a/src/Texel.Switch/Core.cs b/src/Texel.Switch/Core.cs
+index 12ccc0d..9a8ca32 100644
+--- a/src/Texel.Switch/Core.cs
++++ b/src/Texel.Switch/Core.cs
+@@ -16,6 +16,7 @@ using Ryujinx.HLE.FileSystem;
+ using Ryujinx.HLE.HOS;
+ using Ryujinx.HLE.HOS.Services.Account.Acc;
+ using Ryujinx.HLE.HOS.Services.Hid;
++using Ryujinx.HLE.HOS.Services.Hid.Types.SharedMemory.TouchScreen;
+ using Ryujinx.HLE.HOS.SystemState;
+ using Silk.NET.Core.Contexts;
+ using Silk.NET.Vulkan;
+@@ -39,6 +40,12 @@ namespace Texel.SwitchCore
+         private static ContentManager _content;
+         private static long _frames;
+         private static nint _capture;
++        // Touches from Texel in the guest's 1280x720 screen, read by the run loop (Sync).
++        private static readonly TouchPoint[] _touches = new TouchPoint[10];
++        // Game volume, 0...1, from Texel's volume setting (texel_switch_volume); applied by the run loop.
++        private static float _volume = 1f;
++        private static bool _volumeChanged;
++        private static int _touchCount;
+ 
+         private static SurfaceKHR CreateSurface(Instance instance, Vk vk, nint layer)
+         {
+@@ -115,6 +122,7 @@ namespace Texel.SwitchCore
+                     return 0;
+                 }
+                 if (!_reserved) { _stop = false; _paused = false; }
++                _volumeChanged = true;
+                 _reserved = false;
+                 _active = true;
+                 _pad = new GamepadInput { PlayerId = PlayerIndex.Player1 };
+@@ -159,7 +167,7 @@ namespace Texel.SwitchCore
+                     AspectRatio.Fixed16x9, 1, false, string.Empty, MultiplayerMode.Disabled, true, string.Empty,
+                     string.Empty, false, 0, false, 60)
+                     .Configure(_fs, _horizon, _content, _accounts, new UserChannelPersistence(),
+-                               renderer, new AppleHardwareDeviceDriver(), null);
++                               renderer, new AppleHardwareDeviceDriver(), new TexelUIHandler(_accounts));
+                 using var borrowedRam = ram != 0 ? new MemoryBlock(ram, ramSize)
+                     : MemoryBlock.CreateDarwinGuestRam(4UL << 30);
+                 var device = new Ryujinx.HLE.Switch(config, borrowedRam);
+@@ -172,7 +180,12 @@ namespace Texel.SwitchCore
+                 try
+                 {
+                     _content.LoadEntries(device);
+-                    device.Hid.Npads.Configure(new ControllerConfig { Player = PlayerIndex.Player1, Type = ControllerType.ProController });
++                    // TEXEL_SWITCH_CONTROLLER=handheld: the console held in the hands with its Joy-Con attached, the
++                    // mode in which games take touches on the screen. Otherwise a Pro Controller, as before.
++                    bool handheld = Environment.GetEnvironmentVariable("TEXEL_SWITCH_CONTROLLER") == "handheld";
++                    PlayerIndex player = handheld ? PlayerIndex.Handheld : PlayerIndex.Player1;
++                    lock (Sync) _pad.PlayerId = player;
++                    device.Hid.Npads.Configure(new ControllerConfig { Player = player, Type = handheld ? ControllerType.Handheld : ControllerType.ProController });
+                     bool loaded = Path.GetExtension(game).ToLowerInvariant() switch
+                     {
+                         ".nsp" => device.LoadNsp(game),
+@@ -182,6 +195,8 @@ namespace Texel.SwitchCore
+                     };
+                     if (!loaded) throw new InvalidOperationException("Could not load this Switch program. Check the game and its required keys.");
+                     ulong applicationPid = device.Processes.ActiveApplication.ProcessId;
++                    WriteLanguages(Marshal.PtrToStringUTF8(dataPath), device.Processes.ActiveApplication.ProgramId,
++                                   device.Processes.ActiveApplication.ApplicationControlProperties.SupportedLanguageFlag);
+                     bool useFrameImages = showFrame != null && (device.Processes.ActiveApplication.PreferFrameImages || (device.Processes.ActiveApplication.ProgramId == 0x0100633007d48000UL && System.Environment.GetEnvironmentVariable("TEXEL_HOLLOW_LAYER") != "0")
+                         // Test switch: show any game through Core Animation frame images instead of the swapchain.
+                         || System.Environment.GetEnvironmentVariable("TEXEL_SWITCH_FRAME_IMAGES") == "1");
+@@ -203,14 +218,59 @@ namespace Texel.SwitchCore
+                     device.Gpu.InitializeShaderCache(CancellationToken.None);
+                     bool paused = false;
+                     GamepadInput[] samples = new GamepadInput[1];
++                    TouchPoint[] touches = new TouchPoint[_touches.Length];
++                    TouchPoint[] lastTouches = new TouchPoint[_touches.Length];
++                    int lastTouchCount = 0;
++                    long lastTouchSample = 0;
+                     while (!_stop && !device.ApplicationExited(applicationPid))
+                     {
+                         bool requestedPause;
+-                        lock (Sync) { samples[0] = _pad; requestedPause = _paused; }
++                        float volume = -1f;
++                        lock (Sync)
++                        {
++                            _pad.PlayerId = player;
++                            samples[0] = _pad;
++                            requestedPause = _paused;
++                            if (_volumeChanged) { volume = _volume; _volumeChanged = false; }
++                        }
++                        if (volume >= 0f) device.SetVolume(volume);
+                         if (requestedPause != paused) device.System.TogglePauseEmulation(paused = requestedPause);
+                         if (paused) { Thread.Sleep(8); continue; }
+                         samples[0].Buttons |= device.Hid.UpdateStickButtons(samples[0].LStick, samples[0].RStick);
+                         device.Hid.Npads.Update(samples);
++                        // Touch screen: a new finger starts (Start), stays (None) and lifts (End) as on hardware.
++                        int touchCount;
++                        lock (Sync)
++                        {
++                            touchCount = _touchCount;
++                            Array.Copy(_touches, touches, touchCount);
++                        }
++                        // Sampled every 8 ms, touched or not. This loop can pass thousands of times a second; at that
++                        // rate the 17 samples the console keeps cover a few milliseconds, and the one sample that says a
++                        // finger was lifted is gone before a 30 fps game reads it.
++                        long touchNow = System.Diagnostics.Stopwatch.GetTimestamp();
++                        if (System.Diagnostics.Stopwatch.GetElapsedTime(lastTouchSample, touchNow).TotalMilliseconds >= 8)
++                        {
++                            lastTouchSample = touchNow;
++                            for (int i = 0; i < touchCount; i++)
++                                touches[i].Attribute = i < lastTouchCount ? TouchAttribute.None : TouchAttribute.Start;
++                            if (touchCount < lastTouchCount)
++                            {
++                                // Lifted fingers report End once, at their last position.
++                                for (int i = touchCount; i < lastTouchCount; i++)
++                                {
++                                    touches[i] = lastTouches[i];
++                                    touches[i].Attribute = TouchAttribute.End;
++                                }
++                                device.Hid.Touchscreen.Update(touches.AsSpan(0, lastTouchCount));
++                            }
++                            else
++                            {
++                                device.Hid.Touchscreen.Update(touches.AsSpan(0, touchCount));
++                            }
++                            Array.Copy(touches, lastTouches, touchCount);
++                            lastTouchCount = touchCount;
++                        }
+                         if (device.WaitFifo()) device.ProcessFrame();
+                         while (!_stop && device.ConsumeFrameAvailable())
+                         {
+@@ -240,8 +300,82 @@ namespace Texel.SwitchCore
+             finally { lock (Sync) { _active = false; Interlocked.Exchange(ref _capture, 0); } }
+         }
+ 
++        // The languages the game includes (its NACP, with any update applied), for Texel's language setting:
++        // <data>/games/<program id>/languages.json, {"languages":["AmericanEnglish","Japanese",…]} in Ryujinx
++        // SystemLanguage names (the names TEXEL_SWITCH_LANGUAGE takes). Written once per launch, atomically.
++        private static void WriteLanguages(string root, ulong programId, uint flags)
++        {
++            try
++            {
++                var names = new System.Collections.Generic.List<string>();
++                foreach (TitleLanguage language in Enum.GetValues<TitleLanguage>())
++                {
++                    if ((flags & (1u << (int)language)) != 0 && Enum.TryParse(language.ToString(), out SystemLanguage system))
++                        names.Add($"\"{system}\"");
++                }
++                string folder = Path.Combine(root, "games", (programId & ~0xFFFUL).ToString("x16"));
++                Directory.CreateDirectory(folder);
++                string target = Path.Combine(folder, "languages.json");
++                string temp = target + ".tmp";
++                File.WriteAllText(temp, "{\"languages\":[" + string.Join(",", names) + "]}");
++                File.Move(temp, target, true);
++            }
++            catch (Exception ex)
++            {
++                Logger.Warning?.Print(LogClass.Application, $"Could not write the game's languages: {ex.Message}");
++            }
++        }
++
+         [UnmanagedCallersOnly(EntryPoint = "texel_switch_stop")]
+-        public static void Stop() => _stop = true;
++        public static void Stop()
++        {
++            _stop = true;
++            // A game waiting for text in Texel's text box must not hold up closing.
++            TexelKeyboard.CancelAll();
++        }
++
++        /// Game volume from 0 (muted) to 1; takes effect at the next pass of the run loop and carries to the next game.
++        [UnmanagedCallersOnly(EntryPoint = "texel_switch_volume")]
++        public static void Volume(float value)
++        {
++            lock (Sync)
++            {
++                _volume = float.IsFinite(value) ? Math.Clamp(value, 0f, 1f) : 1f;
++                _volumeChanged = true;
++            }
++        }
++
++        /// Registers Texel's text box: void show(int kind, const char *header, const char *subtitle, const char *guide,
++        /// const char *initial, int minLength, int maxLength, int mode). See TexelKeyboard for the kinds.
++        [UnmanagedCallersOnly(EntryPoint = "texel_switch_keyboard_handler")]
++        public static void KeyboardHandler(nint callback) => TexelKeyboard.SetCallback(callback);
++
++        /// The player's text (UTF-8) and whether they confirmed it.
++        [UnmanagedCallersOnly(EntryPoint = "texel_switch_keyboard_reply")]
++        public static void KeyboardReply(nint text, int accepted)
++            => TexelKeyboard.Reply(text == 0 ? null : Marshal.PtrToStringUTF8(text), accepted != 0);
++
++        /// The fingers on the screen now, as x, y pairs in the guest's 1280x720 picture. A count of 0 lifts them all.
++        [UnmanagedCallersOnly(EntryPoint = "texel_switch_touch")]
++        public static void Touch(int count, int* xy)
++        {
++            count = Math.Clamp(count, 0, _touches.Length);
++            lock (Sync)
++            {
++                for (int i = 0; i < count; i++)
++                {
++                    _touches[i] = new TouchPoint
++                    {
++                        X = (uint)Math.Clamp(xy[2 * i], 0, 1279),
++                        Y = (uint)Math.Clamp(xy[2 * i + 1], 0, 719),
++                        DiameterX = 10,
++                        DiameterY = 10,
++                        Angle = 90,
++                    };
++                }
++                _touchCount = count;
++            }
++        }
+         [UnmanagedCallersOnly(EntryPoint = "texel_switch_pause")]
+         public static void Pause(int value) { lock (Sync) _paused = value != 0; }
+         [UnmanagedCallersOnly(EntryPoint = "texel_switch_capture")]
+diff --git a/src/Texel.Switch/TexelUIHandler.cs b/src/Texel.Switch/TexelUIHandler.cs
+new file mode 100644
+index 0000000..ac3177a
+--- /dev/null
++++ b/src/Texel.Switch/TexelUIHandler.cs
+@@ -0,0 +1,216 @@
++using System;
++using System.Runtime.InteropServices;
++using System.Threading;
++using Ryujinx.Common.Configuration.Hid;
++using Ryujinx.Common.Logging;
++using Ryujinx.HLE;
++using Ryujinx.HLE.HOS.Applets;
++using Ryujinx.HLE.HOS.Services.Account.Acc;
++using Ryujinx.HLE.HOS.Services.Am.AppletOE.ApplicationProxyService.ApplicationProxy.Types;
++using Ryujinx.HLE.UI;
++
++namespace Texel.SwitchCore
++{
++    // Text entry for games, through Texel's own text box. Without a UI handler Ryujinx's inline keyboard (the one games
++    // use to name things) dereferences objects it never created and the game crashes.
++    //
++    // Texel registers one native callback. It is called with kind 0 when a game opens the full-screen keyboard (the
++    // emulation thread then waits for the reply), kind 1 when an inline keyboard starts taking text, and kind 2 when the
++    // inline keyboard closes on its own. Texel answers kinds 0 and 1 with texel_switch_keyboard_reply.
++    internal static unsafe class TexelKeyboard
++    {
++        internal const int Full = 0, Inline = 1, Close = 2;
++
++        private static readonly object Sync = new();
++        private static nint _show;
++        private static ManualResetEventSlim _waiting;
++        private static string _reply;
++        private static bool _accepted;
++        private static TexelTextInput _inline;
++
++        internal static bool Available => Volatile.Read(ref _show) != 0;
++
++        internal static void SetCallback(nint callback) => Interlocked.Exchange(ref _show, callback);
++
++        internal static void Show(int kind, string header, string subtitle, string guide, string initial, int min, int max, int mode)
++        {
++            var show = (delegate* unmanaged<int, nint, nint, nint, nint, int, int, int, void>)Volatile.Read(ref _show);
++            if (show == null) return;
++            nint h = Marshal.StringToCoTaskMemUTF8(header ?? string.Empty), s = Marshal.StringToCoTaskMemUTF8(subtitle ?? string.Empty);
++            nint g = Marshal.StringToCoTaskMemUTF8(guide ?? string.Empty), i = Marshal.StringToCoTaskMemUTF8(initial ?? string.Empty);
++            try { show(kind, h, s, g, i, min, max, mode); }
++            finally { Marshal.FreeCoTaskMem(h); Marshal.FreeCoTaskMem(s); Marshal.FreeCoTaskMem(g); Marshal.FreeCoTaskMem(i); }
++        }
++
++        /// The full-screen keyboard: shows Texel's text box and waits for the player. Returns false when cancelled.
++        internal static bool Ask(SoftwareKeyboardUIArgs args, out string text)
++        {
++            text = null;
++            if (!Available) return true;
++            var wait = new ManualResetEventSlim(false);
++            lock (Sync) { _waiting = wait; _reply = null; _accepted = false; }
++            Show(Full, args.HeaderText, args.SubtitleText, args.GuideText, args.InitialText,
++                 args.StringLengthMin, args.StringLengthMax, (int)args.KeyboardMode);
++            wait.Wait();
++            lock (Sync)
++            {
++                _waiting = null;
++                text = _reply;
++                return _accepted;
++            }
++        }
++
++        internal static void Track(TexelTextInput input)
++        {
++            lock (Sync) _inline = input;
++        }
++
++        internal static void Untrack(TexelTextInput input)
++        {
++            lock (Sync) if (_inline == input) _inline = null;
++        }
++
++        /// Texel's answer. Goes to the waiting full-screen keyboard if there is one, otherwise to the open inline one.
++        internal static void Reply(string text, bool accepted)
++        {
++            TexelTextInput inline;
++            lock (Sync)
++            {
++                if (_waiting != null)
++                {
++                    _reply = text;
++                    _accepted = accepted;
++                    _waiting.Set();
++                    return;
++                }
++                inline = _inline;
++            }
++            inline?.Finish(text, accepted);
++        }
++
++        /// The game is closing: release a thread waiting for text.
++        internal static void CancelAll()
++        {
++            lock (Sync)
++            {
++                _reply = null;
++                _accepted = false;
++                _waiting?.Set();
++            }
++        }
++    }
++
++    internal sealed class TexelTextInput : IDynamicTextInputHandler
++    {
++        private string _text = string.Empty;
++        private bool _enabled;
++        private int _minLength, _maxLength;
++
++        public event DynamicTextChangedHandler TextChangedEvent;
++        public event KeyPressedHandler KeyPressedEvent;
++        public event KeyReleasedHandler KeyReleasedEvent { add { } remove { } }
++
++        public TexelTextInput() => TexelKeyboard.Track(this);
++
++        public bool TextProcessingEnabled
++        {
++            get => Volatile.Read(ref _enabled);
++            set
++            {
++                bool was = Volatile.Read(ref _enabled);
++                Volatile.Write(ref _enabled, value);
++                // Called with the applet's lock held: the callback only schedules Texel's text box and returns.
++                if (value && !was) TexelKeyboard.Show(TexelKeyboard.Inline, null, null, null, _text, _minLength, _maxLength, 0);
++                else if (!value && was) TexelKeyboard.Show(TexelKeyboard.Close, null, null, null, null, 0, 0, 0);
++            }
++        }
++
++        public void SetLengthLimits(int minLength, int maxLength)
++        {
++            _minLength = minLength;
++            _maxLength = maxLength;
++        }
++
++        public void SetText(string text, int cursorBegin) => _text = text ?? string.Empty;
++        public void SetText(string text, int cursorBegin, int cursorEnd) => _text = text ?? string.Empty;
++
++        /// The player finished in Texel's text box: hand the text to the game, then confirm or cancel.
++        internal void Finish(string text, bool accepted)
++        {
++            if (!Volatile.Read(ref _enabled)) return;
++            if (accepted)
++            {
++                text ??= string.Empty;
++                TextChangedEvent?.Invoke(text, text.Length, text.Length, false);
++                KeyPressedEvent?.Invoke(Key.Enter);
++            }
++            else
++            {
++                KeyPressedEvent?.Invoke(Key.Escape);
++            }
++        }
++
++        public void Dispose()
++        {
++            if (Volatile.Read(ref _enabled)) TexelKeyboard.Show(TexelKeyboard.Close, null, null, null, null, 0, 0, 0);
++            Volatile.Write(ref _enabled, false);
++            TexelKeyboard.Untrack(this);
++        }
++    }
++
++    internal sealed class TexelUiTheme : IHostUITheme
++    {
++        public string FontFamily => "sans-serif";
++        public ThemeColor DefaultBackgroundColor => new(1, 0, 0, 0);
++        public ThemeColor DefaultForegroundColor => new(1, 1, 1, 1);
++        public ThemeColor DefaultBorderColor => new(1, 1, 1, 1);
++        public ThemeColor SelectionBackgroundColor => new(1, 1, 1, 1);
++        public ThemeColor SelectionForegroundColor => new(1, 0, 0, 0);
++    }
++
++    internal sealed class TexelUIHandler : IHostUIHandler
++    {
++        private readonly AccountManager _accounts;
++
++        public TexelUIHandler(AccountManager accounts) => _accounts = accounts;
++
++        public IHostUITheme HostUITheme { get; } = new TexelUiTheme();
++
++        public bool DisplayInputDialog(SoftwareKeyboardUIArgs args, out string userText) => TexelKeyboard.Ask(args, out userText);
++
++        public bool DisplayMessageDialog(string title, string message)
++        {
++            Logger.Info?.Print(LogClass.Application, $"Message dialog: {title}: {message}");
++            return true;
++        }
++
++        public bool DisplayMessageDialog(ControllerAppletUIArgs args)
++        {
++            Logger.Info?.Print(LogClass.Application, $"Controller applet: {args.PlayerCountMin}-{args.PlayerCountMax} players");
++            return true;
++        }
++
++        public bool DisplayCabinetDialog(out string userText)
++        {
++            userText = null;
++            return false;
++        }
++
++        public void DisplayCabinetMessageDialog() { }
++
++        public void ExecuteProgram(Ryujinx.HLE.Switch device, ProgramSpecifyKind kind, ulong value)
++            => device.Configuration.UserChannelPersistence.ExecuteProgram(kind, value);
++
++        public bool DisplayErrorAppletDialog(string title, string message, string[] buttonsText, (uint Module, uint Description)? errorCode = null)
++        {
++            Logger.Error?.Print(LogClass.Application, $"Error applet: {title}: {message}");
++            return false;
++        }
++
++        public IDynamicTextInputHandler CreateDynamicTextInputHandler() => new TexelTextInput();
++
++        public UserProfile ShowPlayerSelectDialog() => _accounts.LastOpenedUser;
++
++        public void TakeScreenshot() { }
++    }
++}

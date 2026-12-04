@@ -1,0 +1,377 @@
+diff --git a/pcsx2/VU1Pipeline.inl b/pcsx2/VU1Pipeline.inl
+index 6bd1775..a063177 100644
+--- a/pcsx2/VU1Pipeline.inl
++++ b/pcsx2/VU1Pipeline.inl
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-3.0+
+ #include "arm64/vuaot/VuAotPipe.h"
+ #include "common/ScopedGuard.h"
++#include "common/HostSys.h"
+ #include <arm_neon.h>
+ #include <array>
+ #include <memory>
+@@ -12,6 +13,55 @@ namespace VU1Pipeline
+ 	using namespace vuaot;
+ 	// Only the MTVU thread touches decoded blocks or packet data. Disc changes are
+ 	// announced by the EE thread and observed at the next interpreter entry.
++
++	// Texel diagnostic (measurement builds only): why VU1 programs leave the pipeline.
++	namespace Diag
++	{
++		enum Reason : unsigned { Ok, Budget, Busy, Branch, EBit, XgKick, DivEfu, ViBackup, Config, Image, Full,
++			EvilJump, MBit, BadUpper, EBitNoEnd, SpecUnsupported, SpecLimit, SpecRetry, CommitFail, Count };
++		static const char* const names[Count] = {"ok", "budget", "busy", "branch", "ebit", "xgkick", "divefu", "vibackup",
++			"config", "image", "full", "evil", "mbit", "badupper", "ebitnoend", "spec-unsup", "spec-limit", "spec-retry", "commit"};
++		static u64 calls[Count], cycles[Count];
++		static u64 microHit, microSame, microKeep, microNew, unbounded, proofWalks;
++		static unsigned last = Ok;
++		static u32 badWords[16]; static unsigned badCount;
++		static u32 badPCs[16];
++		static void NoteBad(u32 pc, u32 word)
++		{
++			for (unsigned i = 0; i < badCount; ++i)
++				if (badWords[i] == word) return;
++			if (badCount < 16) { badPCs[badCount] = pc; badWords[badCount++] = word; }
++		}
++		static bool Enabled()
++		{
++			static const bool on = std::getenv("TEXEL_VU1PIPE_DIAG") != nullptr;
++			return on;
++		}
++		static void Account(u64 used)
++		{
++			calls[last]++;
++			cycles[last] += used;
++			static u64 next;
++			const u64 now = GetCPUTicks();
++			if (!next) next = now + GetTickFrequency() * 5;
++			if (now < next) return;
++			next = now + GetTickFrequency() * 5;
++			char line[1024]; int n = std::snprintf(line, sizeof(line), "texel-vu1pipe");
++			u64 total = 0;
++			for (unsigned i = 0; i < Count; ++i) total += cycles[i];
++			for (unsigned i = 0; i < Count; ++i)
++				if (calls[i] && n < (int)sizeof(line) - 64)
++					n += std::snprintf(line + n, sizeof(line) - n, " %s=%llu/%.1f%%", names[i], (unsigned long long)calls[i], total ? 100.0 * cycles[i] / total : 0.0);
++			std::fprintf(stderr, "%s\n", line);
++			std::fprintf(stderr, "texel-vu1pipe micro hit=%llu same=%llu keep=%llu new=%llu unbounded=%llu proofs=%llu\n",
++				(unsigned long long)microHit, (unsigned long long)microSame, (unsigned long long)microKeep, (unsigned long long)microNew,
++				(unsigned long long)unbounded, (unsigned long long)proofWalks);
++			microHit = microSame = microKeep = microNew = unbounded = proofWalks = 0;
++			for (unsigned i = 0; i < badCount; ++i)
++				std::fprintf(stderr, "texel-vu1pipe bad pc=%04x upper=%08x\n", badPCs[i], badWords[i]);
++			std::memset(calls, 0, sizeof(calls)); std::memset(cycles, 0, sizeof(cycles));
++		}
++	}
+ 	static std::atomic<bool> gameEnabled{false};
+ 	static bool ImageReuseEnabled()
+ 	{
+@@ -97,6 +147,7 @@ namespace VU1Pipeline
+ 		u32 cycles, taken, fall, endpc;
+ 		bool branchE, swapQ, swapP;
+ 		bool supported = true;
++		u8 why = 0;
+ 		u32 maxCycles = 0;
+ 		u8 branchKind;
+ 		u8 endQ, endP, ds, dc;
+@@ -265,15 +316,20 @@ namespace VU1Pipeline
+ 					b.remap[f][i] = order[i];
+ 			}
+ 			b.supported = r.endKind != BlockEnd::EvilJump && r.endKind != BlockEnd::MBit;
++			if (!b.supported) b.why = r.endKind == BlockEnd::EvilJump ? Diag::EvilJump : Diag::MBit;
+ 			bool hasEnd = false;
+ 			for (const auto& inst : r.insts)
+ 			{
+ 				hasEnd |= inst.upper.eBit;
+ 				if (inst.upper.cls == UClass::Bad)
++				{
+ 					b.supported = false;
++					b.why = Diag::BadUpper;
++					Diag::NoteBad(inst.pc, inst.upper.word);
++				}
+ 			}
+ 			if (r.endKind == BlockEnd::EBit && !hasEnd)
+-				b.supported = false;
++				b.supported = false, b.why = Diag::EBitNoEnd;
+ 			if (r.count + 1 > 65536 - cachedPairs)
+ 			{
+ 				full = true;
+@@ -385,12 +441,16 @@ namespace VU1Pipeline
+ 		const bool flags = EmuConfig.Speedhacks.vuFlagHack;
+ 		const bool track = ImageReuseEnabled();
+ 		if (current && current->flagHack == flags && current->trackReads == track)
++		{
++			Diag::microHit++;
+ 			return *current;
++		}
+ 		for (auto it = programs.rbegin(); it != programs.rend(); ++it)
+ 		{
+ 			if ((*it)->flagHack == flags && (*it)->trackReads == track && !std::memcmp((*it)->image.data(), VU1.Micro, VU1_PROGSIZE))
+ 			{
+ 				Program& result = **it;
++				Diag::microSame++;
+ 				if (it != programs.rbegin())
+ 					std::rotate(it.base() - 1, it.base(), programs.end());
+ 				current = &result;
+@@ -408,12 +468,14 @@ namespace VU1Pipeline
+ 				if (old.flagHack != flags || !old.CanKeepBlocks(VU1.Micro))
+ 					continue;
+ 				std::memcpy(old.image.data(), VU1.Micro, old.image.size());
++				Diag::microKeep++;
+ 				if (it != programs.rbegin())
+ 					std::rotate(it.base() - 1, it.base(), programs.end());
+ 				current = &old;
+ 				return old;
+ 			}
+ 		}
++		Diag::microNew++;
+ 		if (programs.size() >= 12)
+ 			programs.erase(programs.begin());
+ 		current = programs.emplace_back(std::make_unique<Program>(VU1.Micro, flags, track)).get();
+@@ -520,6 +582,78 @@ namespace VU1Pipeline
+ 		if (op.bits & SetDiv)
+ 			st.s[op.sw] = MergeDiv(st.s[(op.bits & SetStatus) ? op.sw : op.sl], st.div);
+ 	}
++
++	// Texel: undo for speculative (unbounded) runs. Instead of copying all 16 KB of VU1 memory before every
++	// such program, keep the old contents of each quadword the program's stores are about to overwrite, the
++	// first time each one is written. TEXEL_VU1_ROLLBACK=full restores the full copy.
++	struct MemJournal
++	{
++		bool on = false;
++		u64 saved[VU1_MEMSIZE / 16 / 64];
++		alignas(16) u8 old[VU1_MEMSIZE];
++		__fi void Note(u32 qw)
++		{
++			qw &= VU1_MEMSIZE / 16 - 1;
++			const u64 bit = 1ull << (qw & 63);
++			u64& word = saved[qw >> 6];
++			if (word & bit)
++				return;
++			word |= bit;
++			std::memcpy(old + qw * 16, VU1.Mem + qw * 16, 16);
++		}
++		void Begin()
++		{
++			std::memset(saved, 0, sizeof(saved));
++			on = true;
++		}
++		void Restore()
++		{
++			for (u32 i = 0; i < std::size(saved); ++i)
++			{
++				for (u64 word = saved[i]; word; word &= word - 1)
++				{
++					const u32 qw = i * 64 + static_cast<u32>(__builtin_ctzll(word));
++					std::memcpy(VU1.Mem + qw * 16, old + qw * 16, 16);
++				}
++			}
++			on = false;
++		}
++	};
++	static MemJournal journal;
++	static bool FullRollback()
++	{
++		static const bool full = [] {
++			const char* value = std::getenv("TEXEL_VU1_ROLLBACK");
++			return value && std::strcmp(value, "full") == 0;
++		}();
++		return full;
++	}
++	// TEXEL_VU1_ROLLBACK=audit: also take the full copy, and after each speculative program that completes,
++	// undo it through the journal, compare with the copy, and redo it.
++	static bool AuditRollback()
++	{
++		static const bool audit = [] {
++			const char* value = std::getenv("TEXEL_VU1_ROLLBACK");
++			return value && std::strcmp(value, "audit") == 0;
++		}();
++		return audit;
++	}
++	// The quadword a store executed through its interpreter handler writes, read from the same registers the
++	// handler reads (VUops.cpp: _vuSQ, _vuSQD, _vuSQI, _vuISW, _vuISWR).
++	static __fi void JournalStore(LOp kind, u32 code)
++	{
++		const u32 is = (code >> 11) & 0x1f, it = (code >> 16) & 0x1f;
++		const s32 imm = (code & 0x400) ? static_cast<s32>(code & 0x3ff) - 0x400 : static_cast<s32>(code & 0x3ff);
++		switch (kind)
++		{
++			case LOp::SQ: journal.Note(static_cast<u32>(imm + VU1.VI[it].SS[0])); break;
++			case LOp::SQD: journal.Note(static_cast<u32>(VU1.VI[it].US[0]) - 1); break;
++			case LOp::SQI: journal.Note(VU1.VI[it].US[0]); break;
++			case LOp::ISW: journal.Note(static_cast<u32>(imm + VU1.VI[is].SS[0])); break;
++			case LOp::ISWR: journal.Note(VU1.VI[is].US[0]); break;
++			default: break;
++		}
++	}
+ 	static __fi void Lower(const Op& op, State& st, u32 pc)
+ 	{
+ 		const auto k = (LOp)op.lop;
+@@ -575,6 +709,8 @@ namespace VU1Pipeline
+ 		if (op.bits & NoLowerVF)
+ 			original = VU1.VF[op.vfWrite];
+ 		VU1.code = op.lc;
++		if (journal.on) [[unlikely]]
++			JournalStore(k, op.lc);
+ 		op.lower();
+ 		if (op.bits & NoLowerVF)
+ 			VU1.VF[op.vfWrite] = original;
+@@ -803,6 +939,8 @@ namespace VU1Pipeline
+ 		else if constexpr (K == LowerKernel::RawCall)
+ 		{
+ 			VU1.code = op.lc;
++			if (journal.on) [[unlikely]]
++				JournalStore(static_cast<LOp>(op.lop), op.lc);
+ 			op.lower();
+ 		}
+ 		else if constexpr (K == LowerKernel::Always)
+@@ -829,7 +967,11 @@ namespace VU1Pipeline
+ 			if constexpr (K == LowerKernel::Load)
+ 				WriteMasked(op.lowerDest, ReadVector(address), op.lmask);
+ 			else
++			{
++				if (journal.on) [[unlikely]]
++					journal.Note(base + op.offset);
+ 				WriteMasked(address, ReadVector(op.lowerSource), op.lmask);
++			}
+ 		}
+ 	}
+ 	template <UpperKernel U, LowerKernel L>
+@@ -1006,6 +1148,7 @@ namespace VU1Pipeline
+ 		if (block->finish == BlockEnd::Jump)
+ 			return block->maxCycles = NoBound;
+ 		++visits;
++		Diag::proofWalks++;
+ 		block->maxCycles = Visiting;
+ 		u32 worst = 0;
+ 		const unsigned count = block->finish == BlockEnd::CondBranch ? 2 : 1;
+@@ -1029,12 +1172,40 @@ namespace VU1Pipeline
+ 		void Save()
+ 		{
+ 			regs = VU1;
+-			std::memcpy(memory.data(), VU1.Mem, memory.size());
++			if (FullRollback() || AuditRollback())
++				std::memcpy(memory.data(), VU1.Mem, memory.size());
++			if (!FullRollback())
++				journal.Begin();
++		}
++		void Audit()
++		{
++			static u64 checked, mismatched, quadwords;
++			alignas(16) static u8 after[VU1_MEMSIZE];
++			std::memcpy(after, VU1.Mem, sizeof(after));
++			for (u64 word : journal.saved)
++				quadwords += __builtin_popcountll(word);
++			journal.Restore();
++			const bool same = !std::memcmp(VU1.Mem, memory.data(), memory.size());
++			std::memcpy(VU1.Mem, after, sizeof(after));
++			++checked;
++			mismatched += !same;
++			if (!same || (checked & 0x3ffff) == 0)
++				std::fprintf(stderr, "texel-vu1-journal-audit checked=%llu mismatched=%llu avg_quadwords=%.1f\n",
++					(unsigned long long)checked, (unsigned long long)mismatched, checked ? double(quadwords) / checked : 0.0);
+ 		}
+ 		void Restore()
+ 		{
+ 			VU1 = regs;
+-			std::memcpy(VU1.Mem, memory.data(), memory.size());
++			if (FullRollback())
++				std::memcpy(VU1.Mem, memory.data(), memory.size());
++			else
++				journal.Restore();
++		}
++		void Keep()
++		{
++			if (AuditRollback() && journal.on)
++				Audit();
++			journal.on = false;
+ 		}
+ 	};
+ 	// The GS consumes the MTVU packet after FinishGSPacketMTVU. SIGNAL, FINISH
+@@ -1150,11 +1321,22 @@ namespace VU1Pipeline
+ 
+ 	static bool Execute(u32 budget)
+ 	{
+-		if (!INSTANT_VU1 || EmuConfig.Cpu.VU1FPCR.GetRoundMode() != FPRoundMode::ChopZero || !EmuConfig.Cpu.VU1FPCR.GetFlushToZero() || budget < vu1RunCycles || (vu1Thread.vuFBRST & 0xc00) || VU1.fmaccount || VU1.ialucount || VU1.fdiv.enable || VU1.efu.enable || VU1.xgkickenable || VU1.VIBackupCycles || VU1.branch || VU1.ebit || EmuConfig.Gamefixes.XgKickHack)
++		Diag::last = Diag::Config;
++		if (!INSTANT_VU1 || EmuConfig.Cpu.VU1FPCR.GetRoundMode() != FPRoundMode::ChopZero || !EmuConfig.Cpu.VU1FPCR.GetFlushToZero() || (vu1Thread.vuFBRST & 0xc00) || EmuConfig.Gamefixes.XgKickHack)
+ 			return false;
++		if (budget < vu1RunCycles) { Diag::last = Diag::Budget; return false; }
++		if (VU1.branch) { Diag::last = Diag::Branch; return false; }
++		if (VU1.ebit) { Diag::last = Diag::EBit; return false; }
++		if (VU1.xgkickenable) { Diag::last = Diag::XgKick; return false; }
++		if (VU1.fdiv.enable || VU1.efu.enable) { Diag::last = Diag::DivEfu; return false; }
++		if (VU1.VIBackupCycles) { Diag::last = Diag::ViBackup; return false; }
++		if (VU1.fmaccount || VU1.ialucount) { Diag::last = Diag::Busy; return false; }
+ 		auto& program = GetProgram();
+ 		if (!program.supported)
++		{
++			Diag::last = Diag::Image;
+ 			return false;
++		}
+ 		program.ReclaimIfFull();
+ 		u32 pc = VU1.VI[REG_TPC].UL & VU1_PROGMASK;
+ 		State st;
+@@ -1170,13 +1352,17 @@ namespace VU1Pipeline
+ 		PipeState entry;
+ 		Block* block = program.Lookup(pc, entry);
+ 		if (!block || !block->supported)
++		{
++			Diag::last = block ? block->why : Diag::Full;
+ 			return false;
++		}
+ 		unsigned proofVisits = 0;
+ 		const u32 firstBound = MaxCycles(program, block, 0, proofVisits);
+ 		const bool bounded = firstBound != NoBound && firstBound <= budget;
+ 		static Rollback undo;
+ 		if (!bounded)
+ 		{
++			Diag::unbounded++;
+ 			undo.Save();
+ 			pendingGraphics.Begin();
+ 		}
+@@ -1185,6 +1371,7 @@ namespace VU1Pipeline
+ 		{
+ 			if (!bounded && (!block || !block->supported || block->cycles > limit - VU1.cycle || pendingGraphics.NeedsRetry()))
+ 			{
++				Diag::last = !block || !block->supported ? Diag::SpecUnsupported : pendingGraphics.NeedsRetry() ? Diag::SpecRetry : Diag::SpecLimit;
+ 				pendingGraphics.Cancel();
+ 				undo.Restore();
+ 				return false;
+@@ -1219,12 +1406,16 @@ namespace VU1Pipeline
+ 						_vuXGKICKTransfer(0, true);
+ 					if (!pendingGraphics.Commit())
+ 					{
++						Diag::last = Diag::CommitFail;
+ 						pendingGraphics.Cancel();
+ 						undo.Restore();
+ 						return false;
+ 					}
+ 				}
++				if (!bounded)
++					undo.Keep();
+ 				VU1Fast::EndProgram(VU1);
++				Diag::last = Diag::Ok;
+ 				return true;
+ 			}
+ 			if (b.end.needExactMatch & 1)
+diff --git a/pcsx2/VU1microInterp.cpp b/pcsx2/VU1microInterp.cpp
+index ef83819..f34ae91 100644
+--- a/pcsx2/VU1microInterp.cpp
++++ b/pcsx2/VU1microInterp.cpp
+@@ -1589,9 +1589,15 @@ void InterpVU1::Execute(u32 cycles)
+ 	if (VU1Fast::s_enabled && (threaded || VU1Fast::s_unthreaded))
+ 	{
+ #if defined(__aarch64__)
++		const u64 diagStart = VU1.cycle;
++		const bool diagPipe = threaded && VU1Pipeline::Enabled();
+ 		if (!threaded || !VU1Pipeline::Enabled() || !VU1Pipeline::Execute(cycles))
+ #endif
+ 			VU1Fast::Execute(cycles, startcycles, threaded);
++#if defined(__aarch64__)
++		if (diagPipe && VU1Pipeline::Diag::Enabled())
++			VU1Pipeline::Diag::Account(VU1.cycle - diagStart);
++#endif
+ 		// Texel 0021: wrap TPC as upstream 2.9.7 does for the classic loop (a stop after the last pair leaves pair 0).
+ 		VU1.VI[REG_TPC].UL = (VU1.VI[REG_TPC].UL & VU1_PROGMASK) >> 3;
+ 		VU1.nextBlockCycles = (VU1.cycle - cpuRegs.cycle) + 1;

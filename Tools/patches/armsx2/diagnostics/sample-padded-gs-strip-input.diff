@@ -1,0 +1,61 @@
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 36ed14a..a4b9777 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -2610,6 +2610,7 @@ RETRO_API bool retro_unserialize(const void* data, size_t size)
+ 			return;
+ 		Error error;
+ 		ok = SaveState_UnzipFromBuffer(zip_data, static_cast<size_t>(zip_size), &error);
++		if (ok) { extern void TexelArmStripInput(); TexelArmStripInput(); }
+ 		if (!ok)
+ 			Console.ErrorFmt("retro_unserialize failed: {}", error.GetDescription());
+ 	}, true);
+diff --git a/pcsx2/GS/GSState.cpp b/pcsx2/GS/GSState.cpp
+index 8dc74b7..b0136bf 100644
+--- a/pcsx2/GS/GSState.cpp
++++ b/pcsx2/GS/GSState.cpp
+@@ -2099,6 +2099,35 @@ void TexelSelectPaddedStrip(bool tested_disc)
+ 		std::fprintf(stderr, "texel-gs-padded selected=%u\n", static_cast<unsigned>(enabled));
+ }
+ 
++namespace
++{
++	std::atomic_bool texel_sample_strip_input{false};
++	void TexelSampleStripInput(const GIFPackedReg* records, u32 qwords)
++	{
++		if (!texel_sample_strip_input.load(std::memory_order_relaxed) || qwords > 1024 || !qwords)
++			return;
++		static std::ofstream output;
++		static unsigned tags = 0;
++		if (tags == 0)
++		{
++			const char* dir = std::getenv("TMPDIR");
++			if (!dir) return;
++			output.open(std::string(dir) + "/texel-test-strip-input.bin", std::ios::binary);
++			if (!output) return;
++		}
++		output.write(reinterpret_cast<const char*>(&qwords), sizeof(qwords));
++		output.write(reinterpret_cast<const char*>(records), static_cast<std::streamsize>(qwords) * sizeof(*records));
++		if (++tags == 128)
++		{
++			output.close();
++			texel_sample_strip_input.store(false, std::memory_order_relaxed);
++			std::fprintf(stderr, "texel-strip-input captured=128\n");
++			tags = 0;
++		}
++	}
++}
++void TexelArmStripInput() { texel_sample_strip_input.store(true, std::memory_order_relaxed); }
++
+ __noinline bool GIFClassifyPaddedLayout(const GSVector4i& regs, u32 nreg, u32& type, GIFPackedLayout& layout)
+ {
+ 	u32 pos[3] = {};
+@@ -5329,6 +5358,8 @@ void GSState::Transfer(const u8* mem, u32 size)
+ 
+ 					if (size >= total)
+ 					{
++						if (path.type == GIFPath::TYPE_NOPSTQRGBAXYZ2 && m_env.PRIM.PRIM == GS_TRIANGLESTRIP)
++							TexelSampleStripInput(reinterpret_cast<const GIFPackedReg*>(mem), total);
+ 						size -= total;
+ 
+ 						// EVERY ARM BELOW LOADS ITS HANDLER AT A CONSTANT

@@ -1,0 +1,86 @@
+Texel: size DescriptorSetUpdater's template scratch arrays by binding number.
+
+Ported from RewindBox (github.com/TarbleFR/RewindBox, GPL-3.0), build-utils/melonx/adapt_host_qos_pipeline_budget.py
+(Core 631 descriptor scratch sizes and TemplateScratch) as enabled for every title by
+adapt_descriptor_scratch_all_titles.py. Rewritten here as a plain edit.
+
+The template path indexes _textures, _images, _bufferTextures and _bufferImages by binding number, but they were
+sized for one stage (32 textures, 16 images). A fragment-stage texture (binding 64-95), a buffer texture or a buffer
+image then threw IndexOutOfRangeException, which UpdateAndBindDescriptorSets caught before rewriting the whole set one
+descriptor at a time. The arrays are now sized like the reference arrays (MaxTextureBindings * 2, MaxImageBindings * 2).
+TEXEL_SWITCH_DESCRIPTOR_SCRATCH=stage restores the old lengths for comparisons.
+
+diff --git a/src/Ryujinx.Graphics.Vulkan/DescriptorSetUpdater.cs b/src/Ryujinx.Graphics.Vulkan/DescriptorSetUpdater.cs
+index 307bd40..532961f 100644
+--- a/src/Ryujinx.Graphics.Vulkan/DescriptorSetUpdater.cs
++++ b/src/Ryujinx.Graphics.Vulkan/DescriptorSetUpdater.cs
+@@ -149,10 +149,12 @@ namespace Ryujinx.Graphics.Vulkan
+ 
+             _uniformBuffers = new DescriptorBufferInfo[Constants.MaxUniformBufferBindings];
+             _storageBuffers = new DescriptorBufferInfo[Constants.MaxStorageBufferBindings];
+-            _textures = new DescriptorImageInfo[Constants.MaxTexturesPerStage];
+-            _images = new DescriptorImageInfo[Constants.MaxImagesPerStage];
+-            _bufferTextures = new BufferView[Constants.MaxTexturesPerStage];
+-            _bufferImages = new BufferView[Constants.MaxImagesPerStage];
++            // The template path indexes these by binding number, like the references above (a fragment texture is
++            // binding 64-95, and buffer textures and images share the numbering); the other paths use their first elements.
++            _textures = new DescriptorImageInfo[Constants.MaxTextureBindings * 2];
++            _images = new DescriptorImageInfo[Constants.MaxImageBindings * 2];
++            _bufferTextures = new BufferView[Constants.MaxTextureBindings * 2];
++            _bufferImages = new BufferView[Constants.MaxImageBindings * 2];
+ 
+             _uniformSetPd = new int[Constants.MaxUniformBufferBindings];
+ 
+@@ -709,6 +711,16 @@ namespace Ryujinx.Graphics.Vulkan
+             SignalDirty(DirtyFlags.Uniform);
+         }
+ 
++        // TEXEL_SWITCH_DESCRIPTOR_SCRATCH=stage restores the old one-stage lengths for comparisons: a binding past them
++        // throws, and UpdateAndBindDescriptorSets rewrites the set one descriptor at a time.
++        private static readonly bool _stageSizedScratch =
++            Environment.GetEnvironmentVariable("TEXEL_SWITCH_DESCRIPTOR_SCRATCH") == "stage";
++
++        private static Span<T> TemplateScratch<T>(T[] scratch, int stageLength)
++        {
++            return _stageSizedScratch ? scratch.AsSpan(0, stageLength) : scratch;
++        }
++
+         private void SignalDirty(DirtyFlags flag)
+         {
+             _dirty |= flag;
+@@ -917,7 +929,7 @@ namespace Ryujinx.Graphics.Vulkan
+                     {
+                         if (segment.Type != ResourceType.BufferTexture)
+                         {
+-                            Span<DescriptorImageInfo> textures = _textures;
++                            Span<DescriptorImageInfo> textures = TemplateScratch(_textures, Constants.MaxTexturesPerStage);
+ 
+                             for (int i = 0; i < count; i++)
+                             {
+@@ -943,7 +955,7 @@ namespace Ryujinx.Graphics.Vulkan
+                         }
+                         else
+                         {
+-                            Span<BufferView> bufferTextures = _bufferTextures;
++                            Span<BufferView> bufferTextures = TemplateScratch(_bufferTextures, Constants.MaxTexturesPerStage);
+ 
+                             for (int i = 0; i < count; i++)
+                             {
+@@ -972,7 +984,7 @@ namespace Ryujinx.Graphics.Vulkan
+                     {
+                         if (segment.Type != ResourceType.BufferImage)
+                         {
+-                            Span<DescriptorImageInfo> images = _images;
++                            Span<DescriptorImageInfo> images = TemplateScratch(_images, Constants.MaxImagesPerStage);
+ 
+                             for (int i = 0; i < count; i++)
+                             {
+@@ -984,7 +996,7 @@ namespace Ryujinx.Graphics.Vulkan
+                         }
+                         else
+                         {
+-                            Span<BufferView> bufferImages = _bufferImages;
++                            Span<BufferView> bufferImages = TemplateScratch(_bufferImages, Constants.MaxImagesPerStage);
+ 
+                             for (int i = 0; i < count; i++)
+                             {

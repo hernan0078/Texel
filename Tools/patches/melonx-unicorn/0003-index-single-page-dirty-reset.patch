@@ -1,0 +1,23 @@
+diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
+index ab44eb5..9f6a3fd 100644
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -759,9 +759,16 @@ void tlb_reset_dirty_by_vaddr(CPUState *cpu, target_ulong start1, target_ulong l
+         unsigned int i;
+         unsigned int n = tlb_n_entries(&env_tlb(env)->f[mmu_idx]);
+ 
+-        for (i = 0; i < n; i++) {
+-            tlb_reset_dirty_range_by_vaddr_locked(uc, &env_tlb(env)->f[mmu_idx].table[i],
++        /* A single virtual page can occupy only its indexed primary slot.
++         * Victim entries still need to be searched for every range. */
++        if ((start1 & ~TARGET_PAGE_MASK) == 0 && length <= TARGET_PAGE_SIZE) {
++            tlb_reset_dirty_range_by_vaddr_locked(uc, tlb_entry(env, mmu_idx, start1),
+                                                   start1, length);
++        } else {
++            for (i = 0; i < n; i++) {
++                tlb_reset_dirty_range_by_vaddr_locked(uc, &env_tlb(env)->f[mmu_idx].table[i],
++                                                      start1, length);
++            }
+         }
+ 
+         for (i = 0; i < CPU_VTLB_SIZE; i++) {

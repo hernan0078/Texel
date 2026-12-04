@@ -1,0 +1,39 @@
+diff --git a/qemu/tcg/tci.c b/qemu/tcg/tci.c
+index 1621c45..7453da0 100644
+--- a/qemu/tcg/tci.c
++++ b/qemu/tcg/tci.c
+@@ -1113,18 +1113,30 @@ uintptr_t tcg_qemu_tb_exec(CPUArchState *env, uint8_t *tb_ptr)
+             t2 = tci_read_s32(&tb_ptr);
+             tci_write_reg8(regs, t0, *(uint8_t *)(t1 + t2));
+             break;
+-        case INDEX_op_ld8s_i64:
+-            TODO();
++        case INDEX_op_ld8s_i64: {
++            int8_t value;
++            t0 = *tb_ptr++;
++            t1 = tci_read_r(regs, &tb_ptr);
++            t2 = tci_read_s32(&tb_ptr);
++            memcpy(&value, (const void *)(t1 + t2), sizeof(value));
++            tci_write_reg64(regs, t0, (int64_t)value);
+             break;
++        }
+         case INDEX_op_ld16u_i64:
+             t0 = *tb_ptr++;
+             t1 = tci_read_r(regs, &tb_ptr);
+             t2 = tci_read_s32(&tb_ptr);
+             tci_write_reg16(regs, t0, *(uint16_t *)(t1 + t2));
+             break;
+-        case INDEX_op_ld16s_i64:
+-            TODO();
++        case INDEX_op_ld16s_i64: {
++            int16_t value;
++            t0 = *tb_ptr++;
++            t1 = tci_read_r(regs, &tb_ptr);
++            t2 = tci_read_s32(&tb_ptr);
++            memcpy(&value, (const void *)(t1 + t2), sizeof(value));
++            tci_write_reg64(regs, t0, (int64_t)value);
+             break;
++        }
+         case INDEX_op_ld32u_i64:
+             t0 = *tb_ptr++;
+             t1 = tci_read_r(regs, &tb_ptr);

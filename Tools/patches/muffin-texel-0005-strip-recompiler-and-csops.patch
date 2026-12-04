@@ -1,0 +1,205 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index df8a3425..53194a36 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -312,7 +312,7 @@ if (CMAKE_OSX_ARCHITECTURES)
+ else()
+ 	set(CEMU_ARCHITECTURE ${CMAKE_SYSTEM_PROCESSOR})
+ endif()
+-if(CEMU_ARCHITECTURE MATCHES "(aarch64)|(AARCH64)|(arm64)|(ARM64)")
++if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" AND CEMU_ARCHITECTURE MATCHES "(aarch64)|(AARCH64)|(arm64)|(ARM64)")
+ 	add_subdirectory("dependencies/xbyak_aarch64" EXCLUDE_FROM_ALL)
+ endif()
+ 
+diff --git a/src/Cafe/CMakeLists.txt b/src/Cafe/CMakeLists.txt
+index 23a8577f..de29ba54 100644
+--- a/src/Cafe/CMakeLists.txt
++++ b/src/Cafe/CMakeLists.txt
+@@ -64,35 +64,8 @@ add_library(CemuCafe
+   HW/Espresso/PPCSchedulerLLE.cpp
+   HW/Espresso/PPCState.h
+   HW/Espresso/PPCTimer.cpp
+-  HW/Espresso/Recompiler/PPCFunctionBoundaryTracker.h
+   HW/Espresso/Recompiler/PPCRecompiler.cpp
+   HW/Espresso/Recompiler/PPCRecompiler.h
+-  HW/Espresso/Recompiler/IML/IML.h
+-  HW/Espresso/Recompiler/IML/IMLSegment.cpp
+-  HW/Espresso/Recompiler/IML/IMLSegment.h
+-  HW/Espresso/Recompiler/IML/IMLInstruction.cpp
+-  HW/Espresso/Recompiler/IML/IMLInstruction.h
+-  HW/Espresso/Recompiler/IML/IMLDebug.cpp
+-  HW/Espresso/Recompiler/IML/IMLAnalyzer.cpp
+-  HW/Espresso/Recompiler/IML/IMLOptimizer.cpp
+-  HW/Espresso/Recompiler/IML/IMLRegisterAllocator.cpp
+-  HW/Espresso/Recompiler/IML/IMLRegisterAllocator.h
+-  HW/Espresso/Recompiler/IML/IMLRegisterAllocatorRanges.cpp
+-  HW/Espresso/Recompiler/IML/IMLRegisterAllocatorRanges.h
+-  HW/Espresso/Recompiler/PPCRecompilerImlGen.cpp
+-  HW/Espresso/Recompiler/PPCRecompilerImlGenFPU.cpp
+-  HW/Espresso/Recompiler/PPCRecompilerIml.h
+-  HW/Espresso/Recompiler/PPCRecompilerThreadPool.h
+-  HW/Espresso/Recompiler/PPCRecompilerIntermediate.cpp
+-  HW/Espresso/Recompiler/BackendX64/BackendX64AVX.cpp
+-  HW/Espresso/Recompiler/BackendX64/BackendX64BMI.cpp
+-  HW/Espresso/Recompiler/BackendX64/BackendX64.cpp
+-  HW/Espresso/Recompiler/BackendX64/BackendX64FPU.cpp
+-  HW/Espresso/Recompiler/BackendX64/BackendX64Gen.cpp
+-  HW/Espresso/Recompiler/BackendX64/BackendX64GenFPU.cpp
+-  HW/Espresso/Recompiler/BackendX64/BackendX64.h
+-  HW/Espresso/Recompiler/BackendX64/X64Emit.hpp
+-  HW/Espresso/Recompiler/BackendX64/x86Emitter.h
+   HW/Latte/Common/RegisterSerializer.cpp
+   HW/Latte/Common/RegisterSerializer.h
+   HW/Latte/Common/ShaderSerializer.cpp
+@@ -649,7 +622,39 @@ if(ENABLE_METAL)
+     )
+ endif()
+ 
+-if(CEMU_ARCHITECTURE MATCHES "(aarch64)|(AARCH64)|(arm64)|(ARM64)")
++if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
++  target_sources(CemuCafe PRIVATE
++    HW/Espresso/Recompiler/PPCFunctionBoundaryTracker.h
++    HW/Espresso/Recompiler/IML/IML.h
++    HW/Espresso/Recompiler/IML/IMLSegment.cpp
++    HW/Espresso/Recompiler/IML/IMLSegment.h
++    HW/Espresso/Recompiler/IML/IMLInstruction.cpp
++    HW/Espresso/Recompiler/IML/IMLInstruction.h
++    HW/Espresso/Recompiler/IML/IMLDebug.cpp
++    HW/Espresso/Recompiler/IML/IMLAnalyzer.cpp
++    HW/Espresso/Recompiler/IML/IMLOptimizer.cpp
++    HW/Espresso/Recompiler/IML/IMLRegisterAllocator.cpp
++    HW/Espresso/Recompiler/IML/IMLRegisterAllocator.h
++    HW/Espresso/Recompiler/IML/IMLRegisterAllocatorRanges.cpp
++    HW/Espresso/Recompiler/IML/IMLRegisterAllocatorRanges.h
++    HW/Espresso/Recompiler/PPCRecompilerImlGen.cpp
++    HW/Espresso/Recompiler/PPCRecompilerImlGenFPU.cpp
++    HW/Espresso/Recompiler/PPCRecompilerIml.h
++    HW/Espresso/Recompiler/PPCRecompilerThreadPool.h
++    HW/Espresso/Recompiler/PPCRecompilerIntermediate.cpp
++    HW/Espresso/Recompiler/BackendX64/BackendX64AVX.cpp
++    HW/Espresso/Recompiler/BackendX64/BackendX64BMI.cpp
++    HW/Espresso/Recompiler/BackendX64/BackendX64.cpp
++    HW/Espresso/Recompiler/BackendX64/BackendX64FPU.cpp
++    HW/Espresso/Recompiler/BackendX64/BackendX64Gen.cpp
++    HW/Espresso/Recompiler/BackendX64/BackendX64GenFPU.cpp
++    HW/Espresso/Recompiler/BackendX64/BackendX64.h
++    HW/Espresso/Recompiler/BackendX64/X64Emit.hpp
++    HW/Espresso/Recompiler/BackendX64/x86Emitter.h
++  )
++endif()
++
++if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" AND CEMU_ARCHITECTURE MATCHES "(aarch64)|(AARCH64)|(arm64)|(ARM64)")
+   target_sources(CemuCafe PRIVATE
+     HW/Espresso/Recompiler/BackendAArch64/BackendAArch64.cpp
+     HW/Espresso/Recompiler/BackendAArch64/BackendAArch64.h
+diff --git a/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp b/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
+index 5355e934..761da7ae 100644
+--- a/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
++++ b/src/Cafe/HW/Espresso/Recompiler/PPCRecompiler.cpp
+@@ -1,4 +1,40 @@
+ #include "Cafe/HW/Espresso/Interpreter/PPCInterpreterInternal.h"
++#if BOOST_OS_IOS
++// Texel 0005: iOS App Store builds run interpreter-only with no JIT code generation,
++// no vm_remap/mprotect executable mappings, no debugger trap instructions, and no csops() calls.
++#include "PPCRecompiler.h"
++
++PPCRecompilerInstanceData_t* ppcRecompilerInstanceData = nullptr;
++void ATTR_MS_ABI (*PPCRecompiler_enterRecompilerCode)(uint64 codeMem, uint64 ppcInterpreterInstance) = nullptr;
++void ATTR_MS_ABI (*PPCRecompiler_leaveRecompilerCode_visited)() = nullptr;
++void ATTR_MS_ABI (*PPCRecompiler_leaveRecompilerCode_unvisited)() = nullptr;
++
++bool PPCRecompiler_isDualMapJITEnabled() { return false; }
++bool PPCRecompiler_Init26() { return false; }
++DualMapRegion PPCRecompiler_allocateDualMap(size_t) { return {}; }
++void PPCRecompiler_freeDualMap(const DualMapRegion&) {}
++DualMapRegion PPCRecompiler_allocateJitArena(size_t) { return {}; }
++void PPCRecompiler_releaseJitArena(const DualMapRegion&) {}
++void PPCRecompiler_flushInstructionCache(void*, size_t) {}
++size_t PPCRecompiler_getJitArenaSize() { return 0; }
++size_t PPCRecompiler_getJitArenaUsed() { return 0; }
++
++void PPCRecompiler_init() {}
++void PPCRecompiler_Shutdown() {}
++bool PPCRecompilerInitialized() { return false; }
++size_t PPCRecompiler_GetReservedLookupBlockCount() { return 0; }
++size_t PPCRecompiler_GetQueuedTargetCount() { return 0; }
++void PPCRecompiler_Enable() {}
++void PPCRecompiler_Disable() {}
++void PPCRecompiler_allocateRange(uint32, uint32) {}
++void PPCRecompiler_invalidateRange(uint32, uint32) {}
++void PPCRecompiler_invalidateRangeFromICBI(uint32, uint32) {}
++void PPCRecompiler_recompileIfUnvisited(uint32) {}
++void PPCRecompiler_attemptEnter(struct PPCInterpreter_t*, uint32) {}
++void PPCRecompiler_attemptEnterWithoutRecompile(struct PPCInterpreter_t*, uint32) {}
++bool PPCRecompiler_enabled() { return false; }
++void PPCRecompiler_notifyWorkers() {}
++#else
+ #include "PPCFunctionBoundaryTracker.h"
+ #include "PPCRecompiler.h"
+ #include "PPCRecompilerIml.h"
+@@ -1593,3 +1629,4 @@ void PPCRecompiler_Shutdown()
+     s_recompilerEnableCount = 0;
+     s_dualMapJITEnabled = false;
+ }
++#endif // !BOOST_OS_IOS
+diff --git a/src/ios/Bridge/CemuBridge.mm b/src/ios/Bridge/CemuBridge.mm
+index 3430875f..b97dc5a0 100644
+--- a/src/ios/Bridge/CemuBridge.mm
++++ b/src/ios/Bridge/CemuBridge.mm
+@@ -119,7 +119,6 @@
+ void* GCControllerBridge_add(const GCBridgeControllerDesc* desc);
+ void GCControllerBridge_remove(void* handle);
+ void GCControllerBridge_notifyChanged(void);
+-int csops(pid_t pid, unsigned int ops, void* useraddr, size_t usersize);
+ }
+ 
+ // Muffin's glue, in Core/. Plain C++ linkage: only this file calls them.
+@@ -1027,13 +1026,11 @@ void ios_configure_jit_environment()
+         " HAS_TXM=" + (getenv("HAS_TXM") ? getenv("HAS_TXM") : "unset")).c_str());
+ }
+ 
+-// CS_DEBUGGED waives the signature check at instruction fetch. It is what every JIT
+-// enabler (StikJIT, SideStore, LiveContainer, a debugger) produces, and it is the same
+-// flag the core's recompiler checks before it generates code.
++// Texel 0005: App Store builds run interpreter-only and do not call private csops().
+ bool ios_process_is_debugged(uint32_t& flagsOut)
+ {
+     flagsOut = 0;
+-    return csops(getpid(), 0 /* CS_OPS_STATUS */, &flagsOut, sizeof(flagsOut)) == 0 && (flagsOut & 0x10000000u) != 0;
++    return false;
+ }
+ 
+ // What the running device is, read once. Used to decide the core count and written to the
+@@ -1271,27 +1268,11 @@ void ios_apply_cpu_mode(bool announce = false)
+     g_coresRunning.store(singleCore ? 1 : (cores.twoCores ? 2 : 3));
+     g_autoPickedMulti.store(cores.autoPickedMulti);
+ 
+-    if (!g_recompilerRequested.load() || !debugged)
+-    {
+-        // Without CS_DEBUGGED the interpreter is the only option, not a preference: the
+-        // kernel kills the process the moment it runs generated code, and an explicit
+-        // recompiler mode skips the debugger check the core applies to Auto.
+-        config.cpu_mode = singleCore ? CPUMode::SinglecoreInterpreter : (cores.twoCores ? CPUMode::TwocoreInterpreter : CPUMode::MulticoreInterpreter);
+-        g_cpuMode.store(kCpuModeInterpreter);
+-        if (!g_recompilerRequested.load())
+-            snprintf(detail, sizeof(detail), "The recompiler is off in Settings, so the %s interpreter is running. Cores: %s.",
+-                coreWord, cores.reason.c_str());
+-        else
+-            snprintf(detail, sizeof(detail), "The recompiler is on in Settings, but no JIT enabler is attached (cs_flags 0x%08x), "
+-                "so the %s interpreter is running. Launch through StikJIT, SideStore or LiveContainer to use the recompiler. Cores: %s.",
+-                csFlags, coreWord, cores.reason.c_str());
+-        setCpuModeDetail(detail);
+-        return;
+-    }
+-    config.cpu_mode = singleCore ? CPUMode::SinglecoreRecompiler : (cores.twoCores ? CPUMode::TwocoreRecompiler : CPUMode::MulticoreRecompiler);
+-    g_cpuMode.store(kCpuModeRecompiler);
+-    snprintf(detail, sizeof(detail), "A JIT enabler is attached, so the AArch64 recompiler runs this launch. Cores: %s.",
+-        cores.reason.c_str());
++    // Texel 0005: interpreter-only on iOS (recompiler removed for App Store compliance).
++    config.cpu_mode = singleCore ? CPUMode::SinglecoreInterpreter : (cores.twoCores ? CPUMode::TwocoreInterpreter : CPUMode::MulticoreInterpreter);
++    g_cpuMode.store(kCpuModeInterpreter);
++    snprintf(detail, sizeof(detail), "Running the %s interpreter. Cores: %s.",
++        coreWord, cores.reason.c_str());
+     setCpuModeDetail(detail);
+ }
+ 

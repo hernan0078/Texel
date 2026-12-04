@@ -1,0 +1,26 @@
+diff --git a/pcsx2/PerformanceMetrics.cpp b/pcsx2/PerformanceMetrics.cpp
+index adb718a..75f6f70 100644
+--- a/pcsx2/PerformanceMetrics.cpp
++++ b/pcsx2/PerformanceMetrics.cpp
+@@ -1,6 +1,8 @@
+ // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
+ // SPDX-License-Identifier: GPL-3.0+
+ 
++#include <objc/message.h>
++#include <objc/runtime.h>
+ #include <cstdlib>
+ #include <cstring>
+ #include <atomic>
+@@ -355,6 +357,12 @@ static void ReportFieldWindow(bool register_write, bool framebuffer_blit, bool s
+ 	if (elapsed < std::chrono::seconds(1))
+ 		return;
+ 
++	static const auto send = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend);
++	static const auto number = reinterpret_cast<long (*)(id, SEL)>(objc_msgSend);
++	static const auto flag = reinterpret_cast<bool (*)(id, SEL)>(objc_msgSend);
++	static id process = send((id)objc_getClass("NSProcessInfo"), sel_registerName("processInfo"));
++	static SEL thermal = sel_registerName("thermalState"), low = sel_registerName("isLowPowerModeEnabled");
++	std::fprintf(stderr, "texel-power thermal=%ld low=%d\n", number(process, thermal), flag(process, low));
+ 	const bool use_writes = writes != 0 && !EmuConfig.Gamefixes.BlitInternalFPSHack;
+ 	std::fprintf(stderr, "texel-graphics-window ns=%lld fields=%u writes=%u blits=%u presents=%u method=%s\n",
+ 		static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()),
